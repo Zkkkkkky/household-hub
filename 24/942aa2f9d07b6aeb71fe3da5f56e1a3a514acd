@@ -1,0 +1,68 @@
+README.md
+  s_e440469ec5ff7e::t_4069a5ea25f6a6 38-39
+  s_e440469ec5ff7e::t_e57aa43800d715 35-37
+  s_e440469ec5ff7e::t_84e4f8cfb5d628 40-42
+家庭管家技术方案.md
+  s_e440469ec5ff7e::t_4069a5ea25f6a6 14-122
+  s_e440469ec5ff7e::t_92996ebe2f1e5f 11-13
+  s_e440469ec5ff7e::t_6eddc244454752 123-125
+dsh-smoke/read-dehumidifier.mjs
+  s_e440469ec5ff7e::t_4069a5ea25f6a6 10-81
+  s_e440469ec5ff7e::t_ae9173d097c242 7-9
+  s_e440469ec5ff7e::t_20ca4fa5fe0c5a 82-84
+dsh-smoke/authorize.py
+  s_e440469ec5ff7e::t_4069a5ea25f6a6 7-109
+  s_e440469ec5ff7e::t_34b1987814ad8e 4-6
+  s_e440469ec5ff7e::t_19ed26bdf36a16 110-112
+.gitignore
+  s_a2dc43bf41b751::t_de2f4466f8c65b 1
+AGENTS.md
+  s_587f3e6d708179::t_8dd99ea49e6122 1-27
+resume.sh
+  s_a2dc43bf41b751::t_def4baeeb4853e 1-19
+web/public/app.js
+  s_3394b55afd6772::t_14398686e81d1b 1-481
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "24942aa2f9d07b6aeb71fe3da5f56e1a3a514acd",
+  "prompts": {},
+  "sessions": {
+    "s_3394b55afd6772": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a1c-0194-7b21-b20b-5988f5aca6a6",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_587f3e6d708179": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a12-83e3-7272-ad46-c279d50d026b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_a2dc43bf41b751": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259a7-8c64-7c03-8937-59dcd9d321d6",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_e440469ec5ff7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25dbb-5d8f-76a1-8083-63ede254c424",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_4069a5ea25f6a6": 2
+  }
+}
