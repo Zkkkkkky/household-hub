@@ -25,3 +25,5 @@ Validate shell changes with `sh -n resume.sh`. For an end-to-end check, open Hom
 ## Commits and Pull Requests
 
 Use a short, imperative commit subject such as `Document Xiaomi proxy prerequisites`. Describe what changed, any setup impact, and the checks performed. Link the relevant issue when available. Redact credentials and household details from screenshots and logs. Exercise independent judgment and raise concrete objections when repository evidence points to a better approach.
+
+Before each commit, add a new entry above the existing entries in `COMMIT_LOG.md` with the date, commit subject, and a brief summary of the changes in the final staged diff. Include the log entry in the same commit.
