@@ -1,0 +1,32 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "连接科沃斯开放平台",
+                "description": "请输入你在科沃斯开放平台创建的访问密钥（AK）。",
+                "data": {"access_key": "访问密钥（AK）"}
+            },
+            "robot": {
+                "title": "选择要接入的扫地机器人",
+                "data": {"robot": "扫地机器人"}
+            },
+            "reauth_confirm": {
+                "title": "更新科沃斯访问密钥",
+                "data": {"access_key": "新访问密钥（AK）"}
+            },
+            "reconfigure": {
+                "title": "更换科沃斯访问密钥",
+                "data": {"access_key": "新访问密钥（AK）"}
+            }
+        },
+        "error": {
+            "cannot_connect": "无法从科沃斯开放平台读取设备，请稍后重试。",
+            "invalid_auth": "科沃斯拒绝了访问密钥，请检查密钥是否正确或过期。",
+            "no_robots": "未找到可识别的机器人，请在科沃斯 App 核对设备归属和昵称。",
+            "robot_missing": "新密钥无法访问已接入的机器人，请核对账号和设备昵称。"
+        },
+        "abort": {
+            "already_configured": "这台机器人已接入。"
+        }
+    }
+}

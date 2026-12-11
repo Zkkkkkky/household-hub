@@ -1,0 +1,10 @@
+{
+    "domain": "household_philips_water",
+    "name": "家庭管家 · 飞利浦水健康",
+    "codeowners": [],
+    "config_flow": true,
+    "documentation": "https://github.com/hlhk2017/deerma_water",
+    "integration_type": "device",
+    "iot_class": "cloud_polling",
+    "version": "0.1.0"
+}

@@ -1,0 +1,32 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "Connect to the Ecovacs Open Platform",
+                "description": "Enter your Ecovacs Open Platform access key (AK).",
+                "data": {"access_key": "Access key (AK)"}
+            },
+            "robot": {
+                "title": "Select the robot to add",
+                "data": {"robot": "Robot"}
+            },
+            "reauth_confirm": {
+                "title": "Renew the Ecovacs access key",
+                "data": {"access_key": "New access key (AK)"}
+            },
+            "reconfigure": {
+                "title": "Replace the Ecovacs access key",
+                "data": {"access_key": "New access key (AK)"}
+            }
+        },
+        "error": {
+            "cannot_connect": "Could not retrieve devices from the Ecovacs Open Platform.",
+            "invalid_auth": "Ecovacs rejected the access key. Check that it is valid and unexpired.",
+            "no_robots": "No identifiable robots were returned. Check whether the robot appears under this account and has a unique nickname.",
+            "robot_missing": "This key cannot access the configured robot. Check the account and the robot's nickname."
+        },
+        "abort": {
+            "already_configured": "This robot is already configured."
+        }
+    }
+}

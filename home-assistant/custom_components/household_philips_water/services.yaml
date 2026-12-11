@@ -1,0 +1,33 @@
+set_preset:
+    name: Set water dispenser preset
+    description: Set the configured device's preset water temperature or volume.
+    fields:
+        device_id:
+            name: Water dispenser
+            required: true
+            selector:
+                device:
+                    integration: household_philips_water
+        temperature_c:
+            name: Preset temperature (°C)
+            selector:
+                number:
+                    min: 0
+                    max: 100
+                    mode: box
+        temperature_mode:
+            name: Preset temperature mode
+            selector:
+                select:
+                    options:
+                        - label: Ambient
+                          value: ambient
+                        - label: Ice water
+                          value: ice
+        volume_ml:
+            name: Preset volume (mL)
+            selector:
+                number:
+                    min: 1
+                    max: 9999
+                    mode: box

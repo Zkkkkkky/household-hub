@@ -17,3 +17,7 @@ if ! colima --profile household ssh -- systemctl is-active --quiet household-xia
 fi
 
 docker --context colima-household start household-home-assistant
+
+if ! sh "$(dirname "$0")/resume-onvif-camera.sh"; then
+    printf '%s\n' '酷豆丁摄像头转发恢复失败，Home Assistant 已启动。' >&2
+fi

@@ -37,6 +37,20 @@
 
             <div class="workbench">
                 <section class="device-board" id="devices" aria-label="全屋设备">
+                    <section class="camera-view home-camera" id="home-camera-view" aria-labelledby="home-camera-title" hidden>
+                        <div class="camera-header">
+                            <h2 id="home-camera-title">实时画面</h2>
+                            <div class="camera-actions">
+                                <label class="camera-profile" id="home-camera-profile" hidden>
+                                    <span>码流</span>
+                                    <select id="home-camera-profiles"></select>
+                                </label>
+                                <button class="button button-primary" id="home-camera-toggle" type="button">播放</button>
+                            </div>
+                        </div>
+                        <p class="camera-status" id="home-camera-status" role="status" hidden></p>
+                        <div class="camera-frame" id="home-camera-frame" hidden></div>
+                    </section>
                     <dl class="metrics" aria-label="设备概况">
                         <div class="metric"><dt>接入设备</dt><dd id="device-count">—</dd></div>
                         <div class="metric"><dt>覆盖房间</dt><dd id="room-count">—</dd></div>
@@ -61,10 +75,15 @@
                 <section class="agent-panel" id="agent" aria-labelledby="agent-title">
                     <header class="agent-header">
                         <span class="agent-avatar" aria-hidden="true">✦</span>
-                        <div>
+                        <div class="agent-identity">
                             <h2 id="agent-title">管家对话</h2>
                             <p id="agent-status" class="agent-status">正在检查 Agent</p>
                         </div>
+                        <label class="thinking-switch" title="切换后用于下一条发送的消息">
+                            <input class="visually-hidden" id="thinking-mode" type="checkbox" role="switch" autocomplete="off" disabled>
+                            <span class="thinking-switch-track" aria-hidden="true"></span>
+                            <span>思考模式</span>
+                        </label>
                     </header>
                     <div class="agent-body" id="thread" role="log" aria-label="对话消息" aria-live="polite">
                         <div class="agent-welcome" id="agent-welcome">
@@ -94,6 +113,20 @@
             </div>
             <form method="dialog"><button class="button button-secondary" autofocus>关闭</button></form>
         </header>
+        <section class="camera-view" id="camera-view" aria-labelledby="camera-title" hidden>
+            <div class="camera-header">
+                <h3 id="camera-title">实时画面</h3>
+                <div class="camera-actions">
+                    <label class="camera-profile" id="camera-profile" hidden>
+                        <span>码流</span>
+                        <select id="camera-profiles"></select>
+                    </label>
+                    <button class="button button-primary" id="camera-toggle" type="button">播放</button>
+                </div>
+            </div>
+            <p class="camera-status" id="camera-status" role="status" hidden></p>
+            <div class="camera-frame" id="camera-frame" hidden></div>
+        </section>
         <div class="detail-entities" id="detail-entities"></div>
     </dialog>
 </body>

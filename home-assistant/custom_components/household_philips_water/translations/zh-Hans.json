@@ -1,0 +1,47 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "授权飞利浦水健康",
+                "description": "输入已绑定饮水机的飞利浦水健康账号手机号，接收短信验证码。",
+                "data": {"phone": "手机号"}
+            },
+            "code": {
+                "title": "输入短信验证码",
+                "data": {"code": "短信验证码"}
+            },
+            "device": {
+                "title": "选择要接入的饮水机",
+                "data": {"device_id": "饮水机"}
+            }
+        },
+        "error": {
+            "invalid_phone": "请输入有效的中国大陆手机号。",
+            "invalid_code": "飞利浦水健康未接受该验证码，请核对验证码或重新开始授权。",
+            "sms_rejected": "飞利浦水健康未发送验证码，请核对手机号或稍后再试。",
+            "cannot_connect": "无法连接飞利浦水健康，请稍后再试。",
+            "cannot_read_device": "暂时无法读取这台设备的统计数据，请稍后再试。",
+            "no_readings": "此设备暂未返回累计用水量或平均 TDS。"
+        },
+        "abort": {
+            "already_configured": "这台饮水机已接入。",
+            "auth_failed": "飞利浦水健康授权已失效，请重新开始授权。",
+            "cannot_list_devices": "无法读取设备列表，请稍后重新开始授权。",
+            "cannot_read_device": "暂时无法读取这台设备的统计数据，请稍后再试。",
+            "no_readings": "此设备暂未返回累计用水量或平均 TDS。",
+            "no_devices": "该账号下未找到可接入的饮水机，请在飞利浦水健康 App 核对设备归属。",
+            "device_missing": "该账号下没有原来接入的饮水机。",
+            "reauth_successful": "已更新飞利浦水健康授权。"
+        }
+    },
+    "entity": {
+        "sensor": {
+            "total_water": {"name": "累计用水量"},
+            "average_tds": {"name": "平均 TDS"},
+            "preset_temperature": {"name": "预设水温"},
+            "preset_volume": {"name": "预设水量"},
+            "purified_tds": {"name": "净水 TDS"},
+            "filter_life": {"name": "五合一滤芯剩余寿命"}
+        }
+    }
+}

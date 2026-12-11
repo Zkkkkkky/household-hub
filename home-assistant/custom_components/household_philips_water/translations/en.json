@@ -1,0 +1,47 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "Authorize Philips Water Health",
+                "description": "Enter the phone number for the Philips Water Health account that already has the water dispenser. You will receive a verification code by SMS.",
+                "data": {"phone": "Phone number"}
+            },
+            "code": {
+                "title": "Enter the SMS verification code",
+                "data": {"code": "Verification code"}
+            },
+            "device": {
+                "title": "Select a water dispenser",
+                "data": {"device_id": "Water dispenser"}
+            }
+        },
+        "error": {
+            "invalid_phone": "Enter a valid mainland China mobile number.",
+            "invalid_code": "Philips Water Health rejected the code. Check the code or start authorization again.",
+            "sms_rejected": "Philips Water Health could not send a code. Check the phone number or try again later.",
+            "cannot_connect": "Could not connect to Philips Water Health. Try again later.",
+            "cannot_read_device": "Could not read statistics for this device. Try again later.",
+            "no_readings": "The device did not report total water usage or average TDS."
+        },
+        "abort": {
+            "already_configured": "This water dispenser is already configured.",
+            "auth_failed": "Philips Water Health authorization expired. Start authorization again.",
+            "cannot_list_devices": "Could not read the device list. Start authorization again later.",
+            "cannot_read_device": "Could not read statistics for this device. Try again later.",
+            "no_readings": "The device did not report total water usage or average TDS.",
+            "no_devices": "No supported water dispenser was found. Check the device in the Philips Water Health app.",
+            "device_missing": "The selected account does not have access to the configured water dispenser.",
+            "reauth_successful": "Philips Water Health authorization was updated."
+        }
+    },
+    "entity": {
+        "sensor": {
+            "total_water": {"name": "Total water usage"},
+            "average_tds": {"name": "Average TDS"},
+            "preset_temperature": {"name": "Preset water temperature"},
+            "preset_volume": {"name": "Preset water volume"},
+            "purified_tds": {"name": "Purified water TDS"},
+            "filter_life": {"name": "Remaining 5-in-1 filter life"}
+        }
+    }
+}

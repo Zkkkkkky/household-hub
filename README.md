@@ -11,13 +11,19 @@
 
 ## 打开与停止
 
-在项目目录运行以下命令后，打开 [Home Assistant](http://127.0.0.1:8123/)。脚本启动 Colima 和 Home Assistant，并恢复米家到小米云的本机网络转发。
+### Mac
 
-```sh
-sh resume.sh
-```
+在已经配置好 `household` Colima 和 Home Assistant 容器的 Mac 上，从项目目录用 `sh start-mac.sh` 启动，用 `sh stop-mac.sh` 关闭。启动脚本复用 `resume.sh` 恢复 Home Assistant 和米家代理，再启动家庭管家看板。关闭脚本停止看板和 `household` Colima。
 
-停止试用环境时运行 `colima stop household`。
+### Windows
+
+先启动 Docker Desktop，选择 Linux 容器，安装 Node.js 24 或更新版本。在 Windows PowerShell 中进入项目目录，用 `.\start-windows.ps1` 启动，用 `.\stop-windows.ps1` 关闭。
+
+首次启动会创建 Home Assistant 容器，配置保存在本机 `runtime/config/`，并安装项目自带的科沃斯集成。关闭脚本停止项目的看板进程和 Home Assistant 容器。首次部署到另一台机器时，在该机器完成 Home Assistant 初始化和设备授权。使用 Agent 对话还需在 Windows 上安装下文列出的 DSH 依赖并配置模型密钥。 [Docker Desktop 的 Windows 安装说明](https://docs.docker.com/desktop/setup/install/windows-install/)
+
+Windows 的科沃斯集成默认直连。如果需使用代理，在首次创建容器前，从当前 PowerShell 会话设置 `HOUSEHOLD_ECOVACS_PROXY` 为容器可访问的代理地址。安装了带代理适配的小米集成时，可同样设置 `HOUSEHOLD_XIAOMI_PROXY`。Docker Desktop 的容器可以用 `host.docker.internal` 访问宿主机。 [Docker Desktop 容器网络说明](https://docs.docker.com/desktop/features/networking/networking-how-tos/)
+
+启动后可打开 [家庭管家看板](http://127.0.0.1:8765/) 或 [Home Assistant](http://127.0.0.1:8123/)。
 
 ## 首台设备
 
@@ -30,6 +36,38 @@ sh resume.sh
 运行配置、设备资料和授权数据保存在 `runtime/config/`，已纳入 Git 忽略规则。当前使用 Home Assistant `2026.12.1` 和小米官方集成 `v0.5.0`。 [小米官方接入说明](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/doc/README_zh.md)
 
 这台 Mac 上的虚拟机直连小米云会超时。试用实例给米家集成增加了 `HOUSEHOLD_XIAOMI_PROXY` 本机转发选项，复用 Mac 已有的 `127.0.0.1:7890` 代理。转发入口位于独立虚拟机的 Docker 网桥，HTTPS 和 MQTT 均保留 TLS 验证。替换小米集成文件时，需要重新检查这一适配。
+
+## 恢复酷豆丁摄像头的局域网连接
+
+在这台 Mac 上，先在酷豆丁 App 开启 ONVIF，再用摄像头的局域网地址和 ONVIF 端口添加 Home Assistant 的 ONVIF 集成。若 Colima 无法直连摄像头，将摄像头 IPv4 地址、ONVIF 端口、RTSP 端口按顺序各写一行到本机 `runtime/onvif-camera`。`sh start-mac.sh` 会经 Mac 恢复从 Home Assistant 到这台摄像头的 TCP 转发。摄像头凭据直接填在 Home Assistant 的集成配置里。摄像头的地址或端口有变更时，关闭 `household` 后再启动，以重新建立转发。 [Home Assistant ONVIF 文档](https://www.home-assistant.io/integrations/onvif/)
+
+## 接入科沃斯扫地机器人
+
+「家庭管家 · 科沃斯」集成通过中国大陆科沃斯官方接口读取设备状态和电量。在这台 Mac 上，集成通过现有的 Colima 代理转发访问 `open.ecovacs.cn`，保留 HTTPS 证书验证。要在现有 Mac 试用环境中安装或更新集成，从项目根目录执行：
+
+```sh
+mkdir -p runtime/config/custom_components/household_ecovacs
+cp -R home-assistant/custom_components/household_ecovacs/. runtime/config/custom_components/household_ecovacs/
+docker --context colima-household restart household-home-assistant
+```
+
+用绑定机器人的科沃斯账号在「获取 AK」页面取得访问密钥。在 Home Assistant 的「设置 → 设备与服务 → 添加集成」搜索「家庭管家 · 科沃斯」，在本机配置页填入 AK 并选择机器人。添加后在 Home Assistant 设备页核对状态，再刷新家庭管家看板。AK 保存在本机 Home Assistant 的运行配置中。更换密钥后，在 Home Assistant 的集成页面更新密钥。 [科沃斯开放平台](https://open.ecovacs.cn/)
+
+## 接入飞利浦水健康饮水机
+
+「家庭管家 · 飞利浦水健康」适用于已绑定飞利浦水健康 App 的饮水机。集成每五分钟读取累计用水量、平均 TDS，以及设备最后上报的预设水温、预设水量、净水 TDS 和五合一滤芯剩余寿命。看板为后四项显示设备上报时间。Mac 试用实例复用 `HOUSEHOLD_XIAOMI_PROXY` 指向的转发入口，HTTPS 保留证书验证。也可用 `HOUSEHOLD_PHILIPS_WATER_PROXY` 指定容器可访问的代理地址。接口参考自 [飞利浦水健康社区集成](https://github.com/hlhk2017/deerma_water/tree/109c541e777b69e1566acd09e62ffe3a572e081f)。
+
+在现有 Mac 试用环境安装或更新集成时，从项目根目录执行以下命令。
+
+```sh
+mkdir -p runtime/config/custom_components/household_philips_water
+cp -R home-assistant/custom_components/household_philips_water/. runtime/config/custom_components/household_philips_water/
+docker --context colima-household restart household-home-assistant
+```
+
+打开 Home Assistant 的「设置 → 设备与服务 → 添加集成」，搜索「家庭管家 · 飞利浦水健康」。在本机页面用已绑定设备的手机号接收验证码，完成授权并选择饮水机。在设备页核对用水统计，再刷新家庭管家看板。访问令牌保存在本机 Home Assistant 运行配置中，失效时可在集成卡片重新授权。
+
+启用下文的 DSH 对话后，可以说「把飞利浦饮水机的水温设为 45 度、水量设为 200 毫升」，也可以指定常温或冰水。`set_water_dispenser_preset` 通过当前 Home Assistant 会话设置用户明确指定的预设档位，档位以该设备返回的选项为准。饮水机的出水键仍由人操作。设备回报设定值后，工具才确认设置成功。
 
 ## 验证 DSH 读取主卧除湿机
 
@@ -64,9 +102,13 @@ python3 dsh-smoke/authorize.py runtime/dsh-smoke
 sh web/dashboard.sh start
 ```
 
-打开 [家庭管家](http://127.0.0.1:8765/)，点「连接 Home Assistant」，在 Home Assistant 完成授权。回来后按房间浏览设备，点击设备查看底层实体，或手动刷新。页面显示 Home Assistant 设备注册表里的设备与启用实体，状态取自 Home Assistant。设备时间表示 Home Assistant 的上报或更新时间。
+打开 [家庭管家](http://127.0.0.1:8765/)，点「连接 Home Assistant」，在 Home Assistant 完成授权。回来后按房间浏览设备，点击设备查看底层实体，或手动刷新。页面显示 Home Assistant 设备注册表里的设备与启用实体。飞利浦饮水机的四项设备读数使用设备最后上报时间，其余时间通常来自 Home Assistant 的状态更新时间。
 
-服务仅在 Mac 本机访问，由当前 Mac 登录会话托管。`sh web/dashboard.sh status` 查看是否运行，`sh web/dashboard.sh stop` 停止页面。页面授权存于服务内存，会话最长八小时，退出时请求 Home Assistant 撤销授权。重新启动页面服务后需重新连接。
+服务仅在运行它的电脑上访问。在 Mac 上，`sh web/dashboard.sh status` 可查看页面服务状态，`sh web/dashboard.sh stop` 可单独停止页面。页面授权存于服务内存，会话最长八小时，退出时请求 Home Assistant 撤销授权。重新启动页面服务后需重新连接。
+
+### 查看摄像头实时画面
+
+首次配置播放器时，在项目目录运行 `npm ci --prefix web --registry=https://registry.npmjs.org`。家庭管家只有一台通过 Home Assistant 接入的摄像头时，授权后会在「全屋设备」顶部直接显示摄像头模块并静音播放。点击「停止播放」可暂停取流，点击「播放」可继续。如果摄像头提供多路码流，可以在模块中切换。视频由本机家庭管家通过已有的 Home Assistant 授权转发。
 
 ### 启用 Agent 对话
 
@@ -77,6 +119,12 @@ HOUSEHOLD_AGENT_API_KEY=填入自己的模型密钥
 HOUSEHOLD_AGENT_MODEL=deepseek-v4-flash
 ```
 
-默认模型服务为 `https://api.deepseek.com`，可用 `HOUSEHOLD_AGENT_BASE_URL` 指定兼容的 HTTPS 或本机回环 HTTP 服务。DSH 安装在其他目录时，用绝对路径设置 `HOUSEHOLD_DSH_PREFIX`。保存后用 `sh web/dashboard.sh stop` 和 `sh web/dashboard.sh start` 重启页面服务。
+默认模型服务为 `https://api.deepseek.com`，可用 `HOUSEHOLD_AGENT_BASE_URL` 指定兼容的 HTTPS 或本机回环 HTTP 服务。DSH 安装在其他目录时，用绝对路径设置 `HOUSEHOLD_DSH_PREFIX`。保存后重启页面服务。Mac 可单独运行 `sh web/dashboard.sh stop` 和 `sh web/dashboard.sh start`，Windows 可用上面的关闭和启动脚本。
 
-启动对话后，消息和技能查询到的必要设备状态会发送给所配置的模型。Home Assistant 授权和模型密钥由本机后端处理。当前 Agent 只读，可先用「主卧现在湿度多少，除湿机开着吗？」验证。
+「管家对话」右上角的「思考模式」默认关闭，切换后对下一条发送的消息生效。开启后，在回复中点「思考过程」即可展开或折叠模型实时返回的内容。兼容服务需支持 DeepSeek 的 `thinking` 参数，并通过流式响应返回 `reasoning_content` 才能显示思考过程。
+
+启动对话后，消息和技能查询到的必要设备状态会发送给所配置的模型。Home Assistant 授权和模型密钥由本机后端处理。状态查询和设备排障均为只读。
+
+可以问「客厅扫地机器人为什么状态未知？查一下 Home Assistant 日志和厂商错误码。」排障工具先匹配一台设备，再读取状态和它关联的近期警告、错误摘要。读取 Home Assistant 系统日志需要通过已有的管理员会话授权；非管理员仍可读取有权限的设备状态。科沃斯集成提供状态、电量请求的厂商错误码。送给模型的排障证据只包含筛选后的日志类别、时间、接口名和错误码，原始日志和凭据保存在本机。
+
+可以说「把主卧除湿机调到 55%」。湿度工具使用当前 Home Assistant 会话的控制权限，匹配一台加湿器或除湿机，并校验设备的目标湿度范围。目标值已经一致时直接返回。提交后先回读 Home Assistant 记录的目标值。结果仍待确认时，工具按当前会话的权限查询相关日志摘要，并在对话里展示回读和日志检查结果。提交结果不明时仅继续只读排查。设备侧是否生效可在米家 App 或设备面板上核对。

@@ -1,0 +1,10 @@
+{
+    "domain": "household_ecovacs",
+    "name": "家庭管家 · 科沃斯",
+    "codeowners": [],
+    "config_flow": true,
+    "documentation": "https://github.com/ecovacs-ai/ecovacs-skills-deebot-control/blob/main/references/api.md",
+    "integration_type": "device",
+    "iot_class": "cloud_polling",
+    "version": "0.1.0"
+}

@@ -1,3 +1,5 @@
+import { collectDeviceDiagnostics, summarizeSystemLog } from './diagnostics.mjs'
+
 export const haOrigin = 'http://127.0.0.1:8123'
 
 export class HomeAssistantError extends Error {
@@ -26,15 +28,20 @@ export async function haForm(path, fields) {
   if (path === '/auth/token') return response.json()
 }
 
-const queries = [
+const registryQueries = [
   'get_states',
   'config/device_registry/list',
   'config/entity_registry/list',
   'config/area_registry/list',
 ]
 
-function readRegistries(accessToken) {
+function readHomeAssistant(accessToken, queries, failureMessage, { signal } = {}) {
   return new Promise((resolve, reject) => {
+    const cancelledError = () => new HomeAssistantError('Home Assistant 读取已取消。', 408)
+    if (signal?.aborted) {
+      reject(cancelledError())
+      return
+    }
     const socketUrl = new URL('/api/websocket', haOrigin)
     socketUrl.protocol = 'ws:'
     const socket = new WebSocket(socketUrl)
@@ -46,6 +53,7 @@ function readRegistries(accessToken) {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
       socket.close()
       if (error) reject(error)
       else resolve(queries.map((_, index) => responses.get(index + 1)))
@@ -65,11 +73,16 @@ function readRegistries(accessToken) {
       } else if (message.type === 'auth_invalid') {
         finish(new HomeAssistantError('Home Assistant 授权已失效，请重新连接。', 401))
       } else if (message.type === 'auth_ok') {
-        queries.forEach((type, index) => socket.send(JSON.stringify({ id: index + 1, type })))
+        queries.forEach((query, index) => {
+          const command = typeof query === 'string' ? { type: query } : query
+          socket.send(JSON.stringify({ ...command, id: index + 1 }))
+        })
       } else if (message.type === 'result') {
         if (!Number.isInteger(message.id) || message.id < 1 || message.id > queries.length) return
-        if (!message.success || !Array.isArray(message.result)) {
-          finish(new HomeAssistantError('Home Assistant 暂时无法提供完整的设备清单。'))
+        const query = queries[message.id - 1]
+        if (!message.success || (typeof query === 'string' && !Array.isArray(message.result))) {
+          const status = query === 'system_log/list' && message.error?.code === 'unauthorized' ? 403 : 502
+          finish(new HomeAssistantError(failureMessage, status))
           return
         }
         responses.set(message.id, message.result)
@@ -79,8 +92,13 @@ function readRegistries(accessToken) {
     function disconnected() {
       finish(new HomeAssistantError('暂时连不上 Home Assistant，请检查它是否在运行。'))
     }
+    function abort() {
+      finish(cancelledError())
+    }
     socket.addEventListener('error', disconnected)
     socket.addEventListener('close', disconnected)
+    signal?.addEventListener('abort', abort, { once: true })
+    if (signal?.aborted) abort()
   })
 }
 
@@ -91,8 +109,10 @@ const displayAttributes = [
   'target_temperature_high', 'target_temperature_low', 'volume_level', 'is_volume_muted',
 ]
 const credentialName = /password|passphrase|access.?token|api.?key|密码|密钥/i
+const deviceReportTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/u
+const philipsDeviceMeasurements = new Set(['preset_temperature', 'preset_volume', 'purified_tds', 'filter_life'])
 
-function normalize([states, deviceRegistry, entityRegistry, areaRegistry]) {
+function normalize([states, deviceRegistry, entityRegistry, areaRegistry], includeDiagnostics) {
   const statesById = new Map(states.map((state) => [state.entity_id, state]))
   const areaNames = new Map(areaRegistry.map((area) => [area.area_id, area.name]))
   const devices = new Map(deviceRegistry.filter((device) => device.entry_type !== 'service').map((device) => [device.id, {
@@ -102,6 +122,7 @@ function normalize([states, deviceRegistry, entityRegistry, areaRegistry]) {
     manufacturer: device.manufacturer || null,
     model: device.model || null,
     entities: [],
+    ...(includeDiagnostics ? { diagnostics: { integrations: [], ecovacsEntries: [], vendorErrors: [] } } : {}),
   }]))
 
   for (const entry of entityRegistry) {
@@ -110,7 +131,16 @@ function normalize([states, deviceRegistry, entityRegistry, areaRegistry]) {
     const raw = statesById.get(entry.entity_id)
     const name = entry.name || entry.original_name || raw?.attributes?.friendly_name || entry.entity_id
     if (credentialName.test(`${entry.entity_id} ${name}`)) continue
+    if (includeDiagnostics) collectDeviceDiagnostics(device.diagnostics, entry, raw)
+    const philipsWater = entry.platform === 'household_philips_water'
+    if (philipsWater) device.philipsWater = true
     const domain = entry.entity_id.split('.')[0]
+    const deviceMeasurement = philipsWater && domain === 'sensor' &&
+      (raw?.attributes?.device_measurement === true || philipsDeviceMeasurements.has(entry.translation_key))
+    const deviceTime = raw?.attributes?.device_reported_at
+    const validDeviceTime = typeof deviceTime === 'string' && deviceReportTimestamp.test(deviceTime) && Number.isFinite(Date.parse(deviceTime))
+      ? deviceTime : null
+    const reportedAt = deviceMeasurement ? validDeviceTime : raw?.last_reported ?? raw?.last_updated ?? raw?.last_changed ?? null
     const attributes = {}
     for (const key of displayAttributes) {
       const value = raw?.attributes?.[key]
@@ -124,7 +154,8 @@ function normalize([states, deviceRegistry, entityRegistry, areaRegistry]) {
       domain,
       state: raw?.state ?? 'unavailable',
       unit: raw?.attributes?.unit_of_measurement ?? null,
-      reportedAt: raw?.last_reported ?? raw?.last_updated ?? raw?.last_changed ?? null,
+      reportedAt,
+      ...(deviceMeasurement ? { deviceMeasurement: true } : {}),
       attributes,
     })
   }
@@ -139,6 +170,142 @@ function normalize([states, deviceRegistry, entityRegistry, areaRegistry]) {
   }
 }
 
-export async function readDevices(accessToken) {
-  return normalize(await readRegistries(accessToken))
+export async function readDevices(accessToken, { includeDiagnostics = false, signal } = {}) {
+  const registries = await readHomeAssistant(accessToken, registryQueries, 'Home Assistant 暂时无法提供完整的设备清单。', { signal })
+  return normalize(registries, includeDiagnostics)
+}
+
+export async function openCameraStream(accessToken, entityId, { signal } = {}) {
+  const [result] = await readHomeAssistant(accessToken, [{
+    type: 'camera/stream', entity_id: entityId, format: 'hls',
+  }], 'Home Assistant 暂时无法打开实时画面。', { signal })
+  const path = /^(\/api\/hls\/[a-f0-9]+\/)master_playlist\.m3u8$/.exec(result?.url)
+  if (!path) throw new HomeAssistantError('Home Assistant 返回了无法识别的视频地址。')
+  return path[1]
+}
+
+function humidityRequestSignal(signal) {
+  const timeout = AbortSignal.timeout(8000)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
+
+async function readTargetHumidity(headers, entityId, signal) {
+  if (signal?.aborted) return null
+  try {
+    const response = await fetch(`${haOrigin}/api/states/${entityId}`, {
+      headers,
+      cache: 'no-store',
+      redirect: 'error',
+      signal: humidityRequestSignal(signal),
+    })
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {})
+      return null
+    }
+    const state = await response.json()
+    if (state?.entity_id !== entityId || !['on', 'off'].includes(state.state)) return null
+    const observed = state.attributes?.humidity
+    return Number.isFinite(observed) && observed >= 0 && observed <= 100 ? observed : null
+  } catch {
+    return null
+  }
+}
+
+export async function setTargetHumidity(accessToken, entityId, humidity, { signal } = {}) {
+  if (typeof entityId !== 'string' || !/^humidifier\.[a-z0-9_]+$/.test(entityId) ||
+      !Number.isInteger(humidity) || humidity < 0 || humidity > 100) {
+    throw new HomeAssistantError('请指定一个加湿器或除湿机实体及 0 到 100 之间的整数湿度。', 400)
+  }
+  if (signal?.aborted) throw new HomeAssistantError('湿度设置请求已取消。', 408)
+
+  const headers = { Authorization: `Bearer ${accessToken}` }
+  let response
+  try {
+    response = await fetch(`${haOrigin}/api/services/humidifier/set_humidity`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entity_id: entityId, humidity }),
+      redirect: 'error',
+      signal: humidityRequestSignal(signal),
+    })
+  } catch {
+    // A network failure can occur after Home Assistant has received the command.
+  }
+  response?.body?.cancel().catch(() => {})
+  if (response?.status === 401) throw new HomeAssistantError('Home Assistant 授权已失效，请重新连接。', 401)
+
+  const observedHumidity = signal?.aborted ? undefined : await readTargetHumidity(headers, entityId, signal)
+  if (response?.ok) return observedHumidity ?? null
+
+  let error
+  if (!response || response.status === 408 || response.status >= 500) {
+    error = new HomeAssistantError('未能确认 Home Assistant 是否执行了湿度设置。', 504)
+  } else if (response.status === 403) {
+    error = new HomeAssistantError('当前 Home Assistant 账号无权设置这台设备的湿度。', 403)
+  } else {
+    error = new HomeAssistantError('Home Assistant 拒绝了这次湿度设置。')
+  }
+  if (response) error.homeAssistantStatus = response.status
+  if (observedHumidity !== undefined) error.observedHumidity = observedHumidity
+  throw error
+}
+
+export async function setWaterDispenserPreset(accessToken, deviceId, { temperatureC, temperatureMode, volumeMl }, { signal } = {}) {
+  if (typeof deviceId !== 'string' || !/^[a-f0-9]{32}$/.test(deviceId) ||
+      (temperatureC === undefined && temperatureMode === undefined && volumeMl === undefined) ||
+      (temperatureC !== undefined && temperatureMode !== undefined) ||
+      (temperatureC !== undefined && (!Number.isInteger(temperatureC) || temperatureC < 0 || temperatureC > 100)) ||
+      (temperatureMode !== undefined && !['ambient', 'ice'].includes(temperatureMode)) ||
+      (volumeMl !== undefined && (!Number.isInteger(volumeMl) || volumeMl < 1 || volumeMl > 9999))) {
+    throw new HomeAssistantError('请指定饮水机及有效的水温或水量预设。', 400)
+  }
+  if (signal?.aborted) throw new HomeAssistantError('饮水机请求已取消。', 408)
+
+  const timeout = AbortSignal.timeout(45_000)
+  let response
+  try {
+    response = await fetch(`${haOrigin}/api/services/household_philips_water/set_preset?return_response`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: deviceId, temperature_c: temperatureC, temperature_mode: temperatureMode, volume_ml: volumeMl,
+      }),
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    })
+  } catch {
+    return { status: 'unconfirmed' }
+  }
+
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {})
+    if (response.status === 401) throw new HomeAssistantError('Home Assistant 授权已失效，请重新连接。', 401)
+    if (response.status === 403) return { status: 'permission_denied' }
+    if (response.status === 400 || response.status === 404) return { status: 'unavailable' }
+    return { status: 'unconfirmed' }
+  }
+  try {
+    const { service_response: result } = await response.json()
+    return result && typeof result.status === 'string' ? result : { status: 'unconfirmed' }
+  } catch {
+    return { status: 'unconfirmed' }
+  }
+}
+
+export async function readDeviceDiagnostics(accessToken, device, { signal } = {}) {
+  const diagnostics = device?.diagnostics
+  const vendorErrors = diagnostics?.vendorErrors ?? []
+  if (!diagnostics?.integrations.length) {
+    return { homeAssistantLog: { status: 'unavailable', entries: [] }, vendorErrors }
+  }
+
+  let homeAssistantLog
+  try {
+    const [records] = await readHomeAssistant(accessToken, ['system_log/list'], 'Home Assistant 暂时无法提供系统日志。', { signal })
+    homeAssistantLog = { status: 'ok', entries: summarizeSystemLog(records, diagnostics) }
+  } catch (error) {
+    if (error instanceof HomeAssistantError && error.status === 401) throw error
+    homeAssistantLog = { status: error?.status === 403 ? 'permission_denied' : 'unavailable', entries: [] }
+  }
+  return { homeAssistantLog, vendorErrors }
 }
