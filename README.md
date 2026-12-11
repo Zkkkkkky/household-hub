@@ -104,11 +104,33 @@ sh web/dashboard.sh start
 
 打开 [家庭管家](http://127.0.0.1:8765/)，点「连接 Home Assistant」，在 Home Assistant 完成授权。回来后按房间浏览设备，点击设备查看底层实体，或手动刷新。页面显示 Home Assistant 设备注册表里的设备与启用实体。飞利浦饮水机的四项设备读数使用设备最后上报时间，其余时间通常来自 Home Assistant 的状态更新时间。
 
-服务仅在运行它的电脑上访问。在 Mac 上，`sh web/dashboard.sh status` 可查看页面服务状态，`sh web/dashboard.sh stop` 可单独停止页面。页面授权存于服务内存，会话最长八小时，退出时请求 Home Assistant 撤销授权。重新启动页面服务后需重新连接。
+默认使用运行服务的电脑上的本机地址。在 Mac 上，`sh web/dashboard.sh status` 可查看页面服务状态，`sh web/dashboard.sh stop` 可单独停止页面。页面授权存于服务内存，会话最长八小时，退出时请求 Home Assistant 撤销授权。重新启动页面服务后需重新连接。
 
 ### 查看摄像头实时画面
 
 首次配置播放器时，在项目目录运行 `npm ci --prefix web --registry=https://registry.npmjs.org`。家庭管家只有一台通过 Home Assistant 接入的摄像头时，授权后会在「全屋设备」顶部直接显示摄像头模块并静音播放。点击「停止播放」可暂停取流，点击「播放」可继续。如果摄像头提供多路码流，可以在模块中切换。视频由本机家庭管家通过已有的 Home Assistant 授权转发。
+
+### 从手机访问家里的 Windows 实例
+
+手机浏览器打开家庭管家后，可以用底部页签切换「全屋设备」和「管家对话」。切到对话时会暂停摄像头取流，返回设备页时会重新打开画面。手机上的设备操作继续使用当前 Home Assistant 账号的权限。
+
+在家中 Windows 电脑运行本项目的看板和 Home Assistant，并先验证该电脑上的 Home Assistant 能看到酷豆丁画面。让手机与 Windows 加入同一个 Tailscale 网络。将访问权限限定在获准的家庭设备与两个 HTTPS 端口。看板与 Home Assistant 继续使用本机回环地址监听。
+
+在 Windows 上先用 `tailscale serve status` 核对端口，再为两个本机服务分别配置私有 HTTPS 入口。若更改过看板的本机端口，将示例中的 `8765` 替换为实际端口。 [Tailscale Serve 文档](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+```powershell
+tailscale serve --bg --https=443 http://127.0.0.1:8765
+tailscale serve --bg --https=8443 http://127.0.0.1:8123
+```
+
+从 `tailscale serve status` 取两个 HTTPS 来源，将它们分别写入 Windows 项目的 `runtime/dashboard.env`。下方主机名为示例。
+
+```dotenv
+HOUSEHOLD_PAGE_HTTPS_ORIGIN=https://home-pc.example.ts.net
+HOUSEHOLD_HA_HTTPS_ORIGIN=https://home-pc.example.ts.net:8443
+```
+
+在 Windows 本机打开 Home Assistant 的「设置 → 系统 → 网络」，为反向代理开启 `Trust X-Forwarded-For`，在 `Trusted proxies` 仅填写 Home Assistant 实际收到的直接代理 IP。Docker 有端口转发时，以 Home Assistant 日志显示的来源 IP 为准。然后重启看板服务，在手机用第一个 HTTPS 地址访问并按提示完成 Home Assistant 授权。手机使用移动数据时可在「全屋设备」验证实时画面。 [Home Assistant 反向代理说明](https://www.home-assistant.io/integrations/http/#reverse-proxies)
 
 ### 启用 Agent 对话
 

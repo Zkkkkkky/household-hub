@@ -3,6 +3,7 @@ const deviceGroups = byId('device-groups')
 const deviceError = byId('device-error')
 const deviceSearch = byId('device-search')
 const snapshotTime = byId('snapshot-time')
+const roomFilters = byId('room-filters')
 const refreshButton = byId('refresh')
 const connectionLabel = byId('connection-label')
 const signIn = byId('sign-in')
@@ -17,6 +18,8 @@ const thinkingMode = byId('thinking-mode')
 const messageInput = byId('message')
 const sendButton = byId('send-message')
 const samplePrompt = byId('sample-prompt')
+const workspace = document.querySelector('.workspace')
+const singlePanelLayout = window.matchMedia('(max-width: 900px)')
 
 const state = {
     session: null,
@@ -27,6 +30,7 @@ const state = {
     sending: false,
     signingOut: false,
     detailId: null,
+    room: '',
     generation: 0,
 }
 let cameraFeed = null
@@ -157,7 +161,6 @@ async function requestChat(message, thinking, onReasoning) {
 
 function renderSession() {
     const authenticated = Boolean(state.session?.authenticated)
-    byId('rail-connection').classList.toggle('connected', authenticated)
     connectionLabel.classList.toggle('connected', authenticated)
     if (authenticated) {
         connectionLabel.textContent = 'Home Assistant 已连接'
@@ -169,12 +172,13 @@ function renderSession() {
     signIn.hidden = authenticated || !state.session
     signOut.hidden = !authenticated
     signOut.disabled = state.signingOut
+    byId('device-toolbar').hidden = !authenticated
     refreshButton.disabled = !authenticated || state.refreshing
-    refreshButton.textContent = state.refreshing ? '刷新中…' : '刷新'
+    refreshButton.textContent = state.refreshing ? '刷新中…' : '刷新设备'
     deviceSearch.disabled = !authenticated || !state.snapshot
 
     const configured = state.session?.agentConfigured
-    let agentStatus = '正在检查 Agent'
+    let agentStatus = '正在连接管家'
     let notice = ''
     if (state.session) {
         if (!authenticated) {
@@ -202,18 +206,13 @@ function renderSession() {
     sendButton.textContent = state.sending ? '查询中…' : '发送'
 }
 
-function emptyDevices(title, message, allowConnect = false) {
+function emptyDevices(title, message) {
     const empty = element('div', 'empty-state')
     const icon = element('span', 'empty-icon')
     icon.setAttribute('aria-hidden', 'true')
     icon.append(element('span', 'icon-grid'))
     empty.append(icon, element('h2', null, title))
     if (message) empty.append(element('p', null, message))
-    if (allowConnect) {
-        const link = element('a', 'button button-primary', '连接 Home Assistant')
-        link.href = '/auth/login'
-        empty.append(link)
-    }
     deviceGroups.replaceChildren(empty)
 }
 
@@ -266,18 +265,27 @@ function quickReadings(device, primary) {
 function createCard(device) {
     const primary = primaryEntity(device)
     const button = element('button', 'device-card')
+    const hasLiveView = homeCamera.deviceId === device.id
     button.type = 'button'
-    button.setAttribute('aria-label', `查看${device.name}的详情`)
-    button.setAttribute('aria-haspopup', 'dialog')
-    button.addEventListener('click', () => openDetails(device))
+    if (hasLiveView) {
+        button.addEventListener('click', () => homeCamera.title.focus())
+    } else {
+        button.setAttribute('aria-haspopup', 'dialog')
+        button.addEventListener('click', () => openDetails(device))
+    }
+    const name = element('span', 'card-name', device.name)
+    name.id = `card-name-${device.id}`
     const label = element('span')
-    label.append(element('span', 'card-name', device.name))
+    label.append(name)
     const metadata = deviceMetadata(device)
     if (metadata) label.append(element('span', 'card-subtitle', metadata))
     const glyph = element('span', 'device-glyph', device.philipsWater ? '水' : deviceTypes.get(primary?.domain)?.label || '家')
     glyph.setAttribute('aria-hidden', 'true')
+    glyph.dataset.kind = device.philipsWater ? 'water' : primary?.domain ?? ''
     const header = element('span', 'card-header')
-    header.append(glyph, label)
+    const arrow = element('span', 'card-arrow')
+    arrow.setAttribute('aria-hidden', 'true')
+    header.append(glyph, label, arrow)
     const waterSensors = device.philipsWater ? device.entities.filter((entity) => entity.domain === 'sensor') : []
     const hasDeviceMeasurements = waterSensors.some((entity) => entity.deviceMeasurement)
     const readings = waterSensors.length ? waterSensors.map((entity) => [
@@ -291,8 +299,14 @@ function createCard(device) {
         if (reported) reading.append(element('span', 'reading-time', reported))
         metrics.append(reading)
     }
-    const detail = hasDeviceMeasurements ? '时间为设备最后上报' : `${device.entities.length} 个实体`
-    button.append(header, metrics, element('span', 'device-detail-meta', detail))
+    const detail = hasLiveView ? '查看实时画面' : hasDeviceMeasurements
+        ? '时间为设备最后上报' : `${device.entities.length} 个实体`
+    const footer = element('span', 'device-detail-meta', detail)
+    footer.id = `card-detail-${device.id}`
+    metrics.id = `card-readings-${device.id}`
+    button.setAttribute('aria-labelledby', name.id)
+    button.setAttribute('aria-describedby', `${metrics.id} ${footer.id}`)
+    button.append(header, metrics, footer)
     return button
 }
 
@@ -303,23 +317,44 @@ function isMatch(device, query) {
     return searchValues.some((value) => typeof value === 'string' && value.toLocaleLowerCase().includes(query))
 }
 
+function renderRoomFilters(devices) {
+    const rooms = [...new Set(devices.map(roomOf))]
+    roomFilters.hidden = rooms.length < 2
+    if (roomFilters.hidden || !rooms.includes(state.room)) state.room = ''
+    const choices = ['', ...rooms]
+    const buttons = [...roomFilters.children]
+    if (buttons.length !== choices.length || buttons.some((button, index) => button.dataset.room !== choices[index])) {
+        roomFilters.replaceChildren(...choices.map((room) => {
+            const button = element('button', 'room-filter', room || '全部房间')
+            button.type = 'button'
+            button.dataset.room = room
+            return button
+        }))
+    }
+    for (const button of roomFilters.children) {
+        button.setAttribute('aria-pressed', String(button.dataset.room === state.room))
+    }
+}
+
 function renderDevices() {
     const all = state.snapshot?.devices ?? []
     const hasSnapshot = Boolean(state.snapshot)
     const rooms = new Set(all.map((device) => device.room?.trim()).filter(Boolean))
+    byId('device-overview').hidden = !hasSnapshot
     byId('device-count').textContent = hasSnapshot ? all.length : '—'
     byId('room-count').textContent = hasSnapshot ? rooms.size : '—'
     byId('available-count').textContent = hasSnapshot ? all.filter((device) => device.entities.some(isAvailable)).length : '—'
     const updated = formatTime(state.snapshot?.updatedAt)
     showNotice(snapshotTime, updated ? `${state.deviceError ? '上次成功读取' : '最近读取'} ${updated}` : '')
     showNotice(deviceError, state.deviceError)
+    renderRoomFilters(all)
     deviceGroups.setAttribute('aria-busy', String(state.refreshing && !hasSnapshot))
 
     if (!state.session) {
         return emptyDevices(state.sessionError ? '暂时无法读取设备' : '正在连接家庭设备', state.sessionError)
     }
     if (!state.session.authenticated) {
-        return emptyDevices('还未连接设备', '授权后可按房间查看在 Home Assistant 中接入的设备和状态。', true)
+        return emptyDevices('还未连接设备', '连接 Home Assistant 后，即可查看各房间的设备和实时画面。')
     }
     if (!hasSnapshot) {
         return emptyDevices(state.deviceError ? '暂时无法读取设备' : '正在读取设备', state.deviceError ? '可以使用上方的刷新按钮重试。' : '')
@@ -331,18 +366,18 @@ function renderDevices() {
     const query = deviceSearch.value.trim().toLocaleLowerCase()
     const groups = new Map()
     for (const device of all) {
-        if (!isMatch(device, query)) continue
         const room = roomOf(device)
+        if ((state.room && room !== state.room) || !isMatch(device, query)) continue
         if (!groups.has(room)) groups.set(room, [])
         groups.get(room).push(device)
     }
-    if (!groups.size) return emptyDevices('没有匹配的设备', '试试房间名称、设备名称或实体名称。')
+    if (!groups.size) return emptyDevices('没有匹配的设备', '可以更换搜索词或选择其他房间。')
 
     const fragment = document.createDocumentFragment()
     for (const [room, devices] of groups) {
         const section = element('section', 'room-group')
         const heading = element('header', 'room-header')
-        heading.append(element('h2', null, room), element('span', null, `${devices.length} 台设备`))
+        heading.append(element('h3', null, room), element('span', null, `${devices.length} 台设备`))
         const grid = element('div', 'room-grid')
         grid.append(...devices.map(createCard))
         section.append(heading, grid)
@@ -358,10 +393,18 @@ function cameraControls(prefix) {
         profile: byId(`${prefix}-profile`),
         profiles: byId(`${prefix}-profiles`),
         toggle: byId(`${prefix}-toggle`),
+        live: byId(`${prefix}-live`),
         status: byId(`${prefix}-status`),
         frame: byId(`${prefix}-frame`),
         deviceId: null,
     }
+}
+
+function setCameraState(view, status, button, message = '') {
+    view.section.dataset.state = status
+    view.live.hidden = status !== 'playing'
+    view.toggle.textContent = button
+    showNotice(view.status, message)
 }
 
 function stopCamera(view, message = '') {
@@ -376,9 +419,18 @@ function stopCamera(view, message = '') {
         feed.video.load()
     }
     view.frame.replaceChildren()
-    view.frame.hidden = true
-    view.toggle.textContent = '播放'
-    showNotice(view.status, message)
+    if (message) setCameraState(view, 'error', '重试', message)
+    else if (view.toggle.disabled) setCameraState(view, 'unavailable', '播放', '摄像头当前不可用')
+    else setCameraState(view, 'idle', '播放', '点击播放查看实时画面')
+}
+
+function startVideo(feed) {
+    feed.video.play().catch((error) => {
+        if (cameraFeed !== feed || error.name !== 'NotAllowedError') return
+        window.clearTimeout(feed.timeout)
+        feed.needsTap = true
+        setCameraState(feed.view, 'paused', '播放', '点击播放开始观看')
+    })
 }
 
 async function playCamera(view) {
@@ -390,31 +442,42 @@ async function playCamera(view) {
     video.controls = true
     video.playsInline = true
     video.autoplay = true
+    video.defaultMuted = true
     video.muted = true
     video.setAttribute('aria-label', '摄像头实时画面')
-    const feed = { view, video, hls: null, timeout: null }
+    const feed = { view, video, hls: null, timeout: null, needsTap: false }
     function playbackFailed(message = '暂时无法播放，请重试。') {
         if (cameraFeed === feed) stopCamera(view, message)
     }
     video.addEventListener('canplay', () => {
+        if (cameraFeed === feed && video.paused) startVideo(feed)
+    }, { once: true })
+    video.addEventListener('playing', () => {
         if (cameraFeed !== feed) return
         window.clearTimeout(feed.timeout)
-        showNotice(view.status, '')
+        feed.needsTap = false
+        setCameraState(view, 'playing', '停止')
+    })
+    video.addEventListener('pause', () => {
+        if (cameraFeed !== feed || view.section.dataset.state !== 'playing') return
+        feed.needsTap = true
+        setCameraState(view, 'paused', '继续播放')
     })
     video.addEventListener('error', () => {
         if (!feed.hls) playbackFailed()
     })
     feed.timeout = window.setTimeout(() => {
-        if (cameraFeed === feed) stopCamera(view, '连接摄像头超时，请重试。')
+        if (cameraFeed === feed) stopCamera(view, '连接摄像头超时')
     }, 25_000)
     cameraFeed = feed
-    view.toggle.textContent = '停止播放'
-    showNotice(view.status, '正在连接摄像头…')
-    view.frame.hidden = false
+    setCameraState(view, 'loading', '取消', '正在连接摄像头…')
     view.frame.replaceChildren(video)
 
     const source = `/api/cameras/${encodeURIComponent(entityId)}/stream/master_playlist.m3u8`
-    const supportsNative = Boolean(video.canPlayType('application/vnd.apple.mpegurl'))
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src = source
+        return
+    }
     try {
         const { default: Hls } = await import('/vendor/hls.js')
         if (cameraFeed !== feed) return
@@ -441,8 +504,13 @@ async function playCamera(view) {
         feed.hls?.destroy()
         feed.hls = null
     }
-    if (supportsNative) video.src = source
-    else playbackFailed('当前浏览器暂时无法播放实时画面。')
+    playbackFailed('当前浏览器暂时无法播放实时画面。')
+}
+
+function cameraProfileLabel(camera) {
+    const label = labelOf(camera)
+    const profile = /^PROFILE_(\d+)$/i.exec(label)
+    return profile ? `视频源 ${Number(profile[1]) + 1}` : label
 }
 
 function renderCameraView(view, device) {
@@ -457,10 +525,10 @@ function renderCameraView(view, device) {
     if (!keepSelection && cameraFeed?.view === view) stopCamera(view)
     if (view.profiles.options.length !== available.length || available.some((camera, index) => {
         const option = view.profiles.options[index]
-        return option.value !== camera.id || option.textContent !== labelOf(camera)
+        return option.value !== camera.id || option.textContent !== cameraProfileLabel(camera)
     })) {
         view.profiles.replaceChildren(...available.map((camera) => {
-            const option = element('option', null, labelOf(camera))
+            const option = element('option', null, cameraProfileLabel(camera))
             option.value = camera.id
             return option
         }))
@@ -470,13 +538,13 @@ function renderCameraView(view, device) {
     view.profile.hidden = available.length < 2
     view.toggle.disabled = available.length === 0
     if (view.toggle.disabled || !wasAvailable) {
-        showNotice(view.status, view.toggle.disabled ? '摄像头当前不可用。' : '')
+        stopCamera(view)
     }
 }
 
 function autoplayHomeCamera() {
-    if (!homeCameraAutoplay || state.signingOut || detailDialog.open || cameraFeed ||
-        !homeCamera.profiles.value || !['', '#devices'].includes(location.hash)) return
+    if (!homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || cameraFeed ||
+        !homeCamera.profiles.value || workspace.dataset.page !== 'devices') return
     homeCameraAutoplay = false
     void playCamera(homeCamera)
 }
@@ -545,6 +613,7 @@ function clearConnection(error = '') {
     thinkingMode.checked = false
     messageInput.value = ''
     deviceSearch.value = ''
+    state.room = ''
     renderSession()
     renderDevices()
 }
@@ -723,15 +792,30 @@ async function disconnect() {
 }
 
 function markNavigation() {
-    const target = location.hash === '#agent' ? '#agent' : '#devices'
+    const page = location.hash === '#agent' ? 'agent' : 'devices'
+    const previous = workspace.dataset.page
+    const singlePanel = singlePanelLayout.matches
+    workspace.dataset.page = page
+    byId('workspace-title').textContent = singlePanel && page === 'agent' ? '管家对话' : '全屋设备'
     for (const link of document.querySelectorAll('.nav-link')) {
-        if (link.getAttribute('href') === target) link.setAttribute('aria-current', 'location')
+        if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel ? 'page' : 'location')
         else link.removeAttribute('aria-current')
     }
+    if (singlePanel && previous !== page) {
+        window.scrollTo(0, 0)
+        if (page === 'devices') homeCameraAutoplay = true
+    }
+    if (singlePanel && page === 'agent' && cameraFeed?.view === homeCamera) stopCamera(homeCamera)
     autoplayHomeCamera()
 }
 
 deviceSearch.addEventListener('input', renderDevices)
+roomFilters.addEventListener('click', (event) => {
+    const button = event.target.closest('.room-filter')
+    if (!button || state.room === button.dataset.room) return
+    state.room = button.dataset.room
+    renderDevices()
+})
 refreshButton.addEventListener('click', loadDevices)
 signOut.addEventListener('click', disconnect)
 detailDialog.addEventListener('close', () => {
@@ -740,13 +824,25 @@ detailDialog.addEventListener('close', () => {
     autoplayHomeCamera()
 })
 for (const view of [homeCamera, detailCamera]) {
-    view.profiles.addEventListener('change', () => stopCamera(view))
+    view.profiles.addEventListener('change', () => {
+        if (cameraFeed?.view === view) void playCamera(view)
+        else stopCamera(view)
+    })
     view.toggle.addEventListener('click', () => {
         if (view === homeCamera) homeCameraAutoplay = false
-        if (cameraFeed?.view === view) stopCamera(view)
-        else void playCamera(view)
+        if (cameraFeed?.view !== view) void playCamera(view)
+        else if (cameraFeed.needsTap) startVideo(cameraFeed)
+        else stopCamera(view)
     })
 }
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden && singlePanelLayout.matches && cameraFeed?.view === homeCamera) {
+        homeCameraAutoplay = true
+        stopCamera(homeCamera)
+    } else if (!document.hidden) {
+        autoplayHomeCamera()
+    }
+})
 window.addEventListener('pagehide', () => {
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
@@ -768,6 +864,7 @@ messageInput.addEventListener('keydown', (event) => {
     void sendMessage()
 })
 window.addEventListener('hashchange', markNavigation)
+singlePanelLayout.addEventListener('change', markNavigation)
 window.setInterval(() => {
     if (!document.hidden) void loadDevices()
 }, 30_000)

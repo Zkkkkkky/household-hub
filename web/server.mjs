@@ -11,7 +11,15 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) {
   throw new Error('HOUSEHOLD_PAGE_PORT 必须是 1024 到 65535 之间的端口')
 }
 const origin = `http://${host}:${port}`
-const clientId = `${origin}/`
+const sites = new Map([[`${host}:${port}`, { origin, authorizeOrigin: haOrigin, secure: false }]])
+const externalOrigin = process.env.HOUSEHOLD_PAGE_HTTPS_ORIGIN
+const externalHaOrigin = process.env.HOUSEHOLD_HA_HTTPS_ORIGIN
+if (externalOrigin || externalHaOrigin) {
+  const page = httpsOrigin('HOUSEHOLD_PAGE_HTTPS_ORIGIN', externalOrigin)
+  const ha = httpsOrigin('HOUSEHOLD_HA_HTTPS_ORIGIN', externalHaOrigin)
+  if (page.origin === ha.origin) throw new Error('家庭管家与 Home Assistant 的 HTTPS 地址需要使用不同的来源')
+  sites.set(page.host, { origin: page.origin, authorizeOrigin: ha.origin, secure: true })
+}
 const pending = new Map()
 const sessions = new Map()
 const activeHumidityChanges = new Set()
@@ -26,6 +34,20 @@ const assets = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
 ])
 
+function httpsOrigin(name, value) {
+  const url = value && URL.canParse(value) ? new URL(value) : null
+  if (url?.protocol !== 'https:' || (value !== url.origin && value !== `${url.origin}/`)) {
+    throw new Error(`${name} 必须是完整的 HTTPS 来源，只包含协议、主机和可选端口`)
+  }
+  return url
+}
+
+function requestSite(request) {
+  const site = sites.get(request.headers.host)
+  if (site?.secure && request.headers['x-forwarded-proto'] !== 'https') return null
+  return site
+}
+
 function nonce() {
   return randomBytes(32).toString('base64url')
 }
@@ -34,8 +56,8 @@ function cookies(request) {
   return new Map((request.headers.cookie ?? '').split(';').map((part) => part.trim().split('=', 2)))
 }
 
-function cookie(name, value, maxAge) {
-  return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`
+function cookie(site, name, value, maxAge) {
+  return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${site.secure ? '; Secure' : ''}`
 }
 
 function send(response, status, data) {
@@ -59,9 +81,10 @@ function endSession(id, session) {
   return revoke(session)
 }
 
-function sessionFor(id) {
+function sessionFor(id, site) {
   const session = sessions.get(id)
-  if (!session || session.mustEndAt > Date.now()) return session
+  if (!session || (site && session.site !== site)) return
+  if (session.mustEndAt > Date.now()) return session
   endSession(id, session).catch(() => {})
 }
 
@@ -69,7 +92,7 @@ async function accessToken(session) {
   if (session.accessExpiresAt > Date.now() + 30_000) return session.accessToken
   session.refreshing ??= (async () => {
     const tokens = await haForm('/auth/token', {
-      grant_type: 'refresh_token', client_id: clientId, refresh_token: session.refreshToken,
+      grant_type: 'refresh_token', client_id: `${session.site.origin}/`, refresh_token: session.refreshToken,
     })
     session.accessToken = tokens.access_token
     session.accessExpiresAt = Date.now() + tokens.expires_in * 1000
@@ -157,28 +180,28 @@ async function setHumidity(session, entityId, humidity, options) {
   }
 }
 
-function startLogin(response) {
+function startLogin(response, site) {
   if (pending.size >= 64) pending.delete(pending.keys().next().value)
   const state = nonce()
   const browserId = nonce()
   const verifier = nonce()
-  pending.set(state, { browserId, verifier, expiresAt: Date.now() + loginLifetime * 1000 })
-  const authorize = new URL('/auth/authorize', haOrigin)
+  pending.set(state, { site, browserId, verifier, expiresAt: Date.now() + loginLifetime * 1000 })
+  const authorize = new URL('/auth/authorize', site.authorizeOrigin)
   authorize.search = new URLSearchParams({
-    client_id: clientId,
-    redirect_uri: `${origin}/auth/callback`,
+    client_id: `${site.origin}/`,
+    redirect_uri: `${site.origin}/auth/callback`,
     state,
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256',
   })
-  redirect(response, authorize.href, [cookie(loginCookie, browserId, loginLifetime)])
+  redirect(response, authorize.href, [cookie(site, loginCookie, browserId, loginLifetime)])
 }
 
-async function finishLogin(response, query, browserCookies) {
+async function finishLogin(response, query, browserCookies, site) {
   const state = query.get('state')
   const attempt = pending.get(state)
-  const clearAttempt = cookie(loginCookie, '', 0)
-  if (!attempt || attempt.expiresAt < Date.now() || attempt.browserId !== browserCookies.get(loginCookie)) {
+  const clearAttempt = cookie(site, loginCookie, '', 0)
+  if (!attempt || attempt.site !== site || attempt.expiresAt < Date.now() || attempt.browserId !== browserCookies.get(loginCookie)) {
     redirect(response, '/?auth=failed', [clearAttempt])
     return
   }
@@ -191,16 +214,17 @@ async function finishLogin(response, query, browserCookies) {
 
   try {
     const tokens = await haForm('/auth/token', {
-      grant_type: 'authorization_code', client_id: clientId, code, code_verifier: attempt.verifier,
+      grant_type: 'authorization_code', client_id: `${site.origin}/`, code, code_verifier: attempt.verifier,
     })
     if (!tokens.access_token || !tokens.refresh_token || !Number.isFinite(tokens.expires_in)) {
       throw new Error('Home Assistant 返回了不完整的授权信息')
     }
     const id = nonce()
     const previousId = browserCookies.get(sessionCookie)
-    const previous = sessionFor(previousId)
+    const previous = sessionFor(previousId, site)
     if (previous) endSession(previousId, previous).catch(() => {})
     sessions.set(id, {
+      site,
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       accessExpiresAt: Date.now() + tokens.expires_in * 1000,
@@ -208,7 +232,7 @@ async function finishLogin(response, query, browserCookies) {
       history: [],
       chatting: false,
     })
-    redirect(response, '/', [clearAttempt, cookie(sessionCookie, id, sessionLifetime)])
+    redirect(response, '/', [clearAttempt, cookie(site, sessionCookie, id, sessionLifetime)])
   } catch {
     redirect(response, '/?auth=failed', [clearAttempt])
   }
@@ -286,16 +310,16 @@ async function respondToChat(request, response, session) {
   }
 }
 
-async function route(request, response) {
+async function route(request, response, site) {
   response.setHeader('Cache-Control', 'no-store')
   response.setHeader('Referrer-Policy', 'no-referrer')
   response.setHeader('X-Content-Type-Options', 'nosniff')
   response.setHeader('Content-Security-Policy', "default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
-  if (request.headers.host !== `${host}:${port}`) return send(response, 421, { error: '请通过本机地址打开家庭管家。' })
+  if (!site) return send(response, 421, { error: '请通过家庭管家配置的访问地址打开页面。' })
   const method = request.method
-  const url = new URL(request.url, origin)
-  if (url.origin !== origin) return send(response, 400, { error: '无效的本机请求。' })
-  if (method === 'POST' && request.headers.origin !== origin) return send(response, 403, { error: '请求必须来自家庭管家页面。' })
+  const url = new URL(request.url, site.origin)
+  if (url.origin !== site.origin) return send(response, 400, { error: '无效的家庭管家请求。' })
+  if (method === 'POST' && request.headers.origin !== site.origin) return send(response, 403, { error: '请求必须来自家庭管家页面。' })
 
   if (method === 'GET' || method === 'HEAD') {
     if (url.pathname === '/vendor/hls.js') {
@@ -322,11 +346,11 @@ async function route(request, response) {
 
   const browserCookies = cookies(request)
   const id = browserCookies.get(sessionCookie)
-  const session = sessionFor(id)
+  const session = sessionFor(id, site)
   if (method === 'GET') {
     if (url.pathname === '/api/health') return send(response, 200, { service: 'household-dashboard', status: 'ok' })
-    if (url.pathname === '/auth/login') return session ? redirect(response, '/') : startLogin(response)
-    if (url.pathname === '/auth/callback') return finishLogin(response, url.searchParams, browserCookies)
+    if (url.pathname === '/auth/login') return session ? redirect(response, '/') : startLogin(response, site)
+    if (url.pathname === '/auth/callback') return finishLogin(response, url.searchParams, browserCookies, site)
     if (url.pathname === '/api/session') return send(response, 200, { authenticated: Boolean(session), ...agentStatus() })
     if (url.pathname === '/api/devices' && session) return send(response, 200, await getDevices(session))
     const camera = cameraPath.exec(url.pathname)
@@ -336,7 +360,7 @@ async function route(request, response) {
     }
   }
   if (method === 'POST' && url.pathname === '/api/logout') {
-    response.setHeader('Set-Cookie', cookie(sessionCookie, '', 0))
+    response.setHeader('Set-Cookie', cookie(site, sessionCookie, '', 0))
     if (session) await endSession(id, session)
     return send(response, 200, { ok: true })
   }
@@ -353,14 +377,15 @@ function errorResponse(error) {
 }
 
 const server = createServer((request, response) => {
-  route(request, response).catch((error) => {
+  const site = requestSite(request)
+  route(request, response, site).catch((error) => {
     if (response.headersSent || response.destroyed) return
     const { status, error: message } = errorResponse(error)
-    if (status === 401) {
+    if (status === 401 && site) {
       const id = cookies(request).get(sessionCookie)
-      const session = sessionFor(id)
+      const session = sessionFor(id, site)
       if (session) endSession(id, session).catch(() => {})
-      response.setHeader('Set-Cookie', cookie(sessionCookie, '', 0))
+      response.setHeader('Set-Cookie', cookie(site, sessionCookie, '', 0))
     }
     send(response, status, { error: message })
   })
