@@ -1,0 +1,366 @@
+web/home-assistant.mjs
+  s_ef3b4f3eeefea6::t_399f07ec606253 40-44,56,95-97,100-101,235-240,242-246,248-250,295
+  s_ef461823acb026::t_599c548ab9e34b 38,76-79,82-84,173-174,178-186,304
+  s_1f60901876cef1::t_ed2487534f644b 112-113,135-136,138-139,157-158
+  s_1f60901876cef1::t_6245292eb33150 140-143
+  s_ef3b4f3eeefea6::t_6816067e84aa1a 176,187-191,214-216,218-231,233,293-294
+  s_bee5359a5aa177::t_07dae00f94219f 308
+  s_bee5359a5aa177::t_e4bdc43912987f 1-2,31,85,115,125,134,175,296-303,305-307,309-310
+  s_1f60901876cef1::t_ec2d3dd39326f2 251-252,254,257,259-269,273-292
+  s_1f60901876cef1::t_cf74e8486a28ee 253,255-256,258,270-272
+  s_ef3b4f3eeefea6::t_afcf4dacf4b03d 192-213,217,232,234,241,247
+stop-windows.ps1
+  s_bee5359a5aa177::t_eb6d4134205df4 42
+  s_bee5359a5aa177::t_2cd98e6fc33ee2 1-15,19-41,44-49
+  s_bee5359a5aa177::t_0edf7f7be854f7 16-18
+  s_bee5359a5aa177::t_bb6466c3e9ff7f 43
+web/diagnostics.mjs
+  s_bee5359a5aa177::t_e4bdc43912987f 1-3,5-9,11-36,39-57,59-60,65-70,73-79
+  s_bee5359a5aa177::t_b12ca8aabc19ea 4,10,37-38,58,61-64,71-72
+web/water-preset.test.mjs
+  s_1f60901876cef1::t_e784fc76f649b2 79-80,132
+  s_1f60901876cef1::t_27d62e9d409702 16-19,25,29-30,106,112-113,136-148
+  s_1f60901876cef1::t_34b8bff7fb3103 1-15,20-24,26-28,31-78,81-105,107-111,114-131,133-135,149-150
+home-assistant/custom_components/household_ecovacs/const.py
+  s_bee5359a5aa177::t_b5ce5ddc4c4586 3-4,11-12
+  s_bee5359a5aa177::t_46c69f8077751a 1-2,5-10
+resume-onvif-camera.sh
+  s_ef461823acb026::t_1405ef90b85933 1-56,59-87
+  s_ef461823acb026::t_7cf27772efc8de 57-58
+web/server.mjs
+  s_e692c8ed4732cc::t_cf7ef45abf2425 88,239-241,243-251,258-259,278-282,285,350-354,358,365
+  s_ef3b4f3eeefea6::t_1bc02dcc127ca7 261
+  s_ef461823acb026::t_599c548ab9e34b 4,6,22,58,89,95-147,293,301-312,332-336
+  s_ef3b4f3eeefea6::t_1b54552df5219a 17,81,83,87,148-156,262-264,272-275
+  s_1f60901876cef1::t_ec2d3dd39326f2 265-271
+  s_bee5359a5aa177::t_a67a6ccd5a2150 91-94,255-257,260,276
+stop-mac.sh
+  s_bee5359a5aa177::t_b5ce5ddc4c4586 1-19
+start-windows.ps1
+  s_bee5359a5aa177::t_2cd98e6fc33ee2 1-41,44-85,87,89-99
+  s_bee5359a5aa177::t_eb6d4134205df4 42,86,88
+  s_bee5359a5aa177::t_bb6466c3e9ff7f 43
+home-assistant/custom_components/household_philips_water/shadow.py
+  s_1f60901876cef1::t_22b3cde7267393 1-7,9-37,39-74,76-161,163-193,202-260,265-298,314-340
+  s_1f60901876cef1::t_9448f8c1c2315a 8,38,75,162,194-201,261-264,299-313
+web/humidity-recovery.test.mjs
+  s_ef3b4f3eeefea6::t_583138048e0165 1-43
+web/package.json
+  s_ef461823acb026::t_599c548ab9e34b 1-7
+home-assistant/custom_components/household_philips_water/const.py
+  s_1f60901876cef1::t_616476946341c5 1-16
+home-assistant/custom_components/household_ecovacs/api.py
+  s_bee5359a5aa177::t_4b295b02ffed29 25-26,89-91,139-147,184,189
+  s_bee5359a5aa177::t_84a1a61435e03c 13-18,20-23,163-165,218-223,225,240-242
+  s_bee5359a5aa177::t_bb12091b0641d4 1-12,19,24,27-37,39,43,45-50,56,59,61-66,68-88,92-97,106-138,148-162,166-183,185-188,190-217,224,226-229,234,236-239
+  s_bee5359a5aa177::t_ab39a3e9806a94 38,40-42,44,51-55,57-58,60,67,98-99,105,230-233,235,243-254
+  s_bee5359a5aa177::t_48a66d48ec9b96 100-104
+home-assistant/custom_components/household_philips_water/manifest.json
+  s_1f60901876cef1::t_616476946341c5 1-10
+start-mac.sh
+  s_bee5359a5aa177::t_b5ce5ddc4c4586 1-32
+web/public/styles.css
+  s_49c3a9b10ae6e4::t_ff405711bd228e 190
+  s_e692c8ed4732cc::t_3ebc45d121304a 132,135-145,166-168
+  s_ef461823acb026::t_1b5098ca748ef4 181,184-185,191,236-237
+  s_1f60901876cef1::t_e3bbf3beb10532 117,119,121
+  s_ef461823acb026::t_194b83beed0c55 21,180,182-183,186-189
+  s_ef3b4f3eeefea6::t_8e50159d961d6d 165,169-171
+home-assistant/custom_components/household_ecovacs/translations/en.json
+  s_bee5359a5aa177::t_46c69f8077751a 1-28,30-32
+  s_bee5359a5aa177::t_17c262f7d23378 29
+web/agent.mjs
+  s_e692c8ed4732cc::t_e11e649e6d9625 270-273,290,311,520,532-534
+  s_bee5359a5aa177::t_a67a6ccd5a2150 8-9,12-15,33,35,117,121,123,127-142,144-145,150,279,329,331,337,346-366,368-372
+  s_1f60901876cef1::t_62b29c5cf16d40 124-125,198
+  s_e692c8ed4732cc::t_dcf7dd195eb15c 241,300-303,312-325,509,521-528,536-537
+  s_1f60901876cef1::t_d8d8b64e837dec 11,41-44,46,188,190-197,199-201,204,214-230,438,443-450,456-461,463-464,467-470,472-473,475-483,485-490,504-507,510-511
+  s_1f60901876cef1::t_b2490ad04d6afa 288,508
+  s_1f60901876cef1::t_538399c0d32a59 45,47,202-203,205-212,287,451-455,462,465-466,497,500
+  s_bee5359a5aa177::t_b12ca8aabc19ea 282
+  s_ef3b4f3eeefea6::t_34266910903608 40,155,157-160,166,169-187,284,392-393,398,412,425-426
+  s_1f60901876cef1::t_c6f9b8ff2d3a45 471,474,484,491-496,498-499,501-503
+  s_ef3b4f3eeefea6::t_1bc02dcc127ca7 5,286,367,377,428,431,434,437,439-442,542-543,545,553,555
+  s_ef3b4f3eeefea6::t_e2ace48605df49 10,36-39,151-153,161-162,164-165,167-168,285,289,373-376,378-391,394-397,399-411,413-424,427,429-430,432-433,435-436
+  s_ef3b4f3eeefea6::t_afcf4dacf4b03d 154,156,163
+  s_e692c8ed4732cc::t_3cbcc25d5958ff 189
+home-assistant/custom_components/household_ecovacs/manifest.json
+  s_bee5359a5aa177::t_46c69f8077751a 1-10
+home-assistant/custom_components/household_philips_water/translations/en.json
+  s_1f60901876cef1::t_c62698c89e46d9 40,43
+  s_1f60901876cef1::t_71f20e88070f7c 1-29,32-39,45-47
+  s_1f60901876cef1::t_515dbae908ca05 30-31
+  s_1f60901876cef1::t_502ccca42723dd 41-42,44
+home-assistant/custom_components/household_philips_water/config_flow.py
+  s_1f60901876cef1::t_95ce411d911cb0 79,108
+  s_1f60901876cef1::t_515dbae908ca05 127-131,141,144-151,164-167
+  s_1f60901876cef1::t_616476946341c5 1-56,59-65,67-71,77-78,80-100,106-107,109-126,132-140,142-143,152-163,168,176-178,184-191
+  s_1f60901876cef1::t_494d579d1a4676 57-58,66
+  s_1f60901876cef1::t_71f20e88070f7c 72-76,101-105,169-175,179-183
+COMMIT_LOG.md
+  s_1f60901876cef1::t_5637db44a9b09d 5-10
+home-assistant/custom_components/household_philips_water/__init__.py
+  s_1f60901876cef1::t_515dbae908ca05 66,73-75
+  s_1f60901876cef1::t_7b217e963342ef 1,3,21,25,54-57
+  s_1f60901876cef1::t_4cc3cac15fec54 24,51-52,76-81
+  s_1f60901876cef1::t_616476946341c5 2,4-20,22-23,26-50,53,63-65,67-72,82-89,94-99
+  s_1f60901876cef1::t_1c0f2f3ca26c02 58-62,90-93
+home-assistant/custom_components/household_philips_water/translations/zh-Hans.json
+  s_1f60901876cef1::t_71f20e88070f7c 1-29,32-39,45-47
+  s_1f60901876cef1::t_515dbae908ca05 30-31
+  s_1f60901876cef1::t_c62698c89e46d9 40,43
+  s_1f60901876cef1::t_502ccca42723dd 41-42,44
+home-assistant/custom_components/household_ecovacs/translations/zh-Hans.json
+  s_bee5359a5aa177::t_46c69f8077751a 1-28,30-32
+  s_bee5359a5aa177::t_17c262f7d23378 29
+web/humidity-target.test.mjs
+  s_ef3b4f3eeefea6::t_afcf4dacf4b03d 1-39
+home-assistant/custom_components/household_philips_water/api.py
+  s_1f60901876cef1::t_4ba2ae61c575f9 21-24,104,107-119,121,130,132-133,135-137,139-141,143,240-244,248,258-261,264-267,269-278,280-285
+  s_1f60901876cef1::t_cf74e8486a28ee 124-128
+  s_1f60901876cef1::t_ce7242a3534a95 1-20,26-102,142,144-239,245-247,249-257,286-306
+  s_1f60901876cef1::t_4b548916dc45d9 25,103,105-106,120,122-123,129,131,134,138,263,279
+  s_1f60901876cef1::t_7043480091c4d5 262,268
+.gitignore
+  s_ef461823acb026::t_599c548ab9e34b 2
+home-assistant/custom_components/household_ecovacs/__init__.py
+  s_bee5359a5aa177::t_46c69f8077751a 1-12,14-27,29-30,32,34-37,49-67
+  s_bee5359a5aa177::t_ab39a3e9806a94 13,28,31,33,38-48
+web/public/app.js
+  s_1f60901876cef1::t_2a7b6ecbd08f77 39-41,277,281,283-288,291,295,507-511
+  s_ef461823acb026::t_d73c0bf17699b8 396,404-406,417,421-436,440-442,444-445
+  s_bee5359a5aa177::t_a67a6ccd5a2150 633,640-641
+  s_1f60901876cef1::t_ec2d3dd39326f2 638
+  s_ef461823acb026::t_0fd6218ab130b5 389
+  s_ef461823acb026::t_ce4ed574d804a3 372-376,390-394,399-401,407,409-410,415-416,418-420,437-439,443
+  s_ef461823acb026::t_194b83beed0c55 32,377,382-383,386,388,398,403,446-447,455-456,460-461,463-466,468-469,474,490-491,737,739,753
+  s_ef461823acb026::t_ef6d9cca1bd1e1 450
+  s_ef3b4f3eeefea6::t_888d3daafb51da 591-592,621-632
+  s_ef3b4f3eeefea6::t_1b54552df5219a 634-637,639
+  s_ef461823acb026::t_c9d0c76ae079ad 11-12,33,354-371,378-381,384-385,387,395,397,402,408,411-414,448-449,451-454,457-459,462,467,470-473,475-489,496,527,541-542,564,642,708,731,738,740-752,754-755
+  s_1f60901876cef1::t_8172bdc1217a25 282,294
+  s_e692c8ed4732cc::t_a962b6403c06ce 16,96,98,102-108,111-155,196-198,545,586,593,599-620,648,652-653,656-662,666-669,676-680
+  s_49c3a9b10ae6e4::t_232fef1bb5c4ef 756
+  s_bee5359a5aa177::t_f5ea382cf93a96 188
+  s_ef461823acb026::t_da614e66421c6e 643
+home-assistant/custom_components/household_philips_water/preset.py
+  s_1f60901876cef1::t_4cc3cac15fec54 1-2,5-33,35-48,51-55,62-81,91-94,96,98-100,108-111,113-114,118-141,148-164,178-209
+  s_1f60901876cef1::t_7b217e963342ef 82-90,95
+  s_1f60901876cef1::t_ec2d3dd39326f2 3-4
+  s_1f60901876cef1::t_4b548916dc45d9 34,49-50,56-61,97,101-107,112,115-117,142-147,165-177
+home-assistant/custom_components/household_philips_water/sensor.py
+  s_1f60901876cef1::t_5df641d860ea1b 136-138
+  s_1f60901876cef1::t_502ccca42723dd 47,52,64
+  s_1f60901876cef1::t_f6cedefe32597a 2,5-12,14-16,18-21,25-26,28-43,70-75,89-91,93-97,100-110,115-118,129
+  s_ef461823acb026::t_9a597a944d7723 1,13,17,22-24,27,44-46,48-51,53-63,65-69,76-88,92,98-99,111-114,119-128,130-135,139-147
+  s_1f60901876cef1::t_f5acbe0c241365 3-4
+home-assistant/custom_components/household_ecovacs/vacuum.py
+  s_bee5359a5aa177::t_46c69f8077751a 1-52,55
+  s_bee5359a5aa177::t_ab39a3e9806a94 53-54,56-62
+web/thinking-mode.test.mjs
+  s_e692c8ed4732cc::t_3d1ac3dfa6214b 168-169,191-193,213-217,219-221
+  s_e692c8ed4732cc::t_cf9b8a5d5d1c77 1-143,147-167,170-190,194-202,204-212,218,222
+  s_e692c8ed4732cc::t_bda90ea3fd9679 144-146,203
+web/diagnostics.test.mjs
+  s_bee5359a5aa177::t_12f7e35612fed7 1-53
+home-assistant/custom_components/household_philips_water/services.yaml
+  s_1f60901876cef1::t_5a17461f0fed8f 1-17,27-33
+  s_1f60901876cef1::t_cf74e8486a28ee 18-26
+web/public/index.html
+  s_e692c8ed4732cc::t_3ebc45d121304a 78,82-86
+  s_ef461823acb026::t_1b5098ca748ef4 40-53
+  s_1f60901876cef1::t_8299a5e8926a87 116-129
+README.md
+  s_1f60901876cef1::t_5a17461f0fed8f 71
+  s_bee5359a5aa177::t_333e987a7fd1c6 44-45,47-53,55
+  s_ef461823acb026::t_5a8a322f3e7ea3 109
+  s_bee5359a5aa177::t_911131a94700db 126-128
+  s_bee5359a5aa177::t_15c3180d9665bd 22-25,46
+  s_e692c8ed4732cc::t_e705946fb40c70 124-125
+  s_ef461823acb026::t_c9d0c76ae079ad 111
+  s_ef461823acb026::t_1405ef90b85933 40-43
+  s_ef461823acb026::t_9092ee0eca7736 107-108
+  s_bee5359a5aa177::t_57c08307877279 14,17-19,26,122
+  s_bee5359a5aa177::t_f3fb0734b5e74b 16,20
+  s_1f60901876cef1::t_7b217e963342ef 58
+  s_1f60901876cef1::t_5637db44a9b09d 105
+  s_1f60901876cef1::t_71f20e88070f7c 56-57,59-69
+  s_1f60901876cef1::t_cf74e8486a28ee 70
+  s_bee5359a5aa177::t_799463903d54e2 54
+  s_ef3b4f3eeefea6::t_9cb92fc31029a8 130
+  s_1f60901876cef1::t_8992b9ca6e8438 106,123
+home-assistant/custom_components/household_philips_water/reported.py
+  s_1f60901876cef1::t_7043480091c4d5 1-112
+web/humidity-recovery.mjs
+  s_ef3b4f3eeefea6::t_1bc02dcc127ca7 1-73
+resume.sh
+  s_ef461823acb026::t_1405ef90b85933 20-23
+home-assistant/custom_components/household_ecovacs/config_flow.py
+  s_bee5359a5aa177::t_d3d481bda446ae 84-87,93-97
+  s_bee5359a5aa177::t_46c69f8077751a 1-83,88-92,98-147
+web/package-lock.json
+  s_ef461823acb026::t_851ff5b66eba72 1-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e93f8e453e5c916d1c1ed8c0c8117acba5c85588",
+  "prompts": {},
+  "sessions": {
+    "s_1f60901876cef1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fbe-9298-77d3-9b7c-75b55fb9fbb5",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_49c3a9b10ae6e4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2604d-d458-7791-910a-fbf6f0dc033b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_bee5359a5aa177": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25e78-9164-74a2-934e-e4f5ef5b3b11",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_e692c8ed4732cc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25fd8-0d09-71f2-9293-bcca65872b64",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_ef3b4f3eeefea6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25f99-6737-7202-9e0b-6be28fa4fbc1",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    },
+    "s_ef461823acb026": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25e6f-001f-7652-ac6d-f22e4dcde030",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_018ed1491648a5": 9,
+    "t_07dae00f94219f": 14,
+    "t_0edf7f7be854f7": 2,
+    "t_0fd6218ab130b5": 10,
+    "t_11a45facdb2985": 6,
+    "t_12f7e35612fed7": 4,
+    "t_1405ef90b85933": 1,
+    "t_15c3180d9665bd": 2,
+    "t_160ad09155d898": 1,
+    "t_17c262f7d23378": 5,
+    "t_194b83beed0c55": 10,
+    "t_1b5098ca748ef4": 10,
+    "t_1b54552df5219a": 2,
+    "t_1bc02dcc127ca7": 1,
+    "t_1c0f2f3ca26c02": 2,
+    "t_20e5e6d5111d7c": 1,
+    "t_22b3cde7267393": 1,
+    "t_232fef1bb5c4ef": 7,
+    "t_27d62e9d409702": 3,
+    "t_2a7b6ecbd08f77": 1,
+    "t_2cd98e6fc33ee2": 12,
+    "t_333e987a7fd1c6": 5,
+    "t_34266910903608": 2,
+    "t_34b8bff7fb3103": 3,
+    "t_399f07ec606253": 6,
+    "t_3d1ac3dfa6214b": 3,
+    "t_3ebc45d121304a": 3,
+    "t_46c69f8077751a": 5,
+    "t_48a66d48ec9b96": 14,
+    "t_494d579d1a4676": 2,
+    "t_4b295b02ffed29": 1,
+    "t_4b548916dc45d9": 3,
+    "t_4ba2ae61c575f9": 3,
+    "t_4cc3cac15fec54": 3,
+    "t_502ccca42723dd": 2,
+    "t_515dbae908ca05": 2,
+    "t_538399c0d32a59": 1,
+    "t_5637db44a9b09d": 4,
+    "t_57c08307877279": 2,
+    "t_583138048e0165": 1,
+    "t_599c548ab9e34b": 6,
+    "t_5a17461f0fed8f": 3,
+    "t_5a8a322f3e7ea3": 6,
+    "t_5df641d860ea1b": 3,
+    "t_616476946341c5": 2,
+    "t_6245292eb33150": 1,
+    "t_62b29c5cf16d40": 1,
+    "t_6816067e84aa1a": 1,
+    "t_7043480091c4d5": 1,
+    "t_71f20e88070f7c": 2,
+    "t_7360694f7700ef": 1,
+    "t_799463903d54e2": 5,
+    "t_7b217e963342ef": 2,
+    "t_7cf27772efc8de": 1,
+    "t_8172bdc1217a25": 1,
+    "t_8299a5e8926a87": 2,
+    "t_84a1a61435e03c": 1,
+    "t_888d3daafb51da": 6,
+    "t_8e50159d961d6d": 6,
+    "t_902211f39f6643": 6,
+    "t_9092ee0eca7736": 6,
+    "t_911131a94700db": 4,
+    "t_943a8ac4a83819": 7,
+    "t_9448f8c1c2315a": 1,
+    "t_95ce411d911cb0": 2,
+    "t_9a597a944d7723": 10,
+    "t_9cb92fc31029a8": 6,
+    "t_9fc34e1b7b73e6": 7,
+    "t_a67a6ccd5a2150": 4,
+    "t_a962b6403c06ce": 3,
+    "t_ab39a3e9806a94": 14,
+    "t_afcf4dacf4b03d": 2,
+    "t_b12ca8aabc19ea": 4,
+    "t_b2490ad04d6afa": 1,
+    "t_b5ce5ddc4c4586": 2,
+    "t_bb12091b0641d4": 1,
+    "t_bb6466c3e9ff7f": 12,
+    "t_bda90ea3fd9679": 3,
+    "t_c62698c89e46d9": 3,
+    "t_c6f9b8ff2d3a45": 1,
+    "t_c9d0c76ae079ad": 3,
+    "t_ce4ed574d804a3": 10,
+    "t_ce7242a3534a95": 1,
+    "t_cf74e8486a28ee": 3,
+    "t_cf7ef45abf2425": 3,
+    "t_cf9b8a5d5d1c77": 3,
+    "t_d3d481bda446ae": 5,
+    "t_d73c0bf17699b8": 6,
+    "t_d8d8b64e837dec": 1,
+    "t_dcf7dd195eb15c": 3,
+    "t_e11e649e6d9625": 3,
+    "t_e2ace48605df49": 2,
+    "t_e3bbf3beb10532": 1,
+    "t_e4bdc43912987f": 14,
+    "t_e705946fb40c70": 3,
+    "t_e784fc76f649b2": 3,
+    "t_eb6d4134205df4": 12,
+    "t_ec2d3dd39326f2": 3,
+    "t_ed2487534f644b": 1,
+    "t_ef6d9cca1bd1e1": 6,
+    "t_f3fb0734b5e74b": 2,
+    "t_f5acbe0c241365": 1,
+    "t_f5ea382cf93a96": 4,
+    "t_f6cedefe32597a": 1,
+    "t_ff405711bd228e": 8
+  }
+}
