@@ -63,11 +63,13 @@ if ($LASTEXITCODE -ne 0) { throw '看板依赖安装失败。' }
 
 Windows 和 Mac 的启动脚本都会运行 `node home-assistant/sync-components.mjs`，安装项目自带的科沃斯与飞利浦水健康集成。升级前先停止本项目的看板和 Home Assistant，再运行启动脚本，以加载新版服务和集成。
 
-脚本只自动升级内容与已知 `0.1.0` 版一致的目录，原版保存在 `runtime/component-backup-*/`。如果提示有本地改动，请先比较安装目录与 `home-assistant/custom_components/` 的差异并保留自己的修改。已运行的 Home Assistant 需要重启才能加载更换后的集成。
+脚本会核对整个集成目录，只自动升级未改动的科沃斯 `0.1.0`、`0.2.0` 和飞利浦水健康 `0.1.0`，原版保存在 `runtime/component-backup-*/`。如果提示有本地改动，请先比较安装目录与 `home-assistant/custom_components/` 的差异并保留自己的修改。已运行的 Home Assistant 需要重启才能加载更换后的集成。
 
 ## 接入科沃斯扫地机器人
 
 「家庭管家 · 科沃斯」集成通过中国大陆科沃斯官方接口读取工作状态和电量。从 `0.2.0` 起，设备详情可根据当前状态显示全屋扫拖、暂停、继续、停止和回充。开始扫拖会启动全屋任务，暂停时只能继续当前任务。回充途中按「停止」会取消回充。每次操作前会核对昵称是否唯一，状态未知时请先检查设备和厂商返回的错误码。[科沃斯开放平台控制说明](https://github.com/ecovacs-ai/ecovacs-skills-deebot-control/blob/main/references/api.md)
+
+从 `0.2.1` 起，机器人明确上报正在充电时，集成按 [Home Assistant 的扫地机器人状态定义](https://contributors.home-assistant.io/core/entities/vacuum/) 上报 `docked`，并附带 `charging: true`。家庭管家看板据此显示「充电中」和电量。仅上报停靠或已充满时显示「已停靠」。
 
 在这台 Mac 上，集成通过现有的 Colima 代理转发访问 `open.ecovacs.cn`，保留 HTTPS 证书验证。
 

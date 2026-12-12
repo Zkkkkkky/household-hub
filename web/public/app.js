@@ -46,6 +46,8 @@ const reminderToastBody = byId('reminder-toast-body')
 const reminderToastClose = byId('reminder-toast-close')
 const workspace = document.querySelector('.workspace')
 const singlePanelLayout = window.matchMedia('(max-width: 900px)')
+const deviceBoard = byId('devices')
+const deviceTools = document.querySelector('.device-tools')
 
 const state = {
     session: null,
@@ -106,7 +108,8 @@ const deviceIcons = {
     camera: 'M4 6h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Zm12 4 6-3v10l-6-3',
     vacuum: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-7-3a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm-9 6q7 5 14 0',
     switch: 'M7 5a9 9 0 1 0 10 0m-5-3v9',
-    sensor: 'M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0Zm3-5v8m6-11h2m-2 4h1',
+    sensor: 'M2 12h5l3-8 4 16 3-8h5',
+    binary_sensor: 'M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8m-4-4h.01',
     device_tracker: 'M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-4 8 0m-4 4h.01',
     home: 'M3 10 12 3l9 7v10h-6v-6H9v6H3Z',
 }
@@ -120,6 +123,7 @@ function deviceIcon(kind) {
     svg.append(path)
     return svg
 }
+
 const visibleAttributes = [
     ['current_humidity', '当前湿度', '%'], ['humidity', '目标湿度', '%'],
     ['current_temperature', '当前温度', '°C'], ['temperature', '目标温度', '°C'],
@@ -251,7 +255,7 @@ function renderSession() {
     if (state.session) {
         if (!authenticated) {
             agentStatus = '等待设备授权'
-            notice = '连接 Home Assistant 后可查询家里的设备。'
+            notice = state.sessionError || '连接 Home Assistant 后可查询家里的设备。'
         } else if (!configured) {
             agentStatus = '模型未配置'
             notice = '在本机服务配置 Agent 模型后即可对话。配置方法见项目 README。'
@@ -283,6 +287,7 @@ function emptyDevices(title, message) {
     empty.append(icon, element('h2', null, title))
     if (message) empty.append(element('p', null, message))
     if (!signIn.hidden) {
+        icon.append(deviceIcon('home'))
         const connect = element('a', 'button button-primary mobile-connect', signIn.textContent)
         connect.href = signIn.href
         empty.append(connect)
@@ -311,11 +316,15 @@ function primaryEntity(device) {
     }, null)
 }
 
+function entityReading(entity, label = labelOf(entity), reported = null) {
+    return [label, formattedState(entity), reported, !isAvailable(entity)]
+}
+
 function quickReadings(device, primary) {
     if (!primary) return [['实体状态', '暂无状态']]
     const readings = []
     if (primary.domain !== 'sensor' && primary.domain !== 'binary_sensor') {
-        readings.push(['状态', formattedState(primary)])
+        readings.push(entityReading(primary, '状态'))
     }
     if (primary.domain === 'vacuum' && isAvailable(primary) && primary.attributes?.battery_level != null) {
         readings.push(['电量', formattedValue(primary.attributes.battery_level, '%')])
@@ -326,16 +335,16 @@ function quickReadings(device, primary) {
     const seen = new Set([primary.id])
     const temperature = device.entities.find((entity) => /^(°C|°F|℃|℉)$/.test(entity.unit))
     if (temperature && temperature !== primary) {
-        readings.push(['温度', formattedValue(temperature.state, temperature.unit)])
+        readings.push(entityReading(temperature, '温度'))
         seen.add(temperature.id)
     }
     const availableSensors = device.entities.filter((entity) => entity.domain === 'sensor' && isAvailable(entity))
     for (const sensor of availableSensors) {
         if (readings.length >= 3) break
         if (sensor !== primary && seen.has(sensor.id)) continue
-        readings.push([labelOf(sensor), formattedValue(sensor.state, sensor.unit)])
+        readings.push(entityReading(sensor))
     }
-    if (!readings.length) readings.push([labelOf(primary), formattedValue(primary.state, primary.unit)])
+    if (!readings.length) readings.push(entityReading(primary))
     return readings
 }
 
@@ -366,14 +375,13 @@ function createCard(device) {
     header.append(glyph, label, arrow)
     const waterSensors = device.philipsWater ? device.entities.filter((entity) => entity.domain === 'sensor') : []
     const hasDeviceMeasurements = waterSensors.some((entity) => entity.deviceMeasurement)
-    const readings = waterSensors.length ? waterSensors.map((entity) => [
-        labelOf(entity), formattedValue(entity.state, entity.unit),
+    const readings = waterSensors.length ? waterSensors.map((entity) => entityReading(
+        entity, labelOf(entity),
         entity.deviceMeasurement ? formatTime(entity.reportedAt, reportCalendar) || '上报时间未知' : null,
-    ]) : quickReadings(device, primary).slice(0, 3)
+    )) : quickReadings(device, primary).slice(0, 3)
     const metrics = element('span', waterSensors.length ? 'card-readings water-readings' : 'card-readings')
-    if (primary && !isAvailable(primary)) metrics.classList.add('unavailable')
-    for (const [name, value, reported] of readings) {
-        const reading = element('span', 'card-reading')
+    for (const [name, value, reported, unavailable] of readings) {
+        const reading = element('span', unavailable ? 'card-reading unavailable' : 'card-reading')
         reading.append(element('span', 'reading-label', name), element('span', null, value))
         if (reported) reading.append(element('span', 'reading-time', reported))
         metrics.append(reading)
@@ -381,7 +389,6 @@ function createCard(device) {
     const detail = hasLiveView ? '查看实时画面' : hasDeviceMeasurements
         ? '时间为设备最后上报' : `${device.entities.length} 个实体`
     const footer = element('span', 'device-detail-meta', detail)
-    if (hasLiveView || hasDeviceMeasurements) footer.classList.add('card-note')
     if (!hasLiveView && device.entities.some((entity) => entity.controls?.length)) {
         footer.append(element('span', 'control-badge', '可控制'))
     }
@@ -905,6 +912,7 @@ function clearConnection(error = '') {
     pendingActions = []
     scheduleRecords = []
     skillRecords = []
+    toolsToggle.setAttribute('aria-expanded', 'false')
     reminderToast.hidden = true
     renderPatrol()
     renderPlugins()
@@ -1235,6 +1243,7 @@ function renderPendingActions() {
     pendingActions = pendingActions.filter((item) => !item.expiresAt || Date.parse(item.expiresAt) > Date.now() || decidingActions.has(item.id))
     syncControlStatus()
     const open = pendingActions.filter((item) => item.status === 'pending')
+    if (open.length && pendingBox.hidden) pendingBox.parentElement.scrollTop = 0
     pendingBox.hidden = open.length === 0
     updateDocumentBadge()
     if (pendingBox.hidden) return
@@ -1531,20 +1540,47 @@ function markNavigation() {
         if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel ? 'page' : 'location')
         else link.removeAttribute('aria-current')
     }
-    if (singlePanel && previous !== page) {
-        window.scrollTo(0, 0)
-        if (page === 'devices') homeCameraAutoplay = true
+    if (singlePanel && previous !== page) window.scrollTo(0, 0)
+    if (singlePanel && page === 'agent' && cameraFeed?.view === homeCamera) {
+        homeCameraAutoplay = true
+        stopCamera(homeCamera)
     }
-    if (singlePanel && page === 'agent' && cameraFeed?.view === homeCamera) stopCamera(homeCamera)
     autoplayHomeCamera()
 }
 
-deviceSearch.addEventListener('input', renderDevices)
+function filterDevices() {
+    renderDevices()
+    if (!singlePanelLayout.matches) return
+    // Bring the first match below the sticky filters, including when the keyboard is open.
+    deviceBoard.scrollTop += deviceGroups.getBoundingClientRect().top -
+        deviceBoard.getBoundingClientRect().top - deviceTools.offsetHeight
+}
+
+// Some mobile keyboards resize only the visual viewport. Leave pinch zoom alone.
+function fitViewport() {
+    const viewport = window.visualViewport
+    const style = document.documentElement.style
+    if (singlePanelLayout.matches && viewport?.scale === 1 && viewport.height < window.innerHeight) {
+        style.setProperty('--viewport-height', `${viewport.height}px`)
+    } else {
+        style.removeProperty('--viewport-height')
+    }
+}
+
+window.visualViewport?.addEventListener('resize', fitViewport)
+fitViewport()
+deviceSearch.addEventListener('input', filterDevices)
+deviceSearch.addEventListener('keydown', (event) => {
+    if (singlePanelLayout.matches && event.key === 'Enter' && !event.isComposing) deviceSearch.blur()
+})
 roomFilters.addEventListener('click', (event) => {
     const button = event.target.closest('.room-filter')
     if (!button || state.room === button.dataset.room) return
     state.room = button.dataset.room
-    renderDevices()
+    filterDevices()
+    if (singlePanelLayout.matches) {
+        roomFilters.scrollLeft = button.offsetLeft - (roomFilters.clientWidth - button.offsetWidth) / 2
+    }
 })
 refreshButton.addEventListener('click', loadDevices)
 detailRefresh.addEventListener('click', loadDevices)

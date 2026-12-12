@@ -13,7 +13,7 @@
 
 1. **Home Assistant 底座与设备集成**
    - Mac 试用环境使用独立 `household` Colima + Home Assistant `2026.12.1` + Xiaomi Home `v0.5.0`（保留 `HOUSEHOLD_XIAOMI_PROXY` 代理转发及 TLS 校验）。
-   - 自研并接入 **科沃斯扫地机器人**（`home-assistant/custom_components/household_ecovacs/`，开放平台状态、电量、脱敏错误码、全屋扫拖、暂停、继续、停止和回充）与 **飞利浦水健康饮水机**（`home-assistant/custom_components/household_philips_water/`，短信验证码授权、5 分钟用水统计、型号档位与 `set_preset` 实际回读）。两个集成均已升级至 `0.2.0`，启动脚本通过 `home-assistant/sync-components.mjs` 备份并升级未改动的旧版。
+   - 自研并接入 **科沃斯扫地机器人**（`home-assistant/custom_components/household_ecovacs/`，`0.2.1`，区分充电中与已停靠，支持电量、脱敏错误码、全屋扫拖、暂停、继续、停止和回充）与 **飞利浦水健康饮水机**（`home-assistant/custom_components/household_philips_water/`，`0.2.0`，短信验证码授权、5 分钟用水统计、型号档位与 `set_preset` 实际回读）。启动脚本通过 `home-assistant/sync-components.mjs` 备份并升级未改动的旧版。
    - 支持酷豆丁 ONVIF 摄像头实时 HLS 画面与 Mac 局域网端口转发（`resume-onvif-camera.sh`）。
    - 支持桌面/手机双布局（手机端单栏页签、切页暂停摄像头取流）与 Windows + Tailscale Serve 私有 HTTPS 访问。
 2. **Windows 迁移准备**
