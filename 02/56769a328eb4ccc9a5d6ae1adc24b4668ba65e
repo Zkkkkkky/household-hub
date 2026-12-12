@@ -1,0 +1,40 @@
+COMMIT_LOG.md
+  h_f13d39caa51589 5-10
+README.md
+  h_f13d39caa51589 156,163,165-179
+web/ha-daemon.mjs
+  h_f13d39caa51589 1-291
+web/ha-daemon.test.mjs
+  h_f13d39caa51589 1-127
+web/memory-store.mjs
+  h_f13d39caa51589 1-224
+web/plugin-host.mjs
+  h_f13d39caa51589 1-555
+web/plugin-host.test.mjs
+  h_f13d39caa51589 1-108
+web/public/app.js
+  h_f13d39caa51589 21-26,44-46,211-212,215-216,620-624,723-725,731-887,890,892-905,928-934,967
+web/public/index.html
+  h_f13d39caa51589 95-104
+web/public/styles.css
+  h_f13d39caa51589 384,454-465,497
+web/resident-butler.mjs
+  h_f13d39caa51589 1-465
+web/resident-butler.test.mjs
+  h_f13d39caa51589 1-161
+web/server.mjs
+  h_f13d39caa51589 5-6,8-10,30,42-114,158,166-169,308,314-316,323,330,347-350,352,362,365,384-386,397-434,476-484,486-497,510-520,553-562
+web/thinking-mode.test.mjs
+  h_f13d39caa51589 130-135
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0256769a328eb4ccc9a5d6ae1adc24b4668ba65e",
+  "prompts": {},
+  "humans": {
+    "h_f13d39caa51589": {
+      "author": "zky <kangyi.zky@antgroup.com>"
+    }
+  }
+}
