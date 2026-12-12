@@ -1,0 +1,16 @@
+COMMIT_LOG.md
+  h_f13d39caa51589 5-8
+HANDOFF.md
+  h_f13d39caa51589 1-113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "925d6a683257e85c84d40f48b92464bbaed6faae",
+  "prompts": {},
+  "humans": {
+    "h_f13d39caa51589": {
+      "author": "zky <kangyi.zky@antgroup.com>"
+    }
+  }
+}
