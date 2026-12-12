@@ -3,6 +3,9 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { pipeline } from 'node:stream/promises'
 import { agentStatus, classifyControlTargets, resolveAgentConfig, sanitizeControlParams } from './agent.mjs'
+import { WebSocketServer } from 'ws'
+import { createOmniRealtime } from './aliyun-voice.mjs'
+import { knownVoice, omniVoices, selectedVoice, serveVoicePreview } from './omni-voices.mjs'
 import { executeDeviceControl, matchesReadback } from './dashboard-control.mjs'
 import { createHomeAssistantDaemon } from './ha-daemon.mjs'
 import { callHomeAssistantService, haForm, haOrigin, HomeAssistantError, openCameraStream, readDeviceDiagnostics, readDevices, setTargetHumidity, setWaterDispenserPreset } from './home-assistant.mjs'
@@ -10,9 +13,12 @@ import { startLanAccess } from './lan-access.mjs'
 import { createMemoryStore } from './memory-store.mjs'
 import { createPluginHost } from './plugin-host.mjs'
 import { createResidentButler } from './resident-butler.mjs'
+import { streamRobotVideo } from './robot-video.mjs'
+import { streamCompatibleCamera } from './camera-playback.mjs'
 import { createScheduler } from './scheduler.mjs'
 import { createSelfInspectTools } from './self-inspect.mjs'
 import { createSkillRegistry } from './skill-loader.mjs'
+import { createVoiceInput } from './voice.mjs'
 
 const host = '127.0.0.1'
 const port = Number(process.env.HOUSEHOLD_PAGE_PORT ?? '8765')
@@ -38,14 +44,23 @@ const loginLifetime = 600
 const sessionLifetime = 8 * 60 * 60
 const loginCookie = 'household_oauth'
 const sessionCookie = 'household_session'
-const cameraPath = /^\/api\/cameras\/(camera\.[a-z0-9_]+)\/stream\/(master_playlist\.m3u8|playlist\.m3u8|init\.mp4|segment\/\d+(?:\.\d+)?\.m4s)$/
+const cameraPath = /^\/api\/cameras\/(camera\.[a-z0-9_]+)\/stream\/(live\.mjpeg|master_playlist\.m3u8|playlist\.m3u8|init\.mp4|segment\/\d+(?:\.\d+)?\.m4s)$/
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/omni.js', ['omni.js', 'text/javascript; charset=utf-8']],
+  ['/omni-picker.js', ['omni-picker.js', 'text/javascript; charset=utf-8']],
+  ['/omni-audio.js', ['omni-audio.js', 'text/javascript; charset=utf-8']],
+  ['/omni-capture.js', ['omni-capture.js', 'text/javascript; charset=utf-8']],
+  ['/voice.js', ['voice.js', 'text/javascript; charset=utf-8']],
+  ['/voice-capture.js', ['voice-capture.js', 'text/javascript; charset=utf-8']],
+  ['/robot-video.js', ['robot-video.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
 ])
 
 const memoryStore = createMemoryStore()
+const voiceInput = createVoiceInput()
+const omni = createOmniRealtime()
 let lastActiveSession = null
 
 function broadcastEvent(eventName, payload) {
@@ -127,6 +142,10 @@ async function buildRuntimeSummary() {
     checkedAt: new Date().toISOString(),
     nodeVersion: process.version,
     agent: agentInfo,
+    voice: {
+      configured: voiceInput.configured(), recognition: 'SenseVoice INT8 (local)', playback: 'browser local Chinese voice',
+      realtime: { configured: omni.configured, model: omni.model },
+    },
     butler: butler.status(),
     daemon: daemon.status(),
     scheduler: scheduler.status(),
@@ -197,12 +216,13 @@ function nonce() {
   return randomBytes(32).toString('base64url')
 }
 
-function cookies(request) {
-  return new Map((request.headers.cookie ?? '').split(';').map((part) => part.trim().split('=', 2)))
+function cookies(request, site) {
+  const values = new Map((request.headers.cookie ?? '').split(';').map((part) => part.trim().split('=', 2)))
+  return { get: name => values.get((site.cookiePrefix ?? '') + name) }
 }
 
 function cookie(site, name, value, maxAge) {
-  return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${site.secure ? '; Secure' : ''}`
+  return `${site.cookiePrefix ?? ''}${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${site.secure ? '; Secure' : ''}`
 }
 
 function send(response, status, data) {
@@ -220,10 +240,13 @@ async function revoke(session) {
   await haForm('/auth/revoke', { token: session.refreshToken })
 }
 
-function endSession(id, session) {
+async function endSession(id, session) {
   sessions.delete(id)
+  session.omni?.stop('登录已结束。', 4001)
   if (lastActiveSession?.id === id) lastActiveSession = null
   session.cameraPlayback?.abort()
+  // Keep the user's access token valid until the robot camera has stopped.
+  await session.robotVideo?.catch(() => {})
   return revoke(session)
 }
 
@@ -237,8 +260,8 @@ function sessionFor(id, site) {
   endSession(id, session).catch(() => {})
 }
 
-async function accessToken(session) {
-  if (session.accessExpiresAt > Date.now() + 30_000) return session.accessToken
+async function accessToken(session, minimumLifetime = 30_000) {
+  if (session.accessExpiresAt > Date.now() + minimumLifetime) return session.accessToken
   session.refreshing ??= (async () => {
     const tokens = await haForm('/auth/token', {
       grant_type: 'refresh_token', client_id: `${session.site.origin}/`, refresh_token: session.refreshToken,
@@ -283,7 +306,14 @@ async function respondWithCamera(request, response, session, url, entityId, file
   session.cameraStreams ??= new Map()
   const disconnected = new AbortController()
   response.once('close', () => disconnected.abort())
-  const signal = AbortSignal.any([session.cameraPlayback.signal, disconnected.signal, AbortSignal.timeout(25_000)])
+  const playback = [session.cameraPlayback.signal, disconnected.signal]
+  if (file === 'live.mjpeg') {
+    if (url.search) return send(response, 400, { error: '无效的摄像头请求。' })
+    const active = AbortSignal.any([...playback, AbortSignal.timeout(Math.max(0, session.mustEndAt - Date.now()))])
+    const snapshot = await getDevices(session, { signal: active })
+    return withHomeAssistant(session, token => streamCompatibleCamera(token, snapshot, entityId, response, active))
+  }
+  const signal = AbortSignal.any([...playback, AbortSignal.timeout(34_000)])
   if (file === 'master_playlist.m3u8') {
     const opening = openDashboardCamera(session, entityId, signal).catch((error) => {
       if (session.cameraStreams.get(entityId) === opening) session.cameraStreams.delete(entityId)
@@ -315,6 +345,27 @@ async function respondWithCamera(request, response, session, url, entityId, file
   }
   response.writeHead(200, { 'Content-Type': type })
   await pipeline(upstream.body, response)
+}
+
+async function respondWithRobotVideo(response, session, vacuumId) {
+  if (session.robotVideo) throw new HomeAssistantError('请先关闭当前的机器人视频。', 409)
+  session.cameraPlayback ??= new AbortController()
+  const disconnected = new AbortController()
+  response.once('close', () => disconnected.abort())
+  const signal = AbortSignal.any([
+    disconnected.signal, session.cameraPlayback.signal,
+    AbortSignal.timeout(Math.max(0, Math.min(300_000, session.mustEndAt - Date.now()))),
+  ])
+  // Keep the camera action outside the generic service and automatic retry paths.
+  session.robotVideo = withControlLock(vacuumId, async () => {
+    const token = await accessToken(session, 360_000)
+    await streamRobotVideo(token, vacuumId, response, signal)
+  })
+  try {
+    await session.robotVideo
+  } finally {
+    delete session.robotVideo
+  }
 }
 
 async function withControlLock(lockKey, operation) {
@@ -608,6 +659,7 @@ async function handlePendingActionDecision(request, response, session) {
 
 async function executeApprovedActions(record, snapshot, runtime) {
   const results = []
+  const source = record.source === 'schedule' ? 'schedule_approved' : record.source === 'omni' ? 'omni_approved' : 'chat_approved'
   let failures = 0
   for (const item of record.actions) {
     try {
@@ -632,7 +684,7 @@ async function executeApprovedActions(record, snapshot, runtime) {
       const outcome = await runtime.callService(command)
       const status = matchesReadback(command, outcome.observed) ? 'updated' : 'submitted'
       runtime.recordAudit({
-        source: record.source === 'schedule' ? 'schedule_approved' : 'chat_approved',
+        source,
         deviceName: item.deviceName,
         room: item.room,
         entityId: item.entityId,
@@ -646,7 +698,7 @@ async function executeApprovedActions(record, snapshot, runtime) {
     } catch (error) {
       failures += 1
       if (record.source !== 'dashboard') runtime.recordAudit({
-        source: record.source === 'schedule' ? 'schedule_approved' : 'chat_approved',
+        source,
         deviceName: item.deviceName,
         room: item.room,
         entityId: item.entityId,
@@ -666,7 +718,8 @@ async function route(request, response, site) {
   response.setHeader('Cache-Control', 'no-store')
   response.setHeader('Referrer-Policy', 'no-referrer')
   response.setHeader('X-Content-Type-Options', 'nosniff')
-  response.setHeader('Content-Security-Policy', "default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+  const wsOrigin = site ? site.origin.replace(/^http/, 'ws') : ''
+  response.setHeader('Content-Security-Policy', `default-src 'self'; connect-src 'self' ${wsOrigin}; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`)
   if (!site) return send(response, 421, { error: '请通过家庭管家配置的访问地址打开页面。' })
   const method = request.method
   const url = new URL(request.url, site.origin)
@@ -674,6 +727,17 @@ async function route(request, response, site) {
   if (method === 'POST' && request.headers.origin !== site.origin) return send(response, 403, { error: '请求必须来自家庭管家页面。' })
 
   if (method === 'GET' || method === 'HEAD') {
+    // Bootstrap trust only over the existing private HTTPS service or loopback.
+    // Serve the parsed DER certificate, never files from the key directory.
+    if (url.pathname === '/household-lan.cer' && lan?.publicCertificate && (site.secure || site.origin === origin)) {
+      response.writeHead(200, {
+        'Content-Type': 'application/x-x509-ca-cert',
+        'Content-Disposition': 'attachment; filename="household-lan.cer"',
+        'Content-Length': lan.publicCertificate.length,
+      })
+      response.end(method === 'HEAD' ? undefined : lan.publicCertificate)
+      return
+    }
     if (url.pathname === '/vendor/hls.js') {
       let content
       try {
@@ -696,9 +760,15 @@ async function route(request, response, site) {
     }
   }
 
-  const browserCookies = cookies(request)
+  const browserCookies = cookies(request, site)
   const id = browserCookies.get(sessionCookie)
   const session = sessionFor(id, site)
+  if (url.pathname === '/api/voice/preview' && (method === 'GET' || method === 'HEAD')) {
+    if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
+    const voice = selectedVoice(url.searchParams)
+    if (!voice) return send(response, 404, { error: '未找到试听音色。' })
+    return serveVoicePreview(request, response, voice)
+  }
   if (method === 'GET') {
     if (url.pathname === '/api/health') return send(response, 200, { service: 'household-dashboard', status: 'ok' })
     if (url.pathname === '/auth/login') return session ? redirect(response, '/') : startLogin(response, site)
@@ -708,6 +778,10 @@ async function route(request, response, site) {
       return send(response, 200, {
         authenticated: true,
         ...agentStatus(),
+        voiceConfigured: voiceInput.configured(),
+        omniConfigured: omni.configured && (site.secure || site.origin === origin),
+        omniVoices,
+        omniDefaultVoice: knownVoice(omni.defaultVoice) ? omni.defaultVoice : null,
         butler: butler.status(),
         daemon: daemon.status(),
         plugins: pluginHost.status(),
@@ -752,8 +826,21 @@ async function route(request, response, site) {
     if (session) await endSession(id, session)
     return send(response, 200, { ok: true })
   }
+  const robotVideo = /^\/api\/robot-video\/(vacuum\.[a-z0-9_]+)$/.exec(url.pathname)
+  if (method === 'POST' && robotVideo) {
+    if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
+    if (url.search || (request.headers['sec-fetch-site'] && request.headers['sec-fetch-site'] !== 'same-origin')) {
+      return send(response, 403, { error: '请从机器人详情页打开实时画面。' })
+    }
+    return respondWithRobotVideo(response, session, robotVideo[1])
+  }
   if (method === 'POST' && url.pathname === '/api/devices/control' && session) return handleDeviceControl(request, response, session)
   if (method === 'POST' && url.pathname === '/api/chat' && session) return respondToChat(request, response, session)
+  if (method === 'POST' && url.pathname === '/api/voice/transcribe') {
+    if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
+    if (!site.secure && site.origin !== origin) return send(response, 403, { error: '请通过 HTTPS 或本机回环地址使用语音。' })
+    return send(response, 200, await voiceInput.transcribe(request))
+  }
   if (method === 'POST' && url.pathname === '/api/patrol/ack' && session) {
     const input = await body(request)
     return send(response, 200, { ok: memoryStore.acknowledgePatrolEvent(input?.id) })
@@ -791,7 +878,7 @@ function handleDashboard(request, response, site) {
     if (response.headersSent || response.destroyed) return
     const { status, error: message } = errorResponse(error)
     if (status === 401 && site) {
-      const id = cookies(request).get(sessionCookie)
+      const id = cookies(request, site).get(sessionCookie)
       const session = sessionFor(id, site)
       if (session) endSession(id, session).catch(() => {})
       response.setHeader('Set-Cookie', cookie(site, sessionCookie, '', 0))
@@ -801,6 +888,41 @@ function handleDashboard(request, response, site) {
 }
 
 const server = createServer((request, response) => handleDashboard(request, response, requestSite(request)))
+
+const calls = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 2560, perMessageDeflate: false })
+server.on('upgrade', (request, socket, head) => handleUpgrade(request, socket, head, requestSite(request)))
+function handleUpgrade(request, socket, head, site) {
+  const reject = status => socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+  const [path, query] = request.url.split(/\?(.*)/s)
+  if (path !== '/api/voice/realtime') return reject('404 Not Found')
+  const voice = query === undefined ? undefined : selectedVoice(new URLSearchParams(query))
+  if (voice === null) return reject('404 Not Found')
+  if (!site || (!site.secure && site.origin !== origin) || request.headers.origin !== site.origin) {
+    return reject('403 Forbidden')
+  }
+  const session = sessionFor(cookies(request, site).get(sessionCookie), site)
+  if (!session) return reject('401 Unauthorized')
+  if (!omni.configured) return reject('503 Service Unavailable')
+  if (session.omni) return reject('409 Conflict')
+  calls.handleUpgrade(request, socket, head, client => {
+    const call = {}
+    const controls = controlRuntime(session)
+    session.omni = call
+    call.stop = omni.start(client, {
+      voice,
+      getDevices: options => getDevices(session, options),
+      controls: {
+        callService: controls.callService,
+        setHumidity: controls.setHumidity,
+        setWaterDispenserPreset: (device, preset, options) => controls.setWaterPreset(device.id, preset, options),
+        createPendingAction: input => controls.createPendingAction({ ...input, source: 'omni' }),
+        recordAudit: entry => controls.recordAudit({ ...entry, source: 'omni' }),
+      },
+      expiresAt: session.mustEndAt,
+      onClose() { if (session.omni === call) delete session.omni },
+    })
+  })
+}
 
 setInterval(() => {
   for (const [state, attempt] of pending) if (attempt.expiresAt < Date.now()) pending.delete(state)
@@ -825,4 +947,4 @@ function stop() {
 process.once('SIGTERM', stop)
 process.once('SIGINT', stop)
 server.listen(port, host, () => console.log(`家庭管家 ${origin}/`))
-const lan = startLanAccess(process.env.HOUSEHOLD_LAN_IPV4, port, handleDashboard)
+const lan = startLanAccess(process.env.HOUSEHOLD_LAN_IPV4, port, handleDashboard, handleUpgrade, process.env.HOUSEHOLD_LAN_TLS_DIR)

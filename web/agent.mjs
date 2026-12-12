@@ -62,6 +62,22 @@ const humidityDeviceClasses = new Map([
     ['除湿机', 'dehumidifier'], ['除湿器', 'dehumidifier'], ['抽湿机', 'dehumidifier'], ['dehumidifier', 'dehumidifier'],
     ['加湿器', 'humidifier'], ['加湿机', 'humidifier'], ['humidifier', 'humidifier'],
 ])
+
+// A Xiaomi appliance also owns switches for the buzzer, child lock, etc.
+// Only its humidifier entity controls power. HA uses that domain for both classes.
+function humidityPowerClass(query) {
+    return humidityDeviceClasses.get(query) ??
+        humidityDeviceClasses.get(query.match(/(?:除湿机|除湿器|抽湿机|加湿器|加湿机)$/u)?.[0])
+}
+
+function matchesHumidityClass(item, entity, expected) {
+    if (entity.domain !== 'humidifier') return false
+    const reported = entity.attributes?.device_class
+    if (reported) return reported === expected
+    const names = [item.name, entity.name, item.model, entity.id?.split('.')[1]].map(normalize).join(' ')
+    const kind = names.match(/除湿机|除湿器|抽湿机|加湿器|加湿机|dehumidifier|humidifier/u)?.[0]
+    return humidityDeviceClasses.get(kind) === expected
+}
 const humidityCommand = /^(?:(?:请|麻烦|能不能|能否|可以|能|帮我|给我|把|将)\s*)*([^"'“”‘’「」『』《》]+?)(?:调(?:整|节)?|改|设(?:置|定)?|升|降)(?:到|成|为|至)\s*(?:百分之\s*)?(\d{1,3})\s*%?\s*(?:吧|吗|么|可以吗|行吗)?$/u
 const waterDispenserNames = [
     '饮水机', '净饮机', '净水机', '净水器', '飞利浦', '飞利浦饮水机', '飞利浦净饮机', '飞利浦净水机', '飞利浦净水器',
@@ -489,6 +505,8 @@ export function classifyControlTargets(snapshot, { room, device, entityId, domai
     const roomQuery = normalize(room)
     const deviceQuery = normalize(device)
     const exactEntity = typeof entityId === 'string' ? entityId.trim() : ''
+    const powerClass = ['turn_on', 'turn_off'].includes(cleanAction) ? humidityPowerClass(deviceQuery) : null
+    const targetDomain = powerClass === 'dehumidifier' && explicitDomain === 'dehumidifier' ? 'humidifier' : explicitDomain
 
     const matched = []
     for (const item of devices) {
@@ -498,7 +516,8 @@ export function classifyControlTargets(snapshot, { room, device, entityId, domai
             } else {
                 const targetRoom = entity.room || item.room
                 if (roomQuery && !normalize(targetRoom).includes(roomQuery)) continue
-                if (explicitDomain && entity.domain !== explicitDomain) continue
+                if (targetDomain && entity.domain !== targetDomain) continue
+                if (powerClass && !matchesHumidityClass(item, entity, powerClass)) continue
                 if (deviceQuery) {
                     const haystacks = [item.name, item.model, entity.name, entity.id].map(normalize)
                     const domainAliasMatch = (vacuumQueries.has(deviceQuery) && entity.domain === 'vacuum') ||
@@ -507,7 +526,7 @@ export function classifyControlTargets(snapshot, { room, device, entityId, domai
                         (['窗帘', 'cover'].includes(deviceQuery) && entity.domain === 'cover') ||
                         (['风扇', 'fan'].includes(deviceQuery) && entity.domain === 'fan') ||
                         (['开关', '插座', 'switch'].includes(deviceQuery) && entity.domain === 'switch') ||
-                        (['除湿机', '加湿器', 'humidifier'].includes(deviceQuery) && entity.domain === 'humidifier') ||
+                        (humidityDeviceClasses.has(deviceQuery) && entity.domain === 'humidifier') ||
                         (['电视', '音箱', '播放器', 'tv'].includes(deviceQuery) && entity.domain === 'media_player')
                     if (!haystacks.some((h) => h.includes(deviceQuery)) && !domainAliasMatch) continue
                 }
@@ -799,7 +818,7 @@ export function createHouseholdTools(runtime) {
                 properties: {
                     ...deviceProperties,
                     entityId: { type: 'string', description: '可选精确实体 ID，如 light.living_room' },
-                    domain: { type: 'string', description: '可选设备域，如 light、switch、climate、fan、cover、vacuum、media_player' },
+                    domain: { type: 'string', description: '可选设备域，如 light、switch、climate、fan、cover、vacuum、media_player。除湿机和加湿器的整机开关均用 humidifier。' },
                     action: {
                         type: 'string',
                         description: '明确动作名：turn_on / turn_off / set_temperature / set_hvac_mode / set_fan_mode / set_percentage / set_mode / open_cover / close_cover / stop_cover / set_cover_position / start / pause / stop / return_to_base / locate / media_play / media_pause / media_stop / volume_mute / volume_set',

@@ -1,3 +1,6 @@
+import { createRobotVideo, jpegFrames } from './robot-video.js'
+import { createVoice } from './voice.js'
+
 const byId = (id) => document.getElementById(id)
 const deviceGroups = byId('device-groups')
 const deviceError = byId('device-error')
@@ -17,11 +20,21 @@ const submittingEntities = new Set()
 const decidingActions = new Set()
 const homeCamera = cameraControls('home-camera')
 const detailCamera = cameraControls('camera')
+const robotVideo = createRobotVideo(byId, () => {
+    if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
+    stopCamera(cameraFeed?.view)
+}, refreshAfterControl)
 const thread = byId('thread')
 const agentWelcome = byId('agent-welcome')
 const agentNotice = byId('agent-notice')
 const thinkingMode = byId('thinking-mode')
 const messageInput = byId('message')
+const voice = createVoice({
+    byId, jsonRequest, renderSession,
+    onExpired: () => clearConnection('授权已失效，请重新连接。'),
+})
+let omni
+const callMessages = new Map()
 const sendButton = byId('send-message')
 const prompts = agentWelcome.querySelectorAll('.prompt')
 const toolsToggle = byId('tools-toggle')
@@ -266,15 +279,25 @@ function renderSession() {
     } else if (state.sessionError) {
         agentStatus = '服务不可用'
     }
+    if (omni?.active) agentStatus = 'Qwen Omni Realtime'
+    else if (authenticated && !configured && state.session.omniConfigured) {
+        agentStatus = '实时通话已就绪'
+        notice = '实时通话可直接控制设备。文字对话需要配置 Agent 模型。'
+    }
     byId('agent-status').textContent = agentStatus
     showNotice(agentNotice, notice)
 
-    const canChooseMode = authenticated && configured && !state.signingOut
+    omni?.render({
+        enabled: authenticated && !state.signingOut && !state.sending && !voice.busy,
+        configured: state.session?.omniConfigured,
+    })
+    const canChooseMode = authenticated && configured && !state.signingOut && !omni?.active
     thinkingMode.disabled = !canChooseMode
     const canChat = canChooseMode
-    for (const prompt of prompts) prompt.disabled = !canChat || state.sending
+    voice.render(canChat, state.session?.voiceConfigured)
+    for (const prompt of prompts) prompt.disabled = !canChat || state.sending || voice.busy
     messageInput.disabled = !canChat
-    sendButton.disabled = !canChat
+    sendButton.disabled = !canChat || voice.busy
     sendButton.textContent = state.sending ? '插话' : '发送'
     messageInput.placeholder = state.sending ? '管家正在处理，可直接输入插话纠偏…' : '问问家里的设备状态…'
 }
@@ -287,7 +310,7 @@ function emptyDevices(title, message) {
     empty.append(icon, element('h2', null, title))
     if (message) empty.append(element('p', null, message))
     if (!signIn.hidden) {
-        icon.append(deviceIcon('home'))
+        icon.append(document.querySelector('.overview .home-schematic').cloneNode(true))
         const connect = element('a', 'button button-primary mobile-connect', signIn.textContent)
         connect.href = signIn.href
         empty.append(connect)
@@ -317,7 +340,7 @@ function primaryEntity(device) {
 }
 
 function entityReading(entity, label = labelOf(entity), reported = null) {
-    return [label, formattedState(entity), reported, !isAvailable(entity)]
+    return [label, formattedState(entity), reported, entity]
 }
 
 function quickReadings(device, primary) {
@@ -361,7 +384,7 @@ function createCard(device) {
     }
     const name = element('span', 'card-name', device.name)
     name.id = `card-name-${device.id}`
-    const label = element('span')
+    const label = element('span', 'card-title')
     label.append(name)
     const metadata = deviceMetadata(device)
     if (metadata) label.append(element('span', 'card-subtitle', metadata))
@@ -380,15 +403,27 @@ function createCard(device) {
         entity.deviceMeasurement ? formatTime(entity.reportedAt, reportCalendar) || '上报时间未知' : null,
     )) : quickReadings(device, primary).slice(0, 3)
     const metrics = element('span', waterSensors.length ? 'card-readings water-readings' : 'card-readings')
-    for (const [name, value, reported, unavailable] of readings) {
-        const reading = element('span', unavailable ? 'card-reading unavailable' : 'card-reading')
+    const measurements = element('span', 'card-measurements')
+    for (const [name, value, reported, entity] of readings) {
+        const reading = element('span', 'card-reading')
+        if (entity && !isAvailable(entity)) reading.classList.add('unavailable')
+        else if (['on', 'cool', 'heat', 'dry', 'cleaning', 'playing'].includes(entity?.state)) reading.classList.add('active')
         reading.append(element('span', 'reading-label', name), element('span', null, value))
         if (reported) reading.append(element('span', 'reading-time', reported))
-        metrics.append(reading)
+        if (waterSensors.length) {
+            metrics.append(reading)
+        } else if (entity && entity === primary && !['sensor', 'binary_sensor'].includes(entity.domain)) {
+            reading.classList.add('card-state')
+            metrics.append(reading)
+        } else {
+            measurements.append(reading)
+        }
     }
+    if (measurements.childElementCount) metrics.append(measurements)
     const detail = hasLiveView ? '查看实时画面' : hasDeviceMeasurements
         ? '时间为设备最后上报' : `${device.entities.length} 个实体`
     const footer = element('span', 'device-detail-meta', detail)
+    if (hasDeviceMeasurements || hasLiveView) footer.classList.add('card-note')
     if (!hasLiveView && device.entities.some((entity) => entity.controls?.length)) {
         footer.append(element('span', 'control-badge', '可控制'))
     }
@@ -503,10 +538,15 @@ function stopCamera(view, message = '') {
         const feed = cameraFeed
         cameraFeed = null
         window.clearTimeout(feed.timeout)
-        feed.hls?.destroy()
-        feed.video.pause()
-        feed.video.removeAttribute('src')
-        feed.video.load()
+        if (feed.canvas) {
+            feed.controller.abort()
+            feed.canvas.width = feed.canvas.height = 0
+        } else {
+            feed.hls?.destroy()
+            feed.video.pause()
+            feed.video.removeAttribute('src')
+            feed.video.load()
+        }
     }
     view.frame.replaceChildren()
     if (message) setCameraState(view, 'error', '重试', message)
@@ -523,11 +563,20 @@ function startVideo(feed) {
     })
 }
 
-async function playCamera(view) {
-    const entityId = view.profiles.value
-    if (!entityId) return
-    stopCamera(cameraFeed?.view)
+const cameraFormatError = '无法解码当前视频源，请切换视频源或使用其他浏览器。'
+const cameraNetworkError = '摄像头视频连接已中断，请检查网络后重试。'
 
+function cameraLoadError(data) {
+    const code = data.response?.code ?? data.networkDetails?.status
+    if (code === 401) return '登录已过期，请重新连接 Home Assistant。'
+    if (code === 403) return '当前账号或访问地址无权播放摄像头视频。'
+    if (code === 404) return '当前视频源不可用，请刷新设备或切换视频源。'
+    if (code >= 500 && code < 600) return 'Home Assistant 未能提供视频，请检查摄像头连接。'
+    if (data.details?.endsWith('TimeOut')) return '获取摄像头视频超时，请检查网络后重试。'
+    return cameraNetworkError
+}
+
+function mountCameraPlayer(view, deadline = Date.now() + 36_000) {
     const video = element('video')
     video.controls = true
     video.playsInline = true
@@ -535,16 +584,14 @@ async function playCamera(view) {
     video.defaultMuted = true
     video.muted = true
     video.setAttribute('aria-label', '摄像头实时画面')
-    const feed = { view, video, hls: null, timeout: null, needsTap: false }
-    function playbackFailed(message = '暂时无法播放，请重试。') {
-        if (cameraFeed === feed) stopCamera(view, message)
-    }
+    const feed = { view, video, deadline, hls: null, timeout: null, needsTap: false }
     video.addEventListener('canplay', () => {
         if (cameraFeed === feed && video.paused) startVideo(feed)
     }, { once: true })
     video.addEventListener('playing', () => {
         if (cameraFeed !== feed) return
         window.clearTimeout(feed.timeout)
+        feed.deadline = undefined
         feed.needsTap = false
         setCameraState(view, 'playing', '停止')
     })
@@ -554,47 +601,136 @@ async function playCamera(view) {
         setCameraState(view, 'paused', '继续播放')
     })
     video.addEventListener('error', () => {
-        if (!feed.hls) playbackFailed()
+        if (cameraFeed !== feed || feed.hls) return
+        stopCamera(view, video.error?.code === 2 ? cameraNetworkError : cameraFormatError)
     })
     feed.timeout = window.setTimeout(() => {
         if (cameraFeed === feed) stopCamera(view, '连接摄像头超时')
-    }, 25_000)
+    }, Math.max(0, deadline - Date.now()))
     cameraFeed = feed
     setCameraState(view, 'loading', '取消', '正在连接摄像头…')
     view.frame.replaceChildren(video)
+    return feed
+}
 
-    const source = `/api/cameras/${encodeURIComponent(entityId)}/stream/master_playlist.m3u8`
-    if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = source
+async function playCompatibleCamera(view, entityId) {
+    const canvas = element('canvas')
+    const context = canvas.getContext('2d')
+    if (!context || typeof createImageBitmap !== 'function') {
+        stopCamera(view, '当前浏览器不支持兼容播放，请切换原画或更新浏览器。')
         return
     }
+    canvas.setAttribute('aria-label', '摄像头实时画面（兼容模式，无声音）')
+    const feed = { view, canvas, controller: new AbortController(), timeout: null }
+    function watchFrames(first) {
+        window.clearTimeout(feed.timeout)
+        feed.timeout = window.setTimeout(() => {
+            if (cameraFeed === feed) stopCamera(view, first ? '连接摄像头超时' : '画面更新超时，请重试。')
+        }, first ? 36_000 : 15_000)
+    }
+    cameraFeed = feed
+    setCameraState(view, 'loading', '取消', '正在连接摄像头（兼容模式，无声音）…')
+    view.frame.replaceChildren(canvas)
+    watchFrames(true)
+    try {
+        const response = await fetch(`/api/cameras/${encodeURIComponent(entityId)}/stream/live.mjpeg`, {
+            method: 'GET', mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
+            cache: 'no-store', signal: feed.controller.signal,
+        })
+        if (cameraFeed !== feed) return
+        if (response.status !== 200) {
+            stopCamera(view, cameraLoadError({ response: { code: response.status } }))
+            return
+        }
+        if (!response.body || !/^multipart\/x-mixed-replace;\s*boundary="?frame"?$/i.test(response.headers.get('content-type'))) {
+            stopCamera(view, '未收到兼容视频流，请刷新页面。')
+            return
+        }
+        for await (const jpeg of jpegFrames(response.body)) {
+            if (cameraFeed !== feed) return
+            const frame = await createImageBitmap(jpeg)
+            try {
+                if (cameraFeed !== feed) return
+                if (canvas.width !== frame.width || canvas.height !== frame.height) {
+                    canvas.width = frame.width
+                    canvas.height = frame.height
+                }
+                context.drawImage(frame, 0, 0)
+                if (view.live.hidden) setCameraState(view, 'playing', '停止')
+                watchFrames(false)
+            } finally {
+                frame.close()
+            }
+        }
+        if (cameraFeed === feed) stopCamera(view, '视频流已结束，请重试。')
+    } catch {
+        if (cameraFeed === feed) stopCamera(view, '兼容视频中断，请重试或切换视频源。')
+    }
+}
+
+async function playCamera(view) {
+    const selection = view.profiles.value
+    const compatible = selection.startsWith('mjpeg:')
+    const entityId = compatible ? selection.slice(6) : selection
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) return
+    robotVideo.stop()
+    stopCamera(cameraFeed?.view)
+    if (compatible) return playCompatibleCamera(view, entityId)
+    const feed = mountCameraPlayer(view)
+    const source = `/api/cameras/${encodeURIComponent(entityId)}/stream/master_playlist.m3u8`
+
+    function playNative(message = cameraFormatError) {
+        if (cameraFeed !== feed) return
+        if (!feed.video.canPlayType('application/vnd.apple.mpegurl')) return stopCamera(view, message)
+        // A fresh element keeps late MSE events out of native playback. Both
+        // attempts use the same selected source and share the startup deadline.
+        if (feed.hls) {
+            stopCamera(view)
+            mountCameraPlayer(view, feed.deadline).video.src = source
+        } else {
+            feed.video.src = source
+        }
+    }
+
+    // Some Android browsers return "maybe" for HLS but fail on fMP4 segments.
+    // Prefer MSE and keep native HLS for browsers without it.
     try {
         const { default: Hls } = await import('/vendor/hls.js')
         if (cameraFeed !== feed) return
-        if (Hls.isSupported()) {
-            let recovered = false
-            const hls = new Hls({ enableWorker: false, lowLatencyMode: false })
-            feed.hls = hls
-            hls.on(Hls.Events.ERROR, (_event, data) => {
-                if (!data.fatal || cameraFeed !== feed) return
-                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
-                    recovered = true
+        if (!Hls.isSupported()) return playNative('当前浏览器不支持实时视频，请使用其他浏览器。')
+        const policy = () => ({
+            default: { maxTimeToFirstByteMs: 35_000, maxLoadTimeMs: 35_000, timeoutRetry: null, errorRetry: null },
+        })
+        const hls = new Hls({
+            enableWorker: false, lowLatencyMode: false,
+            manifestLoadPolicy: policy(), playlistLoadPolicy: policy(), fragLoadPolicy: policy(),
+        })
+        feed.hls = hls
+        let recovered = false
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (cameraFeed !== feed || !data.fatal) return
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) return stopCamera(view, cameraLoadError(data))
+            // Reattaching the same decoder cannot add support for a missing codec.
+            if (data.details === 'manifestIncompatibleCodecsError' || data.details === 'bufferIncompatibleCodecsError') {
+                return playNative()
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
+                recovered = true
+                try {
                     hls.recoverMediaError()
                     return
+                } catch {
+                    return playNative()
                 }
-                playbackFailed(data.type === Hls.ErrorTypes.NETWORK_ERROR
-                    ? '摄像头视频连接已中断，请重试。' : '暂时无法播放，请重试。')
-            })
-            hls.loadSource(source)
-            hls.attachMedia(video)
-            return
-        }
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR || data.type === Hls.ErrorTypes.MUX_ERROR) return playNative()
+            stopCamera(view, '视频播放器出错，请刷新页面。')
+        })
+        hls.attachMedia(feed.video)
+        if (cameraFeed === feed) hls.loadSource(source)
     } catch {
-        if (cameraFeed !== feed) return
-        feed.hls?.destroy()
-        feed.hls = null
+        playNative('未能加载视频播放器，请刷新页面。')
     }
-    playbackFailed('当前浏览器暂时无法播放实时画面。')
 }
 
 function cameraProfileLabel(camera) {
@@ -606,26 +742,34 @@ function cameraProfileLabel(camera) {
 function renderCameraView(view, device) {
     const cameras = device?.entities.filter((entity) => entity.domain === 'camera') ?? []
     const available = cameras.filter((camera) => camera.state !== 'off' && isAvailable(camera))
+    const profiles = available.flatMap(camera => {
+        const label = cameraProfileLabel(camera)
+        if (camera.compatibleVideo !== true) return [{ id: camera.id, label }]
+        return [
+            { id: 'mjpeg:' + camera.id, label: label + ' · 兼容' },
+            { id: camera.id, label: label + ' · 原画' },
+        ]
+    })
     const selected = view.profiles.value
     const wasAvailable = !view.toggle.disabled
     view.section.hidden = cameras.length === 0
     view.deviceId = device?.id ?? null
 
-    const keepSelection = available.some((camera) => camera.id === selected)
+    const keepSelection = profiles.some(profile => profile.id === selected)
     if (!keepSelection && cameraFeed?.view === view) stopCamera(view)
-    if (view.profiles.options.length !== available.length || available.some((camera, index) => {
+    if (view.profiles.options.length !== profiles.length || profiles.some((profile, index) => {
         const option = view.profiles.options[index]
-        return option.value !== camera.id || option.textContent !== cameraProfileLabel(camera)
+        return option.value !== profile.id || option.textContent !== profile.label
     })) {
-        view.profiles.replaceChildren(...available.map((camera) => {
-            const option = element('option', null, cameraProfileLabel(camera))
-            option.value = camera.id
+        view.profiles.replaceChildren(...profiles.map((profile) => {
+            const option = element('option', null, profile.label)
+            option.value = profile.id
             return option
         }))
         if (keepSelection) view.profiles.value = selected
     }
 
-    view.profile.hidden = available.length < 2
+    view.profile.hidden = profiles.length < 2
     view.toggle.disabled = available.length === 0
     if (view.toggle.disabled || !wasAvailable) {
         stopCamera(view)
@@ -633,7 +777,7 @@ function renderCameraView(view, device) {
 }
 
 function autoplayHomeCamera() {
-    if (!homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || cameraFeed ||
+    if (!homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || cameraFeed || robotVideo.active ||
         !homeCamera.profiles.value || workspace.dataset.page !== 'devices') return
     homeCameraAutoplay = false
     void playCamera(homeCamera)
@@ -652,6 +796,7 @@ function controlResult(result) {
         updated: '已读取到更新后的状态。',
         already_set: '当前已是目标状态。',
         submitted: '指令已提交，暂未确认状态变化。请稍后刷新。',
+        pending_confirmation: '请在「待确认操作」中审批。',
         unconfirmed: '暂时无法确认执行结果，请刷新核对。',
         failed: '操作失败，请检查设备状态和控制权限。',
     }
@@ -845,6 +990,7 @@ function renderDetails(device) {
     showNotice(byId('detail-note'), device.controlNote)
     showNotice(byId('detail-error'), state.deviceError)
     renderCameraView(detailCamera, device.id === homeCamera.deviceId ? null : device)
+    robotVideo.render(device.robotVideo)
     if (!device.entities.length) {
         detailEntities.replaceChildren(element('p', null, 'Home Assistant 暂未返回这台设备的实体。'))
         return
@@ -862,7 +1008,9 @@ function renderDetails(device) {
         if (entity.deviceMeasurement) {
             row.append(element('p', 'entity-time', lastReported ? `设备最后上报 ${lastReported}` : '设备最后上报时间未知'))
         } else if (lastReported) {
-            row.append(element('p', 'entity-time', `Home Assistant 报告于 ${lastReported}`))
+            const time = element('p', 'entity-time')
+            time.append(element('span', 'report-source', 'Home Assistant '), `报告于 ${lastReported}`)
+            row.append(time)
         }
         const details = element('dl', 'entity-details')
         for (const [key, label, unit] of visibleAttributes) {
@@ -895,6 +1043,10 @@ function openDetails(device) {
 }
 
 function clearConnection(error = '') {
+    omni?.stop()
+    callMessages.clear()
+    voice.stop()
+    byId('voice-auto').setAttribute('aria-pressed', 'false')
     state.generation += 1
     state.session = { authenticated: false, agentConfigured: state.session?.agentConfigured }
     state.sessionError = error
@@ -905,6 +1057,7 @@ function clearConnection(error = '') {
     controlFeedback.clear()
     controlDrafts.clear()
     state.sending = false
+    robotVideo.render(null)
     stopCamera(cameraFeed?.view)
     closeEventStream()
     patrolEvents = []
@@ -969,10 +1122,9 @@ async function loadDevices() {
     }
 }
 
-function appendMessage(role, content) {
+function appendMessage(role, content, author = role === 'user' ? '你' : '家庭管家') {
     agentWelcome.remove()
     const item = element('article', `chat-message ${role}`)
-    const author = role === 'user' ? '你' : '家庭管家'
     item.append(element('p', 'chat-role', author))
     const bubble = element('div', 'chat-content')
     bubble.append(element('p', 'chat-answer', content))
@@ -986,6 +1138,25 @@ function appendMessage(role, content) {
 function updateThread(update) {
     update()
     if (followThread) thread.scrollTop = thread.scrollHeight
+}
+
+function renderCallTranscript({ id, role, text }) {
+    const key = role + '/' + id
+    updateThread(() => {
+        let item = callMessages.get(key)
+        if (!item) {
+            item = appendMessage(role, '', role === 'user' ? '你 · 通话' : '管家 · 实时通话')
+            callMessages.set(key, item)
+        }
+        item.querySelector('.chat-answer').textContent = text
+    })
+}
+
+function renderCallControlResult(result) {
+    const feedback = controlResult(result)
+    appendMessage(feedback.error ? 'device-operation error' : 'device-operation', feedback.message, '设备操作')
+    if (result.status === 'pending_confirmation') void refreshPendingActions()
+    else refreshAfterControl()
 }
 
 // A hidden tab has no scroll height. Resume following only if the reader was at the end.
@@ -1239,6 +1410,14 @@ function pendingCard(item) {
     return card
 }
 
+async function refreshPendingActions() {
+    const generation = state.generation
+    const latest = await jsonRequest('/api/actions/pending').catch(() => null)
+    if (generation !== state.generation || !Array.isArray(latest?.pending)) return
+    pendingActions = latest.pending
+    renderPendingActions()
+}
+
 function renderPendingActions() {
     pendingActions = pendingActions.filter((item) => !item.expiresAt || Date.parse(item.expiresAt) > Date.now() || decidingActions.has(item.id))
     syncControlStatus()
@@ -1338,6 +1517,7 @@ async function loadResidentState() {
         if (Array.isArray(historyData?.turns) && historyData.turns.length && thread.contains(agentWelcome)) {
             for (const turn of historyData.turns) {
                 const item = appendMessage(turn.role, turn.content)
+                if (turn.role === 'assistant') voice.addReply(item, turn.content)
                 if (turn.role === 'assistant' && Array.isArray(turn.tools) && turn.tools.length) {
                     completeMessage(item, { answer: turn.content, tools: turn.tools })
                 }
@@ -1387,11 +1567,7 @@ async function loadResidentState() {
                 } catch {
                     // Ignore malformed SSE payload
                 }
-                const latest = await jsonRequest('/api/actions/pending').catch(() => null)
-                if (Array.isArray(latest?.pending)) {
-                    pendingActions = latest.pending
-                    renderPendingActions()
-                }
+                await refreshPendingActions()
             })
             eventSource.addEventListener('schedule_updated', async () => {
                 const latest = await jsonRequest('/api/schedules').catch(() => null)
@@ -1416,6 +1592,7 @@ async function loadResidentState() {
 async function sendMessage() {
     const message = messageInput.value.trim()
     if (!message || sendButton.disabled) return
+    voice.stop()
     const generation = state.generation
     if (state.sending) {
         messageInput.value = ''
@@ -1452,6 +1629,7 @@ async function sendMessage() {
         updateThread(() => {
             if (reasoning) reasoning.summary.textContent = '思考过程'
             completeMessage(pending, reply)
+            voice.addReply(pending, reply.answer, true)
         })
         if (Array.isArray(reply.tools) && reply.tools.includes('propose_plugin')) {
             const latest = await jsonRequest('/api/plugins').catch(() => null)
@@ -1468,12 +1646,8 @@ async function sendMessage() {
             }
         }
         if (Array.isArray(reply.tools) && reply.tools.some((t) => ['control_home_device', 'run_home_scene_or_script', 'set_home_target_humidity', 'set_water_dispenser_preset'].includes(t))) {
-            const latestPending = await jsonRequest('/api/actions/pending').catch(() => null)
-            if (Array.isArray(latestPending?.pending)) {
-                pendingActions = latestPending.pending
-                renderPendingActions()
-            }
-            void loadDevices()
+            await refreshPendingActions()
+            refreshAfterControl()
         }
     } catch (error) {
         if (generation !== state.generation) return
@@ -1507,12 +1681,42 @@ async function start() {
     }
     renderSession()
     renderDevices()
+    if (state.session?.authenticated && 'omniConfigured' in state.session) {
+        try {
+            const { createOmni } = await import('./omni.js')
+            let picker
+            if (state.session.omniVoices?.length) {
+                const { createOmniPicker } = await import('./omni-picker.js')
+                picker = createOmniPicker({
+                    byId, voices: state.session.omniVoices, defaultVoice: state.session.omniDefaultVoice,
+                    beforePreview: () => voice.stop(), onChange: renderSession,
+                })
+            }
+            omni = createOmni({
+                byId, picker,
+                beforeStart() {
+                    voice.stop()
+                    callMessages.clear()
+                },
+                onTranscript: renderCallTranscript,
+                onControlResult: renderCallControlResult,
+                onChange: renderSession,
+                onExpired: () => clearConnection('授权已失效，请重新连接。'),
+            })
+            renderSession()
+        } catch {
+            showNotice(agentNotice, '实时通话组件加载失败，请刷新页面。')
+        }
+    }
     await Promise.all([loadDevices(), loadResidentState()])
 }
 
 async function disconnect() {
     if (state.signingOut) return
+    omni?.stop()
+    voice.stop()
     state.signingOut = true
+    robotVideo.stop()
     stopCamera(cameraFeed?.view)
     renderSession()
     try {
@@ -1534,7 +1738,16 @@ function markNavigation() {
     const page = location.hash === '#agent' ? 'agent' : 'devices'
     const previous = workspace.dataset.page
     const singlePanel = singlePanelLayout.matches
+    if (singlePanel && snapshotTime.parentElement !== byId('device-overview')) {
+        byId('device-overview').prepend(snapshotTime)
+    } else if (!singlePanel && snapshotTime.parentElement !== deviceTools) {
+        roomFilters.before(snapshotTime)
+    }
     workspace.dataset.page = page
+    if (singlePanel && page !== 'agent') {
+        omni?.stop()
+        voice.stop()
+    }
     byId('workspace-title').textContent = singlePanel && page === 'agent' ? '管家对话' : '全屋设备'
     for (const link of document.querySelectorAll('.nav-link')) {
         if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel ? 'page' : 'location')
@@ -1594,7 +1807,7 @@ detailDialog.addEventListener('close', () => {
 })
 for (const view of [homeCamera, detailCamera]) {
     view.profiles.addEventListener('change', () => {
-        if (cameraFeed?.view === view) void playCamera(view)
+        if (cameraFeed?.view === view || view.section.dataset.state === 'error') void playCamera(view)
         else stopCamera(view)
     })
     view.toggle.addEventListener('click', () => {
@@ -1605,6 +1818,10 @@ for (const view of [homeCamera, detailCamera]) {
     })
 }
 document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        omni?.stop()
+        voice.stop()
+    }
     if (document.hidden && singlePanelLayout.matches && cameraFeed?.view === homeCamera) {
         homeCameraAutoplay = true
         stopCamera(homeCamera)
@@ -1613,6 +1830,8 @@ document.addEventListener('visibilitychange', () => {
     }
 })
 window.addEventListener('pagehide', () => {
+    omni?.stop()
+    voice.stop()
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
 })

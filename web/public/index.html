@@ -3,8 +3,9 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-    <meta name="color-scheme" content="light">
-    <meta name="theme-color" content="#f5f6f1">
+    <meta name="color-scheme" content="dark light">
+    <meta name="theme-color" media="(max-width: 900px)" content="#080e18">
+    <meta name="theme-color" media="(min-width: 901px)" content="#f5f6f1">
     <title>家庭管家</title>
     <link rel="stylesheet" href="/styles.css">
     <script src="/app.js" type="module"></script>
@@ -14,7 +15,14 @@
         <header class="masthead">
             <div class="masthead-inner">
                 <a class="brand" href="#devices" aria-label="家庭管家首页">
-                    <span class="brand-mark" aria-hidden="true"><span class="house-mark"></span></span>
+                    <span class="brand-mark" aria-hidden="true">
+                        <span class="house-mark"></span>
+                        <svg class="line-icon" viewBox="0 0 36 36">
+                            <path d="M18 2 32 10v16l-14 8-14-8V10Z"/>
+                            <path d="m9 17 9-8 9 8m-15-2v8l6 3 6-3v-8m-6 11v-6"/>
+                            <circle cx="18" cy="18" r="2" fill="currentColor"/>
+                        </svg>
+                    </span>
                     <span>家庭管家</span>
                 </a>
                 <nav class="navigation" aria-label="主导航">
@@ -56,11 +64,16 @@
                             <p class="camera-status" id="home-camera-status" role="status">点击播放查看实时画面</p>
                         </div>
                     </section>
-                    <dl class="metrics" id="device-overview" aria-label="设备概况" hidden>
-                        <div class="metric"><dt>接入设备</dt><dd id="device-count">—</dd></div>
-                        <div class="metric"><dt>覆盖房间</dt><dd id="room-count">—</dd></div>
-                        <div class="metric"><dt>状态可读</dt><dd id="available-count">—</dd></div>
-                    </dl>
+                    <div class="overview" id="device-overview" hidden>
+                        <dl class="metrics" aria-label="设备概况">
+                            <div class="metric"><dt>接入设备</dt><dd id="device-count">—</dd></div>
+                            <div class="metric"><dt>覆盖房间</dt><dd id="room-count">—</dd></div>
+                            <div class="metric"><dt>状态可读</dt><dd id="available-count">—</dd></div>
+                        </dl>
+                        <svg class="home-schematic" role="presentation" aria-hidden="true" viewBox="0 0 164 136">
+                            <use href="#house-blueprint"/>
+                        </svg>
+                    </div>
 
                     <div class="device-tools">
                         <div class="device-toolbar" id="device-toolbar" hidden>
@@ -91,6 +104,9 @@
                             <h2 id="agent-title">管家对话</h2>
                             <p id="agent-status" class="agent-status">正在连接管家</p>
                         </div>
+                        <button class="voice-auto" type="button" id="voice-auto" title="自动朗读新回复" aria-label="自动朗读新回复" aria-pressed="false" disabled>
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="voice-on" d="M16 9q3 3 0 6m3-9q6 6 0 12"/><path class="voice-off" d="m16 10 5 5m0-5-5 5"/></svg>
+                        </button>
                         <label class="thinking-switch" title="切换后用于下一条发送的消息">
                             <input class="visually-hidden" id="thinking-mode" type="checkbox" role="switch" autocomplete="off" disabled>
                             <span class="thinking-switch-track" aria-hidden="true"></span>
@@ -142,8 +158,32 @@
                         </div>
                     </div>
                     <div class="agent-bottom">
+                        <div class="omni-bar" id="omni-bar" hidden>
+                            <button type="button" id="omni-toggle" aria-pressed="false" disabled>
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg>
+                                <span id="omni-label">实时通话</span>
+                            </button>
+                            <div class="omni-choice" id="omni-choice" hidden>
+                                <button id="omni-choose" type="button" aria-haspopup="dialog" aria-controls="omni-dialog">
+                                    <span class="omni-choice-label">音色</span>
+                                    <span id="omni-voice-name"></span>
+                                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+                                </button>
+                                <button type="button" class="omni-play" id="omni-preview" aria-pressed="false">试听</button>
+                            </div>
+                            <span id="omni-status" role="status"></span>
+                            <button type="button" id="omni-mute" class="voice-action" aria-pressed="false" hidden>静音</button>
+                        </div>
                         <p class="notice agent-notice" id="agent-notice" role="status" hidden></p>
+                        <div class="voice-feedback" id="voice-feedback" hidden>
+                            <span id="voice-status" role="status"></span>
+                            <button type="button" class="voice-action" id="voice-cancel">取消</button>
+                        </div>
                         <form class="composer" id="composer">
+                            <button class="voice-mic" id="voice-mic" type="button" aria-label="本地听写" title="本地听写" aria-pressed="false" disabled>
+                                <svg class="voice-off" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/></svg>
+                                <svg class="voice-on" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
+                            </button>
                             <label class="visually-hidden" for="message">给家庭管家发消息</label>
                             <textarea id="message" name="message" rows="2" maxlength="1000" placeholder="问问家里的设备状态…" disabled required></textarea>
                             <button class="button button-primary" id="send-message" type="submit" disabled>发送</button>
@@ -153,6 +193,21 @@
             </div>
         </main>
     </div>
+
+    <dialog class="omni-dialog" id="omni-dialog" aria-labelledby="omni-dialog-title">
+        <header>
+            <h2 id="omni-dialog-title">选择通话音色</h2>
+            <button type="button" id="omni-dismiss" aria-label="关闭音色选择" autofocus>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+            </button>
+        </header>
+        <label class="omni-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+            <input id="omni-search" type="search" placeholder="搜索名字、风格或方言" aria-label="搜索音色" autocomplete="off">
+        </label>
+        <div class="omni-list" id="omni-list"></div>
+        <p role="status" id="omni-picker-status"></p>
+    </dialog>
 
     <dialog class="device-dialog" id="device-dialog" aria-labelledby="detail-title">
         <header class="detail-header">
@@ -188,7 +243,60 @@
                 <p class="camera-status" id="camera-status" role="status">点击播放查看实时画面</p>
             </div>
         </section>
+        <section class="camera-view" id="robot-video" aria-labelledby="robot-video-title" hidden>
+            <div class="camera-header">
+                <div class="camera-heading">
+                    <span class="camera-icon" aria-hidden="true"></span>
+                    <h3 id="robot-video-title">视频管家</h3>
+                    <span class="live-badge" id="robot-video-live" role="status" hidden>直播中</span>
+                </div>
+                <div class="camera-actions">
+                    <a class="button button-primary" id="robot-video-setup" href="http://127.0.0.1:8123/config/integrations/dashboard/add?domain=ecovacs_live" target="_blank" rel="noopener noreferrer" hidden>前往授权</a>
+                    <button class="button button-primary" id="robot-video-toggle" type="button" hidden>查看实时画面</button>
+                </div>
+            </div>
+            <p class="robot-video-status" id="robot-video-status" role="status"></p>
+            <canvas id="robot-video-frame" width="0" height="0" aria-label="扫地机器人实时画面" hidden></canvas>
+        </section>
         <div class="detail-entities" id="detail-entities"></div>
     </dialog>
+    <svg class="svg-definitions" width="0" height="0" aria-hidden="true">
+        <symbol id="house-blueprint" viewBox="0 0 164 136" fill="none" stroke-linejoin="round">
+            <defs>
+                <linearGradient id="roof" x2="1" y2="1">
+                    <stop stop-color="#45faff" stop-opacity=".72"/>
+                    <stop offset=".6" stop-color="#108dbc" stop-opacity=".55"/>
+                    <stop offset="1" stop-color="#186cfd" stop-opacity=".7"/>
+                </linearGradient>
+                <linearGradient id="wall" x2="0" y2="1">
+                    <stop stop-color="#23c5f5" stop-opacity=".54"/>
+                    <stop offset="1" stop-color="#07599e" stop-opacity=".46"/>
+                </linearGradient>
+                <g id="hub-node" fill="#4af5ff">
+                    <circle r="6" opacity=".16"/><circle r="3.5" opacity=".32"/><circle r="1.8" fill="#c6ffff"/>
+                </g>
+            </defs>
+            <g stroke="#37bfff" stroke-width=".8">
+                <path d="m7 87 77-39 74 37-77 39Z" stroke-dasharray="3 3"/>
+                <path d="M32 75 16 67V49m27 58-18 9H1m129-44 16-8V40m-27 67 19 10h26M81 124v12" opacity=".8"/>
+                <path d="m19 88 62 31 65-33v-5H19Z" fill="#094773"/>
+                <path d="m19 81 65-33 62 33-65 33Z" fill="#0b3054" stroke="#53eaff"/>
+            </g>
+            <g stroke="#56eaff" stroke-width="1.15">
+                <path d="m38 51 22-21 22 43v32L38 83Z" fill="url(#wall)"/>
+                <path d="m82 73 45-23v32l-45 23Z" fill="#103761"/>
+                <path d="M33 55 60 29l27 49 46-23-27-49-46 23" fill="url(#roof)"/>
+                <path d="m33 55 27-26 27 49" stroke="#b8ffff" stroke-width="2"/>
+                <path d="m87 78 46-23-27-49" stroke="#83fcff" stroke-width="1.5"/>
+                <path d="m50 89 0-22 13 6v22M92 77l12-6v13l-12 6Zm18-9 11-5.5v13L110 81Z" fill="#087aab"/>
+                <path d="m98 74 0 13m17-21v12M58 82v3m-2-31 8 4v6l-8-4Z"/>
+            </g>
+            <path d="M65.4 38.8l46-23M70.8 48.6l46-23M76.2 58.4l46-23M81.6 68.2l46-23M71.5 23.25l27 49M83 17.5l27 49M94.5 11.75l27 49" stroke="#89edff" stroke-width=".65" opacity=".6"/>
+            <path d="M38 83V51l45-23 44 22m-44-22v32L38 83m45-23 44 22" stroke="#56d5ff" stroke-width=".7" stroke-dasharray="2 3" opacity=".6"/>
+            <use href="#hub-node" x="16" y="49"/><use href="#hub-node" x="146" y="40"/>
+            <use href="#hub-node" x="25" y="116"/><use href="#hub-node" x="138" y="117"/>
+            <use href="#hub-node" x="81" y="114"/><use href="#hub-node" x="60" y="29"/>
+        </symbol>
+    </svg>
 </body>
 </html>

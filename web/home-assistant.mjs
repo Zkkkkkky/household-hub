@@ -1,5 +1,6 @@
 import { collectDeviceDiagnostics, summarizeSystemLog } from './diagnostics.mjs'
 import { addControlOptions, isProtectedEntry } from './control-options.mjs'
+import { robotVideoBindings } from './robot-video-binding.mjs'
 
 export const haOrigin = 'http://127.0.0.1:8123'
 
@@ -126,23 +127,41 @@ function visibleAttributes(raw) {
   return attributes
 }
 
-export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRegistry], includeDiagnostics = false) {
+export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRegistry, config], includeDiagnostics = false) {
+  const compatibleCamera = config?.components?.includes('household_camera') === true
+  const robotVideos = robotVideoBindings([states, deviceRegistry, entityRegistry, areaRegistry])
+  const liveDevices = new Set()
   const statesById = new Map(states.map((state) => [state.entity_id, state]))
   const registryById = new Map(entityRegistry.map((entry) => [entry.entity_id, entry]))
   const areaNames = new Map(areaRegistry.map((area) => [area.area_id, area.name]))
-  const devices = new Map(deviceRegistry.filter((device) => device.entry_type !== 'service').map((device) => [device.id, {
-    id: device.id,
-    name: device.name_by_user || device.name || device.model || '未命名设备',
-    room: areaNames.get(device.area_id) || null,
-    manufacturer: device.manufacturer || null,
-    model: device.model || null,
-    entities: [],
-    ...(includeDiagnostics ? { diagnostics: { integrations: [], ecovacsEntries: [], vendorErrors: [] } } : {}),
-  }]))
+  const devices = new Map()
+  for (const device of deviceRegistry) {
+    if (device.entry_type === 'service') continue
+    // Open Platform can supply a serial in place of a model. Use it only for pairing.
+    const robot = robotVideos.has(device.id)
+    const serial = robot && (device.serial_number || device.model)
+    const model = device.model === serial ? null : device.model || null
+    const name = device.name_by_user || device.name || model
+    devices.set(device.id, {
+      id: device.id,
+      name: robot && (!name || name === serial) ? '扫地机器人' : name || '未命名设备',
+      room: areaNames.get(device.area_id) || null,
+      manufacturer: device.manufacturer || null,
+      model,
+      entities: [],
+      ...(includeDiagnostics ? { diagnostics: { integrations: [], ecovacsEntries: [], vendorErrors: [] } } : {}),
+    })
+  }
 
   for (const entry of entityRegistry) {
     const device = devices.get(entry.device_id)
     if (!device) continue
+    // Live View has its own on-demand session. Keep its buttons and MJPEG camera
+    // out of the generic device controls, agent tools and HLS autoplay.
+    if (entry.platform === 'ecovacs_live') {
+      liveDevices.add(device.id)
+      continue
+    }
     const domain = entry.entity_id.split('.')[0]
     // Protect auxiliary switches as well, even if the main camera or lock is disabled.
     if (isProtectedEntry(entry, statesById.get(entry.entity_id))) device.controlBlocked = true
@@ -165,6 +184,7 @@ export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRe
       name,
       room,
       domain,
+      ...(compatibleCamera && entry.platform === 'onvif' && domain === 'camera' ? { compatibleVideo: true } : {}),
       state: raw?.state ?? 'unavailable',
       unit: raw?.attributes?.unit_of_measurement ?? null,
       reportedAt,
@@ -173,7 +193,16 @@ export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRe
     })
   }
 
-  for (const device of devices.values()) addControlOptions(device, registryById, statesById)
+  for (const id of liveDevices) {
+    if (!devices.get(id).entities.length) devices.delete(id)
+  }
+  for (const device of devices.values()) {
+    const video = robotVideos.get(device.id)
+    if (video && device.entities.some((entity) => entity.id === video.vacuumId)) {
+      device.robotVideo = { vacuumId: video.vacuumId, status: video.status }
+    }
+    addControlOptions(device, registryById, statesById)
+  }
 
   const scenes = []
   const scripts = []
@@ -210,8 +239,14 @@ export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRe
 }
 
 export async function readDevices(accessToken, { includeDiagnostics = false, signal } = {}) {
-  const registries = await readHomeAssistant(accessToken, registryQueries, 'Home Assistant 暂时无法提供完整的设备清单。', { signal })
+  const registries = await readHomeAssistant(accessToken, [...registryQueries, { type: 'get_config' }], 'Home Assistant 暂时无法提供完整的设备清单。', { signal })
   return normalizeDevices(registries, includeDiagnostics)
+}
+
+export async function readRobotVideoBinding(accessToken, vacuumId, signal) {
+  const registries = await readHomeAssistant(accessToken, registryQueries, '无法核对扫地机器人与镜头。', { signal })
+  const matches = [...robotVideoBindings(registries).values()].filter((item) => item.vacuumId === vacuumId)
+  return matches.length === 1 ? matches[0] : null
 }
 
 export async function openCameraStream(accessToken, entityId, { signal } = {}) {

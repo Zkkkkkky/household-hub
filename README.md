@@ -75,6 +75,28 @@ Windows 和 Mac 的启动脚本都会运行 `node home-assistant/sync-components
 
 用绑定机器人的科沃斯账号在「获取 AK」页面取得访问密钥。在 Home Assistant 的「设置 → 设备与服务 → 添加集成」搜索「家庭管家 · 科沃斯」，在本机配置页填入 AK 并选择机器人。添加后在 Home Assistant 设备页核对状态，再刷新家庭管家看板。AK 保存在本机 Home Assistant 的运行配置中。更换密钥后，在 Home Assistant 的集成页面更新密钥。 [科沃斯开放平台](https://open.ecovacs.cn/)
 
+### 在看板查看机器人实时画面
+
+先在科沃斯 App 确认该型号支持「视频管家」并设置视频 PIN。清扫集成的 AK 只用于设备状态和操控。实时视频另用社区组件 [ECOVACS Live View](https://github.com/imcdo17-cyber/home-assistant-ecovacs-live/tree/d25e318102c13ed027c15e4842d0c0ebc795dcbc)，通过科沃斯账号登录。上游验证过 T90 OMNI 等机型，其他 OMNI 机型和大陆账号能否取流要以实际连接为准。
+
+1. 首次安装时从项目根目录运行 `node home-assistant/install-ecovacs-live.mjs`，然后重启本项目的 Home Assistant。已安装时可跳过这步。安装器核对固定版本的文件摘要，保留上游许可证，适配本机的 AV 19 依赖、中文表单和密码遮挡，不会覆盖已有目录。加上 `--check` 可只校验下载。视频组件按云端实际返回的区域选择域名，中国区使用 [AWS 中国区端点](https://docs.amazonaws.cn/general/latest/gr/endpoints-Beijing.html)，保持 TLS 证书校验。
+2. 在运行看板的电脑打开 [Home Assistant 授权页](http://127.0.0.1:8123/config/integrations/dashboard/add?domain=ecovacs_live)，也可以从「设置 → 设备与服务 → 添加集成」选择「ECOVACS Live View」。大陆账号选择 `CN`。账号、密码、视频 PIN 和可能需要的验证码只在 Home Assistant 输入。组件会在本机保存登录凭据和视频 PIN，请保护好运行配置和备份。建议保留组件自带的自动停止功能。
+3. 刷新家庭管家看板，打开扫地机器人详情，等机器人空闲或已停靠后，在「视频管家」点「查看实时画面」。看板只匹配同一台机器的唯一设备编号，不会用其他摄像头替代。匹配失败时请在 Home Assistant 核对两个集成是否连接了同一台机器人。
+
+若看板提示「没有收到机器人的视频应答」，表示已接通视频服务，但在超时前未收到 WebRTC 应答。此时无需反复输入 PIN。先关闭看板里的视频，再用科沃斯 App 的「视频管家」单独验证。若 App 也无法播放，先按 App 的提示检查设备连接和视频权限。若 App 可以播放，请退出 App 里的视频会话，排查社区组件对该型号和区域的兼容性。排查时只需记录机型、状态和帧数，请勿分享带凭据的链接、配置文件或家庭画面。
+
+X1 OMNI 按产品型号启用本机 WebRTC 编解码器协商，支持 H.264 的两种配置和 VP8。发出唤醒请求后，组件会用至少 4 秒准备连接，再发送一次视频协商请求。若 12 秒仍未收到应答，组件会退出。若已收到应答，则保留总计 30 秒等待首帧。其他机型沿用上游的协商方式。每次关闭时清除组件缓存的最后一帧，向科沃斯请求结束本次云端会话。若云端未确认关闭，Home Assistant 会记录原因，例如超时或请求被拒。连接失败后不会自动重开镜头。
+
+安装后可在项目根目录用 PowerShell 运行以下离线检查。脚本以本地模拟服务和合成视频验证编码协商、服务拒绝、单次连接及停止清理，不读取家庭账号或访问机器人。
+
+```powershell
+Get-Content -LiteralPath home-assistant/tests/simulate_ecovacs_video.py -Raw -Encoding UTF8 | docker --context desktop-linux exec -i household-home-assistant python -B -
+```
+
+看板仅在用户手动开启后通过当前 Home Assistant 会话接收图像，不自动播放、录制或上传给管家模型。点「停止查看」、关闭详情、切到后台或达到 5 分钟时，看板会断开取流并请求组件停止视频。连接异常时，可在 Home Assistant 查看 Live View 状态并用「Stop live view」停止。聊天、定时任务和后台巡检都不能打开镜头。
+
+如果状态为 `timeout_waiting_video`，说明视频服务已响应，但还没有收到画面。安装器会补上 WebRTC 远端 ICE 候选地址的处理，兼容地址早于或晚于协商响应到达的情况。排查时先在 Home Assistant 检查 Live View 状态、连接阶段和帧数。不要分享原始日志、设备编号、账号或视频内容。
+
 ## 接入飞利浦水健康饮水机
 
 「家庭管家 · 飞利浦水健康」适用于已绑定飞利浦水健康 App 的饮水机。集成每五分钟读取累计用水量、平均 TDS，以及设备最后上报的预设水温、预设水量、净水 TDS 和五合一滤芯剩余寿命。看板为后四项显示设备上报时间。Mac 试用实例复用 `HOUSEHOLD_XIAOMI_PROXY` 指向的转发入口，HTTPS 保留证书验证。也可用 `HOUSEHOLD_PHILIPS_WATER_PROXY` 指定容器可访问的代理地址。接口参考自 [飞利浦水健康社区集成](https://github.com/hlhk2017/deerma_water/tree/109c541e777b69e1566acd09e62ffe3a572e081f)。
@@ -114,6 +136,13 @@ sh web/dashboard.sh start
 
 家庭管家只有一台通过 Home Assistant 接入的摄像头时，授权后会在「全屋设备」顶部直接显示摄像头模块并静音播放。点击「停止播放」可暂停取流，点击「播放」可继续。如果摄像头提供多路码流，可以在模块中切换。视频由本机家庭管家通过已有的 Home Assistant 授权转发。
 
+摄像头的 ONVIF 配置可能标称 H.264，实际输出 H.265。要启用手机兼容播放，在项目根目录运行 `node home-assistant/sync-components.mjs`，在 `runtime/config/configuration.yaml` 顶层添加 `household_camera:` 并重启 Home Assistant 和看板。看板根据 Home Assistant 已加载的组件，只给 ONVIF 摄像头提供「兼容」和「原画」两个选项。切换后播放的是同一视频源。
+
+- 「兼容」默认启用。Home Assistant 根据当前账号的摄像头读取权限获取视频，通过 TCP 连接现有 RTSP 视频源并在本机解码，以最高每秒 8 帧、宽高不超过 960×720 的静音 MJPEG 发送给看板。多人看同一路时共用解码器，最后一人关闭后释放连接。没有落盘录像。
+- 「原画」沿用 Home Assistant 的 HLS 视频，保留原始分辨率，声音取决于视频源及浏览器支持。若手机无法解码 H.265，切回同一视频源的「兼容」即可。
+
+离线验证使用 `home-assistant/tests/simulate_onvif_video.py`。在隔离的 Home Assistant 测试容器中只读挂载 `household_camera` 组件，将脚本通过标准输入传给 Python 即可。它使用合成 H.265 视频和模拟授权，不需要挂载家庭配置或连接真实摄像头。
+
 ### 从手机访问家里的 Windows 实例
 
 手机浏览器打开家庭管家后，可以用底部页签切换「全屋设备」和「管家对话」。切到对话时会暂停摄像头取流，返回设备页时会重新打开画面。手机上的设备操作继续使用当前 Home Assistant 账号的权限。
@@ -131,6 +160,10 @@ HOUSEHOLD_LAN_IPV4=192.168.1.100
 看板会在指定地址提供看板端口（默认 TCP 8765）和 Home Assistant 登录入口（TCP 8123），两者都只接受该网卡所在子网的客户端。Docker 仍只发布到回环地址。Home Assistant 需按下文配置反向代理，已有可用的 Tailscale 入口时可沿用同一直接代理 IP。若 Windows 防火墙拦截连接，只允许家中网卡上这两个端口来自家庭子网的连接。
 
 重启看板后，手机连到同一家庭网段，打开 `start-windows.ps1` 输出的 `LAN dashboard` 地址，例如 `http://192.168.1.100:8765/`，点击「连接 Home Assistant」。直连使用明文 HTTP，仅适用于可信家庭网络，请勿将这两个端口映射至公网。建议在路由器为电脑保留 IP。地址变动时更新配置并重启看板。删除该配置并重启即可关闭直连。
+
+#### 在家通过 Wi-Fi 使用 HTTPS
+
+按[局域网 HTTPS 配置说明](LAN_HTTPS.md)签发证书并配置 `HOUSEHOLD_LAN_TLS_DIR`。手机信任本机签发的 CA 后，在家庭网段直接访问 HTTPS 看板（8766）和登录入口（8124），可使用麦克风和实时通话。
 
 #### 通过 Tailscale 私有 HTTPS 访问
 
@@ -166,6 +199,47 @@ HOUSEHOLD_AGENT_MODEL=deepseek-v4-flash
 管家在页面后端以常驻实例运行，对话历史、家庭偏好记忆与巡检记录保存在本机 `runtime/butler.sqlite`（已纳入 Git 忽略），重启服务后可自动恢复。管家正在处理请求时，输入框保持可用，点击「插话」可将纠偏消息安全注入下一轮工具调用前（`steer`）。
 
 「管家对话」右上角的「思考模式」默认关闭，切换后对下一条发送的消息生效。开启后，在回复中点「思考过程」即可展开或折叠模型实时返回的内容。使用 DeepSeek 或兼容服务时自动启用 DeepSeek `thinking` 协议并流式展示思考过程。
+
+#### Qwen-Omni-Realtime 实时通话
+
+打开[管家对话](http://127.0.0.1:8765/#agent)，登录 Home Assistant，点击「实时通话」并允许使用麦克风。看到「已接通」后即可连续交谈，管家说话时可以直接插话。「静音」暂停发送麦克风音频，「挂断」结束通话。手机请使用上文配置的局域网或 Tailscale 私有 HTTPS 地址。
+
+通话前点「实时通话」旁的音色名称，可以按名字、风格或方言搜索。点「试听」播放[阿里云官方样音](https://help.aliyun.com/zh/model-studio/omni-voice-list)，再点「停止」即可结束。试听不打开麦克风、不建立模型会话，也不会修改选择。点名称或「使用」后，下次通话就会使用该音色，无需重启。看板提供 55 个有官方样音的音色，首次试听时从阿里云下载所选片段并缓存在看板进程内。
+
+选择只保存在当前浏览器的当前看板地址下。其他设备和新浏览器继续用 `HOUSEHOLD_OMNI_VOICE` 配置的默认音色，例如 `Sunny`（四川晴儿）。选择列表里的「看板默认」即可恢复默认设置。实时通话音色与文字回复的本地朗读相互独立。
+
+实时通话直接使用 [Qwen-Omni-Realtime](https://help.aliyun.com/zh/model-studio/realtime) 的 `qwen3.8-omni-flash-realtime`，不依赖文字模型或本地语音包。看板后端通过百炼业务空间专属 WebSocket 与模型双向传输音频，密钥仅在后端使用。首次部署或升级看板时执行 `npm ci --prefix web`。在[百炼控制台](https://bailian.console.aliyun.com/)获取同一[地域和业务空间](https://help.aliyun.com/zh/model-studio/regions)的空间 ID 与 [API Key](https://help.aliyun.com/zh/model-studio/get-api-key)，添加到看板电脑上已被 Git 忽略的 `runtime/dashboard.env`，然后重启看板并重新登录。保留已有的 `HOUSEHOLD_AGENT_*` 配置。
+
+```dotenv
+DASHSCOPE_WORKSPACE_ID=替换为业务空间ID
+DASHSCOPE_API_KEY=替换为该空间的百炼密钥
+DASHSCOPE_REGION=cn-beijing
+HOUSEHOLD_OMNI_VOICE=Tina
+```
+
+后两项可省略，示例值即默认值。新加坡空间用 `ap-southeast-1`。不要把密钥发到聊天或写入前端代码。
+
+- 只有主动接通后才会向百炼发送麦克风音频，可能产生费用。看板不保存通话音频，实时字幕仅留在当前页面。每个登录会话同时只允许一路通话，单次上限 30 分钟。挂断、退出登录、页面转入后台或在手机切回设备页时停止通话。
+- 通话期间可直接说「请帮我打开客厅的主灯」「把主卧除湿机调到 55%」，或问「哪些设备离线」。Omni 使用当前登录用户的 Home Assistant 授权，可查询全屋和设备状态、控制常规家电、调整目标湿度及饮水机预设。相关查询和操作结果会发给百炼。通话不会验证说话人的身份，附近的人也可能发出指令，不使用时请静音或挂断。
+- 每次说清一个操作及对应的设备和参数。全屋只有一台除湿机时，可以直接说「关除湿机」。看板会匹配整机电源，排除加湿器、童锁、提示音和指示灯。若有多台除湿机，请补充房间并重说完整指令，例如「关闭主卧的除湿机」。看板会核对本轮最终转写和工具参数。插话或挂断会取消尚未提交的操作。已发给 Home Assistant 的请求可能已经生效，请先检查状态再重试。
+- 普通单台设备可直接执行。通话中会单独显示「设备操作」结果，「已提交」表示还未回读到目标状态。批量控制和敏感开关需在「待确认操作」中点击「批准执行」。看板按现有规则保存操作审计与待确认记录。语音不执行场景或脚本，不直接控制门锁、摄像头、安防设备，也不能让饮水机出水。
+
+#### 可选的本地听写与回复朗读
+
+「管家对话」支持点一下麦克风说话，再点停止，把识别结果追加到输入框。每次最多录 30 秒。核对房间、设备、数值和开关方向后点「发送」或「插话」。点击「取消」、切到手机设备页或把页面切到后台都会停止录音。管家仍使用原有对话模型、Home Assistant 会话和设备审批流程。
+
+首次启用本地识别时，在运行看板的电脑上从项目根目录执行下面两条命令，然后启动或重启看板。已安装最新看板依赖时只需执行第二条。
+
+```sh
+npm ci --prefix web
+node web/install-voice.mjs
+```
+
+安装脚本使用系统的 `curl` 和 `tar`，从 [sherpa-onnx](https://k2-fsa.github.io/sherpa/onnx/sense-voice/index.html) 下载约 163 MB 的 SenseVoice INT8 压缩包，校验 SHA-256 后安装到 Git 忽略的 `runtime/voice/`。重复执行会校验已有文件。模型首次识别时才载入，使用 CPU，无需额外 API 密钥。未安装时仍可打字。
+
+本机用 [管家对话](http://127.0.0.1:8765/#agent)，手机用上文的局域网或 Tailscale 私有 HTTPS 地址。首次点击麦克风时请允许录音。[浏览器麦克风需要安全上下文](https://developer.mozilla.org/zh-CN/docs/Web/API/MediaDevices/getUserMedia)，局域网明文 HTTP 入口仅支持文字输入。
+
+本地模式下，录音由浏览器发送给看板所在电脑，在内存中识别，不保存音频。点「发送」后，文字和必要的设备信息按现有配置交给对话模型。点击管家回复旁的「朗读」可播放或停止。右上角的扬声器可自动朗读新回复，默认关闭。本地朗读只使用浏览器提供的[本地中文语音](https://developer.mozilla.org/en-US/docs/Web/API/SpeechSynthesisVoice/localService)，缺少时可在手机或电脑的系统设置里安装中文语音包。
 
 #### 后台 24×7 只读巡检与受控轻插件
 

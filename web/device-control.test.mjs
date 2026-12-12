@@ -121,6 +121,34 @@ test('classifyControlTargets enforces Tier 1/2/3 boundaries and blocks toggle an
     assert.throws(() => sanitizeControlParams('climate', 'set_temperature', { temperature: 50 }), /10 到 35/)
 })
 
+test('power commands without a domain resolve the correct humidity appliance and exclude its accessories', () => {
+    const dry = {
+        name: '智能除湿机', room: '客厅',
+        entities: [
+            { id: 'switch.buzzer', domain: 'switch', name: '提示音' },
+            { id: 'switch.child_lock', domain: 'switch', name: '童锁' },
+            { id: 'light.led', domain: 'light', name: '指示灯' },
+            { id: 'humidifier.dry', domain: 'humidifier', name: '电源', attributes: { device_class: 'dehumidifier' } },
+        ],
+    }
+    const wet = {
+        name: '加湿器', room: '客厅',
+        entities: [{ id: 'humidifier.wet', domain: 'humidifier', name: '电源', attributes: { device_class: 'humidifier' } }],
+    }
+    const resolve = (device, action) => classifyControlTargets({ devices: [dry, wet] }, { device, action })
+    for (const action of ['turn_on', 'turn_off']) {
+        for (const name of ['除湿机', '抽湿机', '智能除湿机']) {
+            assert.deepEqual(resolve(name, action).targets.map(target => target.entityId), ['humidifier.dry'])
+        }
+        assert.deepEqual(resolve('加湿器', action).targets.map(target => target.entityId), ['humidifier.wet'])
+    }
+    delete dry.entities.at(-1).attributes
+    assert.equal(resolve('除湿机', 'turn_off').targets[0].entityId, 'humidifier.dry')
+    dry.entities.pop()
+    assert.equal(resolve('除湿机', 'turn_off').status, 'not_found')
+    assert.equal(resolve('童锁', 'turn_off').tier, 'tier2_sensitive')
+})
+
 test('control_home_device executes Tier 1 with audit, queues Tier 2 for confirmation, and runs scenes', async (t) => {
     const store = createMemoryStore(':memory:')
     t.after(() => store.close())

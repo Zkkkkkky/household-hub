@@ -8,8 +8,8 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { syncComponents } from '../sync-components.mjs'
 
-const names = ['household_ecovacs', 'household_philips_water']
-const latest = { household_ecovacs: '0.2.1', household_philips_water: '0.2.0' }
+const names = ['household_ecovacs', 'household_philips_water', 'household_camera']
+const latest = { household_ecovacs: '0.2.1', household_philips_water: '0.2.0', household_camera: '0.1.0' }
 
 function releaseHash(domain, version) {
     const manifest = JSON.stringify({ domain, version })
@@ -31,7 +31,7 @@ function fixture(t) {
     function populate(base, version, eol) {
         for (const name of names) {
             const target = join(base, name)
-            const manifest = JSON.stringify({ domain: name, version: version ?? latest[name] })
+            const manifest = JSON.stringify({ domain: name, version: name === 'household_camera' ? latest[name] : version ?? latest[name] })
             mkdirSync(join(target, 'translations'), { recursive: true })
             mkdirSync(join(target, '__pycache__'))
             writeFileSync(join(target, '__pycache__', 'stale.pyc'), 'cache')
@@ -45,12 +45,12 @@ function fixture(t) {
 
 test('install missing components and keep matching installations untouched', (t) => {
     const { root, installed } = fixture(t)
-    assert.deepEqual(syncComponents(root).map((r) => r.status), ['installed', 'installed'])
+    assert.deepEqual(syncComponents(root).map((r) => r.status), names.map(() => 'installed'))
     const target = join(installed, names[0])
     assert.equal(existsSync(join(target, '__pycache__')), false)
     const file = join(target, 'translations', 'zh.json')
     writeFileSync(file, '"管家"\r\n')
-    assert.deepEqual(syncComponents(root).map((r) => r.status), ['current', 'current'])
+    assert.deepEqual(syncComponents(root).map((r) => r.status), names.map(() => 'current'))
     assert.equal(readFileSync(file, 'utf8'), '"管家"\r\n')
 })
 
@@ -59,6 +59,10 @@ test('a known previous release is backed up outside config before replacement', 
     install('0.1.0')
     const results = syncComponents(root, previous)
     for (const { status, backup, name } of results) {
+        if (name === 'household_camera') {
+            assert.equal(status, 'current')
+            continue
+        }
         assert.equal(status, 'upgraded')
         assert.equal(dirname(dirname(backup)), runtime)
         assert.equal(JSON.parse(readFileSync(join(backup, 'manifest.json'))).version, '0.1.0')
@@ -66,7 +70,7 @@ test('a known previous release is backed up outside config before replacement', 
         assert.equal(existsSync(join(backup, '__pycache__', 'stale.pyc')), true)
         assert.equal(existsSync(join(installed, name, '__pycache__')), false)
     }
-    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['current', 'current'])
+    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), names.map(() => 'current'))
     assert.equal(readdirSync(runtime).length, 2)
 })
 
@@ -74,11 +78,11 @@ test('upgrade only Ecovacs from 0.2.0 and keep its original files in the backup'
     const { root, installed, install, previous } = fixture(t)
     install('0.2.0')
     const results = syncComponents(root, previous)
-    assert.deepEqual(results.map((r) => r.status), ['upgraded', 'current'])
+    assert.deepEqual(results.map((r) => r.status), ['upgraded', 'current', 'current'])
     assert.equal(JSON.parse(readFileSync(join(results[0].backup, 'manifest.json'))).version, '0.2.0')
     assert.equal(JSON.parse(readFileSync(join(installed, names[0], 'manifest.json'))).version, '0.2.1')
     assert.equal(existsSync(join(installed, names[1], '__pycache__', 'stale.pyc')), true)
-    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['current', 'current'])
+    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), names.map(() => 'current'))
 })
 
 test('preserve a modified Ecovacs 0.2.0 installation', (t) => {
@@ -86,7 +90,7 @@ test('preserve a modified Ecovacs 0.2.0 installation', (t) => {
     install('0.2.0')
     const extra = join(installed, names[0], 'local.py')
     writeFileSync(extra, '# local')
-    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['modified', 'current'])
+    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['modified', 'current', 'current'])
     assert.equal(readFileSync(extra, 'utf8'), '# local')
     assert.deepEqual(readdirSync(runtime), ['config'])
 })
@@ -98,7 +102,7 @@ test('local edits and extra files are preserved even if the reported version mat
     const extra = join(installed, names[1], 'local.py')
     writeFileSync(edited, '"changed"')
     writeFileSync(extra, '# local')
-    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['modified', 'modified'])
+    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['modified', 'modified', 'current'])
     assert.equal(readFileSync(edited, 'utf8'), '"changed"')
     assert.equal(readFileSync(extra, 'utf8'), '# local')
     assert.deepEqual(readdirSync(runtime), ['config'])

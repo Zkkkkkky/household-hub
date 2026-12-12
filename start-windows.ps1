@@ -95,6 +95,10 @@ for ($attempt = 0; $attempt -lt 15; $attempt++) {
                 (Get-NetIPAddress -IPAddress $lanIp -AddressFamily IPv4 -ErrorAction SilentlyContinue) -and
                 (Test-Dashboard -Url $lanUrl)) {
                 Write-Host "LAN dashboard   $lanUrl/"
+                & $node "--env-file-if-exists=$envFile" (Join-Path $projectRoot 'web\check-lan-https.mjs')
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning 'Check HOUSEHOLD_LAN_TLS_DIR, the certificate and LAN ports 8766 and 8124.'
+                }
             } else {
                 Write-Warning 'LAN access unavailable. Check HOUSEHOLD_LAN_IPV4 and runtime\dashboard-windows-error.log.'
             }

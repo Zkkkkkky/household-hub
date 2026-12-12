@@ -38,6 +38,7 @@ async function dashboard(t) {
         ...process.env,
         HOUSEHOLD_PAGE_PORT: String(port),
         HOUSEHOLD_LAN_IPV4: lan,
+        HOUSEHOLD_LAN_TLS_DIR: '',
         HOUSEHOLD_PAGE_HTTPS_ORIGIN: sites[2].page,
         HOUSEHOLD_HA_HTTPS_ORIGIN: sites[2].ha,
         HOUSEHOLD_HA_DAEMON_TOKEN: '',
@@ -94,6 +95,11 @@ test('LAN, loopback and Tailscale logins use separate origins and sessions', asy
     assert.equal((await send({ ...wifi, remoteAddress: '192.168.51.12' }, '/auth/login')).status, 421)
     assert.equal((await send(wifi, '/api/logout', { origin: tail.page }, 'POST')).status, 403)
     assert.equal((await send(wifi, '/api/devices')).status, 401)
+    const robotVideo = '/api/robot-video/vacuum.test'
+    assert.equal((await send(loopback, robotVideo, { origin: loopback.page }, 'POST')).status, 401)
+    assert.equal((await send(loopback, robotVideo)).status, 404)
+    const voice = '/api/voice/transcribe'
+    assert.equal((await send(loopback, voice, { origin: loopback.page }, 'POST')).status, 401)
 
     await t.test('HA proxy rejects other hosts and subnets and replaces untrusted headers', async (t) => {
         const ha = { bind: lan, localPort: 8123, page: wifi.ha }
@@ -103,7 +109,7 @@ test('LAN, loopback and Tailscale logins use separate origins and sessions', asy
         assert.equal(upstream.mock.callCount(), 0)
         const result = await send(ha, '/auth/providers', {
             'x-forwarded-for': '127.0.0.1', 'x-forwarded-proto': 'https', forwarded: 'for=127.0.0.1',
-            cookie: 'household_oauth=test; other=ok; household_session=test',
+            cookie: 'household_oauth=test; other=ok; household_session=test; __Host-household_session=tls; __Host-household_oauth=tls',
         })
         assert.equal(result.status, 502)
         const [{ hostname, port: targetPort, headers }] = upstream.mock.calls[0].arguments
@@ -145,6 +151,13 @@ test('LAN, loopback and Tailscale logins use separate origins and sessions', asy
             assert.equal(value.includes('; Secure'), secure)
         }
         const cookie = session.split(';')[0]
+        const videoHeaders = { ...headers, cookie, origin: site.page }
+        assert.equal((await send(site, robotVideo, { ...videoHeaders, origin: 'https://other.example' }, 'POST')).status, 403)
+        assert.equal((await send(site, robotVideo, { ...videoHeaders, 'sec-fetch-site': 'cross-site' }, 'POST')).status, 403)
+        assert.equal((await send(site, robotVideo + '?camera=other', videoHeaders, 'POST')).status, 403)
+        assert.equal((await send(site, '/api/robot-video/button.any', videoHeaders, 'POST')).status, 404)
+        if (site === loopback) assert.equal((await send(site, voice, { cookie, origin: tail.page }, 'POST')).status, 403)
+        if (site === wifi) assert.equal((await send(site, voice, { cookie, origin: wifi.page }, 'POST')).status, 403)
         const own = await send(site, '/api/session', { ...headers, cookie })
         assert.equal(JSON.parse(own.body).authenticated, true)
         const other = await send(site === wifi ? loopback : wifi, '/api/session', { cookie })

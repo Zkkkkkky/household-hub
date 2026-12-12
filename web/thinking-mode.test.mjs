@@ -35,7 +35,7 @@ async function dashboardRequests(t) {
     let serve
     const createServer = t.mock.method(http, 'createServer', (handler) => {
         serve = handler
-        return { listen() {} }
+        return Object.assign(new http.Server(), { listen() {} })
     })
     const signalListeners = ['SIGINT', 'SIGTERM'].map((signal) => [signal, new Set(process.listeners(signal))])
     syncBuiltinESMExports()
