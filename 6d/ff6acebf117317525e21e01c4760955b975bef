@@ -1,0 +1,26 @@
+migration/restore-home-assistant.mjs
+  s_af81ce4b920a94::t_c6f3cbe7a86185 1-41
+README.md
+  s_af81ce4b920a94::t_c6f3cbe7a86185 20,22,28-45,88,92,117,120,130,156,163
+COMMIT_LOG.md
+  s_af81ce4b920a94::t_c6f3cbe7a86185 5-9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6dff6acebf117317525e21e01c4760955b975bef",
+  "prompts": {},
+  "sessions": {
+    "s_af81ce4b920a94": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a263e7-4089-7593-ada3-56ba80857952",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_c6f3cbe7a86185": 2
+  }
+}
