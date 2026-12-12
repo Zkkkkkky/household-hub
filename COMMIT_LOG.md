@@ -2,6 +2,10 @@
 
 按提交时间从新到旧排列，每条记录包含提交日期、标题和改动摘要。
 
+## 2026-12-12 · Add project handoff guide for continuation
+
+- 新增 `HANDOFF.md`，梳理当前架构、关键文件地图、安全不变量、环境变量、测试基线与后续真机验收及清理清单，便于其他 Agent 接手继续推进。
+
 ## 2026-12-12 · Add resident butler, patrol daemon, and plugin host
 
 - 引入基于 Node 内置 `node:sqlite` 的本地持久化存储与常驻 Pi 管家实例，支持重启恢复会话、家庭长期记忆管理及运行中插话纠偏（`steer`）。
