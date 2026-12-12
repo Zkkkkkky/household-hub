@@ -127,7 +127,12 @@ function providerStream(initial, final = [], wait) {
 }
 
 test('chat switches reasoning per message and streams it ahead of the device answer', { timeout: 10_000 }, async (t) => {
-    const config = { HOUSEHOLD_PAGE_PORT: '18765', HOUSEHOLD_AGENT_BASE_URL: new URL(provider).origin, HOUSEHOLD_AGENT_API_KEY: 'sk-offline-reasoning' }
+    const config = {
+        HOUSEHOLD_PAGE_PORT: '18765',
+        HOUSEHOLD_AGENT_BASE_URL: new URL(provider).origin,
+        HOUSEHOLD_AGENT_API_KEY: 'sk-offline-reasoning',
+        HOUSEHOLD_STATE_DB: ':memory:',
+    }
     for (const [key, value] of Object.entries(config)) {
         const previous = process.env[key]
         process.env[key] = value

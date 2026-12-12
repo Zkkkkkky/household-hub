@@ -2,8 +2,12 @@ import { createHash, randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { pipeline } from 'node:stream/promises'
-import { agentStatus, chat } from './agent.mjs'
+import { agentStatus } from './agent.mjs'
+import { createHomeAssistantDaemon } from './ha-daemon.mjs'
 import { haForm, haOrigin, HomeAssistantError, openCameraStream, readDeviceDiagnostics, readDevices, setTargetHumidity, setWaterDispenserPreset } from './home-assistant.mjs'
+import { createMemoryStore } from './memory-store.mjs'
+import { createPluginHost } from './plugin-host.mjs'
+import { createResidentButler } from './resident-butler.mjs'
 
 const host = '127.0.0.1'
 const port = Number(process.env.HOUSEHOLD_PAGE_PORT ?? '8765')
@@ -23,6 +27,7 @@ if (externalOrigin || externalHaOrigin) {
 const pending = new Map()
 const sessions = new Map()
 const activeHumidityChanges = new Set()
+const sseClients = new Set()
 const loginLifetime = 600
 const sessionLifetime = 8 * 60 * 60
 const loginCookie = 'household_oauth'
@@ -33,6 +38,79 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
 ])
+
+const memoryStore = createMemoryStore()
+let lastActiveSession = null
+
+function broadcastEvent(eventName, payload) {
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`
+  for (const client of sseClients) {
+    if (client.destroyed) {
+      sseClients.delete(client)
+      continue
+    }
+    try {
+      client.write(frame)
+    } catch {
+      sseClients.delete(client)
+    }
+  }
+}
+
+let butler
+let daemon
+
+const pluginHost = createPluginHost({
+  capabilitiesProvider: () => ({
+    readDevices: async ({ signal } = {}) => {
+      if (daemon?.status().configured) return daemon.getSnapshot({ signal })
+      if (lastActiveSession && sessions.has(lastActiveSession.id)) {
+        return getDevices(lastActiveSession.session, { includeDiagnostics: true, signal })
+      }
+      return { updatedAt: new Date().toISOString(), devices: [] }
+    },
+    readDiagnostics: async (device, { signal } = {}) => {
+      if (daemon?.status().configured) return daemon.getDiagnostics(device, { signal })
+      if (lastActiveSession && sessions.has(lastActiveSession.id)) {
+        return withHomeAssistant(lastActiveSession.session, (token) => readDeviceDiagnostics(token, device, { signal }))
+      }
+      return { homeAssistantLog: { status: 'unavailable', entries: [] }, vendorErrors: [] }
+    },
+    readMemory: () => memoryStore.listMemories(20),
+    emitAlert: (alert) => daemon.emitAlert({ ...alert, runDiagnosis: false }),
+  }),
+  onToolsChanged: () => {
+    butler?.notifyToolsChanged()
+    broadcastEvent('plugins', pluginHost.status())
+  },
+  onCircuitBreak: ({ id, reason }) => {
+    const record = memoryStore.recordPatrolEvent({
+      source: 'plugin-host',
+      severity: 'warning',
+      title: `插件 ${id} 已自动熔断停用`,
+      summary: reason,
+      evidence: { pluginId: id },
+    })
+    broadcastEvent('patrol', record)
+  },
+})
+
+butler = createResidentButler({
+  memoryStore,
+  getPluginTools: () => pluginHost.getAgentTools(),
+  getProposalTools: () => [pluginHost.createProposalTool()],
+})
+
+daemon = createHomeAssistantDaemon({
+  memoryStore,
+  butler,
+  onAlert: (record) => broadcastEvent('patrol', record),
+  onStateChange: (eventData) => pluginHost.dispatchStateChange(eventData),
+  onPatrolTick: (snapshot) => pluginHost.dispatchPatrolTick(snapshot),
+})
+
+void pluginHost.loadAllEnabled().catch(() => {})
+daemon.start()
 
 function httpsOrigin(name, value) {
   const url = value && URL.canParse(value) ? new URL(value) : null
@@ -77,6 +155,7 @@ async function revoke(session) {
 
 function endSession(id, session) {
   sessions.delete(id)
+  if (lastActiveSession?.id === id) lastActiveSession = null
   session.cameraPlayback?.abort()
   return revoke(session)
 }
@@ -84,7 +163,10 @@ function endSession(id, session) {
 function sessionFor(id, site) {
   const session = sessions.get(id)
   if (!session || (site && session.site !== site)) return
-  if (session.mustEndAt > Date.now()) return session
+  if (session.mustEndAt > Date.now()) {
+    lastActiveSession = { id, session }
+    return session
+  }
   endSession(id, session).catch(() => {})
 }
 
@@ -223,29 +305,29 @@ async function finishLogin(response, query, browserCookies, site) {
     const previousId = browserCookies.get(sessionCookie)
     const previous = sessionFor(previousId, site)
     if (previous) endSession(previousId, previous).catch(() => {})
-    sessions.set(id, {
+    const session = {
       site,
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       accessExpiresAt: Date.now() + tokens.expires_in * 1000,
       mustEndAt: Date.now() + sessionLifetime * 1000,
-      history: [],
-      chatting: false,
-    })
+    }
+    sessions.set(id, session)
+    lastActiveSession = { id, session }
     redirect(response, '/', [clearAttempt, cookie(site, sessionCookie, id, sessionLifetime)])
   } catch {
     redirect(response, '/?auth=failed', [clearAttempt])
   }
 }
 
-async function body(request) {
+async function body(request, maxBytes = 8192) {
   const type = request.headers['content-type']?.split(';')[0].trim()
   if (type !== 'application/json') throw new HomeAssistantError('请求必须使用 JSON。', 415)
   const chunks = []
   let size = 0
   for await (const chunk of request) {
     size += chunk.length
-    if (size > 8192) throw new HomeAssistantError('消息太长，请缩短后再试。', 413)
+    if (size > maxBytes) throw new HomeAssistantError('消息太长，请缩短后再试。', 413)
     chunks.push(chunk)
   }
   try {
@@ -256,16 +338,18 @@ async function body(request) {
 }
 
 async function respondToChat(request, response, session) {
-  if (session.chatting) return send(response, 409, { error: '管家正在回答上一条消息。' })
   const input = await body(request)
   const message = typeof input?.message === 'string' ? input.message.trim() : ''
   if (!message || message.length > 2000) return send(response, 400, { error: '请输入 1 到 2,000 字的消息。' })
   if (input.thinking !== undefined && typeof input.thinking !== 'boolean') {
     return send(response, 400, { error: '思考模式必须为开启或关闭。' })
   }
-  if (session.chatting) return send(response, 409, { error: '管家正在回答上一条消息。' })
+  const mode = input.mode
+  if (mode !== undefined && mode !== 'steer' && mode !== 'followUp') {
+    return send(response, 400, { error: '无效的消息插入模式。' })
+  }
   const thinking = input.thinking === true
-  const stream = thinking && request.headers.accept?.split(',').some((part) => part.trim() === 'application/x-ndjson')
+  const stream = !mode && thinking && request.headers.accept?.split(',').some((part) => part.trim() === 'application/x-ndjson')
   const writeEvent = (event) => {
     if (response.destroyed) return
     if (!response.headersSent) {
@@ -273,13 +357,12 @@ async function respondToChat(request, response, session) {
     }
     response.write(`${JSON.stringify(event)}\n`)
   }
-  session.chatting = true
   try {
     let snapshot
-    const result = await chat({
+    const result = await butler.send({
       message,
-      history: session.history,
       thinking,
+      mode,
       onReasoning: stream ? (text) => writeEvent({ type: 'reasoning', text }) : undefined,
       getDevices: () => (snapshot ??= getDevices(session, { includeDiagnostics: true })),
       getDiagnostics: (device, options) => withHomeAssistant(session, (token) => readDeviceDiagnostics(token, device, options)),
@@ -298,15 +381,54 @@ async function respondToChat(request, response, session) {
         }
       },
     })
-    session.history = [...session.history, { role: 'user', content: message }, { role: 'assistant', content: result.answer }].slice(-12)
+    if (result.queued) {
+      return send(response, 202, result)
+    }
     if (stream) writeEvent({ type: 'result', ...result })
     else if (!response.destroyed) send(response, 200, result)
   } catch (error) {
     if (!response.headersSent) throw error
     writeEvent({ type: 'error', ...errorResponse(error) })
   } finally {
-    session.chatting = false
     if (stream && response.headersSent && !response.destroyed) response.end()
+  }
+}
+
+function respondWithEvents(request, response) {
+  response.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-store',
+    Connection: 'keep-alive',
+  })
+  response.write(`event: ready\ndata: ${JSON.stringify({ daemon: daemon.status(), plugins: pluginHost.status() })}\n\n`)
+  sseClients.add(response)
+  const heartbeat = setInterval(() => {
+    if (response.destroyed) return
+    response.write(': keepalive\n\n')
+  }, 25_000)
+  heartbeat.unref()
+  const cleanup = () => {
+    clearInterval(heartbeat)
+    sseClients.delete(response)
+  }
+  request.once('close', cleanup)
+  response.once('close', cleanup)
+}
+
+async function handlePluginAction(request, response) {
+  const input = await body(request)
+  const id = typeof input?.id === 'string' ? input.id.trim() : ''
+  const action = input?.action
+  try {
+    if (action === 'approve') await pluginHost.approveDraft(id)
+    else if (action === 'disable') await pluginHost.disablePlugin(id)
+    else if (action === 'enable') await pluginHost.enablePlugin(id)
+    else if (action === 'delete') await pluginHost.deletePlugin(id)
+    else return send(response, 400, { error: '不支持的插件操作。' })
+    const plugins = await pluginHost.listPlugins()
+    return send(response, 200, { ok: true, plugins })
+  } catch (error) {
+    return send(response, 400, { error: error.message || '插件操作失败。' })
   }
 }
 
@@ -351,8 +473,28 @@ async function route(request, response, site) {
     if (url.pathname === '/api/health') return send(response, 200, { service: 'household-dashboard', status: 'ok' })
     if (url.pathname === '/auth/login') return session ? redirect(response, '/') : startLogin(response, site)
     if (url.pathname === '/auth/callback') return finishLogin(response, url.searchParams, browserCookies, site)
-    if (url.pathname === '/api/session') return send(response, 200, { authenticated: Boolean(session), ...agentStatus() })
+    if (url.pathname === '/api/session') {
+      return send(response, 200, {
+        authenticated: Boolean(session),
+        ...agentStatus(),
+        butler: butler.status(),
+        daemon: daemon.status(),
+        plugins: pluginHost.status(),
+      })
+    }
     if (url.pathname === '/api/devices' && session) return send(response, 200, await getDevices(session))
+    if (url.pathname === '/api/chat/history' && session) {
+      return send(response, 200, { turns: butler.history(24), memories: memoryStore.listMemories(20) })
+    }
+    if (url.pathname === '/api/patrol' && session) {
+      return send(response, 200, { events: memoryStore.listPatrolEvents({ limit: 30 }), daemon: daemon.status() })
+    }
+    if (url.pathname === '/api/plugins' && session) {
+      return send(response, 200, { plugins: await pluginHost.listPlugins() })
+    }
+    if (url.pathname === '/api/events' && session) {
+      return respondWithEvents(request, response)
+    }
     const camera = cameraPath.exec(url.pathname)
     if (camera) {
       if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
@@ -365,7 +507,17 @@ async function route(request, response, site) {
     return send(response, 200, { ok: true })
   }
   if (method === 'POST' && url.pathname === '/api/chat' && session) return respondToChat(request, response, session)
-  if ((url.pathname === '/api/devices' || url.pathname === '/api/chat') && !session) {
+  if (method === 'POST' && url.pathname === '/api/patrol/ack' && session) {
+    const input = await body(request)
+    return send(response, 200, { ok: memoryStore.acknowledgePatrolEvent(input?.id) })
+  }
+  if (method === 'POST' && url.pathname === '/api/plugins/action' && session) {
+    return handlePluginAction(request, response)
+  }
+  if ([
+    '/api/devices', '/api/chat', '/api/chat/history', '/api/patrol',
+    '/api/patrol/ack', '/api/plugins', '/api/plugins/action', '/api/events',
+  ].includes(url.pathname) && !session) {
     return send(response, 401, { error: '请先连接 Home Assistant。' })
   }
   return send(response, 404, { error: '这个页面不存在。' })
@@ -398,7 +550,16 @@ setInterval(() => {
 
 function stop() {
   server.close()
-  Promise.allSettled([...sessions].map(([id, session]) => endSession(id, session))).then(() => process.exit(0))
+  daemon.stop()
+  for (const client of sseClients) client.end()
+  sseClients.clear()
+  Promise.allSettled([
+    pluginHost.disposeAll(),
+    ...[...sessions].map(([id, session]) => endSession(id, session)),
+  ]).then(() => {
+    memoryStore.close()
+    process.exit(0)
+  })
 }
 process.once('SIGTERM', stop)
 process.once('SIGINT', stop)

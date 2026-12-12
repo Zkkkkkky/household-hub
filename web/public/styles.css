@@ -381,7 +381,7 @@ h1 { margin: 0; font-size: clamp(1.85rem, 3.2vw, 2.65rem); line-height: 1.16; fo
     position: sticky;
     top: 92px;
     display: grid;
-    grid-template-rows: auto minmax(175px, min(41dvh, 405px)) auto;
+    grid-template-rows: auto auto minmax(175px, min(41dvh, 405px)) auto;
     overflow: hidden;
     border: 1px solid var(--line);
     border-radius: 18px;
@@ -451,6 +451,18 @@ h1 { margin: 0; font-size: clamp(1.85rem, 3.2vw, 2.65rem); line-height: 1.16; fo
 .chat-checks { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); font-size: .83rem; }
 .chat-checks ul { margin: 3px 0 0; padding-inline-start: 1.1rem; }
 .chat-tools { margin: 3px 0 0; color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+.agent-extras { display: grid; gap: 6px; padding: 0 14px; }
+.resident-drawer { margin-top: 8px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--canvas); font-size: .82rem; }
+.resident-drawer summary { cursor: pointer; font-weight: 650; color: var(--ink); }
+.resident-list { display: grid; gap: 8px; margin-top: 8px; max-height: 220px; overflow: auto; }
+.resident-item { padding: 8px 10px; border: 1px solid #e3e9df; border-radius: 8px; background: white; }
+.resident-item-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.resident-item-title { margin: 0; font-size: .84rem; font-weight: 650; }
+.resident-item-meta { margin: 2px 0 0; color: var(--muted); font-size: .75rem; }
+.resident-item-body { margin: 4px 0 0; font-size: .81rem; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; }
+.resident-item-code { margin: 6px 0 0; padding: 6px 8px; border-radius: 6px; background: var(--canvas); font-size: .74rem; overflow-x: auto; max-height: 120px; }
+.resident-item-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.resident-item-actions .button { min-height: 30px; padding: 4px 10px; font-size: .78rem; }
 
 .device-dialog {
     width: min(672px, calc(100vw - 24px));
@@ -482,7 +494,7 @@ h1 { margin: 0; font-size: clamp(1.85rem, 3.2vw, 2.65rem); line-height: 1.16; fo
     .workbench { grid-template-columns: minmax(0, 1fr); }
     .workspace[data-page="agent"] .device-board,
     .workspace:not([data-page="agent"]) .agent-panel { display: none; }
-    .agent-panel { position: static; grid-template-rows: auto minmax(160px, min(46dvh, 420px)) auto; }
+    .agent-panel { position: static; grid-template-rows: auto auto minmax(160px, min(46dvh, 420px)) auto; }
     .agent-header h2 { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
     .agent-status { margin-top: 0; }
 }

@@ -153,16 +153,30 @@ HOUSEHOLD_HA_HTTPS_ORIGIN=https://home-pc.example.ts.net:8443
 
 ### 启用 Agent 对话
 
-管家对话使用随看板安装的 Pi 依赖。将模型凭据配置在本机 `runtime/dashboard.env`，文件权限设为仅自己可读。
+管家对话使用随看板安装的 Pi 依赖（`@earendil-works/pi-ai` 与 `@earendil-works/pi-agent-core`），只需在项目根目录运行一次 `npm ci --prefix web`。将模型凭据配置在本机 `runtime/dashboard.env`，文件权限设为仅自己可读。
 
 ```dotenv
 HOUSEHOLD_AGENT_API_KEY=填入自己的模型密钥
 HOUSEHOLD_AGENT_MODEL=deepseek-v4-flash
 ```
 
-默认模型服务为 `https://api.deepseek.com`，可用 `HOUSEHOLD_AGENT_BASE_URL` 指定兼容的 HTTPS 或本机回环 HTTP 服务。保存后重启页面服务。Mac 可单独运行 `sh web/dashboard.sh stop` 和 `sh web/dashboard.sh start`，Windows 可用上面的关闭和启动脚本。
+默认模型提供方为 `deepseek`（地址 `https://api.deepseek.com`）。可按需在 `runtime/dashboard.env` 指定 `HOUSEHOLD_AGENT_PROVIDER`（支持 `deepseek`、`openai`、`openai-responses`、`anthropic`、`google`、`ollama`、`custom`）、`HOUSEHOLD_AGENT_API` 及 `HOUSEHOLD_AGENT_BASE_URL`（HTTPS 或本机回环 HTTP）。保存后重启页面服务。Mac 可单独运行 `sh web/dashboard.sh stop` 和 `sh web/dashboard.sh start`，Windows 可用上面的关闭和启动脚本。
 
-「管家对话」右上角的「思考模式」默认关闭，切换后对下一条发送的消息生效。开启后，在回复中点「思考过程」即可展开或折叠模型实时返回的内容。兼容服务需支持 DeepSeek 的 `thinking` 参数，并通过流式响应返回 `reasoning_content` 才能显示思考过程。
+管家在页面后端以常驻实例运行，对话历史、家庭偏好记忆与巡检记录保存在本机 `runtime/butler.sqlite`（已纳入 Git 忽略），重启服务后可自动恢复。管家正在处理请求时，输入框保持可用，点击「插话」可将纠偏消息安全注入下一轮工具调用前（`steer`）。
+
+「管家对话」右上角的「思考模式」默认关闭，切换后对下一条发送的消息生效。开启后，在回复中点「思考过程」即可展开或折叠模型实时返回的内容。使用 DeepSeek 或兼容服务时自动启用 DeepSeek `thinking` 协议并流式展示思考过程。
+
+#### 后台 24×7 只读巡检与受控轻插件
+
+如需在关闭浏览器后继续保持 24×7 设备异常巡检与只读排障，可在 Home Assistant 创建一个最小权限专用账号，将其长期访问令牌写入 `runtime/dashboard.env`：
+
+```dotenv
+HOUSEHOLD_HA_DAEMON_TOKEN=填入只读巡检用长期令牌
+```
+
+后台守护进程仅使用该令牌订阅状态变化与执行只读排障（带事件去重冷却与每小时自动诊断预算熔断），严禁执行任何设备写操作；网页与手机端的设备控制仍严格使用当前登录用户的 OAuth 会话权限。未配置该令牌时，仅关闭后台巡检，看板与常驻对话不受影响。
+
+家庭管家支持通过对话生成受控的只读扩展插件草稿（`diagnostic`、`watcher`、`tool`，保存在 `runtime/plugins/`）。草稿会自动执行静态安全扫描（禁止访问文件系统、子进程、环境变量或直接发起网络请求）和隔离单元测试，必须在页面「扩展插件」面板中由人工点击「批准启用」才会生效；已启用插件仅能使用声明的只读能力，连续异常 3 次将自动熔断停用。
 
 启动对话后，消息和技能查询到的必要设备状态会发送给所配置的模型。Home Assistant 授权和模型密钥由本机后端处理。状态查询和设备排障均为只读。
 

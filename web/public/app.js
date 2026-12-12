@@ -18,6 +18,12 @@ const thinkingMode = byId('thinking-mode')
 const messageInput = byId('message')
 const sendButton = byId('send-message')
 const samplePrompt = byId('sample-prompt')
+const patrolBox = byId('patrol-box')
+const patrolSummary = byId('patrol-summary')
+const patrolList = byId('patrol-list')
+const pluginBox = byId('plugin-box')
+const pluginSummary = byId('plugin-summary')
+const pluginList = byId('plugin-list')
 const workspace = document.querySelector('.workspace')
 const singlePanelLayout = window.matchMedia('(max-width: 900px)')
 
@@ -35,6 +41,9 @@ const state = {
 }
 let cameraFeed = null
 let homeCameraAutoplay = true
+let eventSource = null
+let patrolEvents = []
+let pluginRecords = []
 
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const calendar = new Intl.DateTimeFormat('zh-CN', {
@@ -199,11 +208,12 @@ function renderSession() {
 
     const canChooseMode = authenticated && configured && !state.signingOut
     thinkingMode.disabled = !canChooseMode
-    const canChat = canChooseMode && !state.sending
-    samplePrompt.disabled = !canChat
+    const canChat = canChooseMode
+    samplePrompt.disabled = !canChat || state.sending
     messageInput.disabled = !canChat
     sendButton.disabled = !canChat
-    sendButton.textContent = state.sending ? '查询中…' : '发送'
+    sendButton.textContent = state.sending ? '插话' : '发送'
+    messageInput.placeholder = state.sending ? '管家正在处理，可直接输入插话纠偏…' : '问问家里的设备状态…'
 }
 
 function emptyDevices(title, message) {
@@ -607,6 +617,11 @@ function clearConnection(error = '') {
     state.refreshing = false
     state.sending = false
     stopCamera(cameraFeed?.view)
+    closeEventStream()
+    patrolEvents = []
+    pluginRecords = []
+    renderPatrol()
+    renderPlugins()
     renderHomeCamera([])
     if (detailDialog.open) detailDialog.close()
     if (agentWelcome) thread.replaceChildren(agentWelcome)
@@ -705,15 +720,189 @@ function completeMessage(item, { answer, tools, humidityReport }) {
             diagnose_home_device: '只读排障',
             set_home_target_humidity: '设置目标湿度',
             set_water_dispenser_preset: '设置饮水机预设',
+            remember_household_fact: '记录家庭偏好',
+            recall_household_memory: '读取家庭记忆',
+            propose_plugin: '生成插件草稿',
         })[tool] || tool)
         item.append(element('p', 'chat-tools', `技能调用 · ${labels.join('、')}`))
     }
 }
 
+function closeEventStream() {
+    if (eventSource) {
+        eventSource.close()
+        eventSource = null
+    }
+}
+
+function renderPatrol() {
+    const active = patrolEvents.filter((item) => !item.acknowledged)
+    patrolBox.hidden = active.length === 0
+    if (patrolBox.hidden) return
+    patrolSummary.textContent = `后台巡检提醒（${active.length} 条未读）`
+    patrolList.replaceChildren(...active.map((item) => {
+        const card = element('article', 'resident-item')
+        const head = element('div', 'resident-item-head')
+        head.append(
+            element('p', 'resident-item-title', item.title),
+            element('span', 'resident-item-meta', formatTime(item.createdAt, reportCalendar) || ''),
+        )
+        const actions = element('div', 'resident-item-actions')
+        const ackBtn = element('button', 'button button-secondary', '已知悉')
+        ackBtn.type = 'button'
+        ackBtn.addEventListener('click', async () => {
+            ackBtn.disabled = true
+            try {
+                await jsonRequest('/api/patrol/ack', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: item.id }),
+                })
+                item.acknowledged = true
+                renderPatrol()
+            } catch {
+                ackBtn.disabled = false
+            }
+        })
+        actions.append(ackBtn)
+        card.append(head, element('p', 'resident-item-body', item.summary), actions)
+        return card
+    }))
+}
+
+async function runPluginAction(id, action) {
+    const data = await jsonRequest('/api/plugins/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, action }),
+    })
+    pluginRecords = Array.isArray(data?.plugins) ? data.plugins : []
+    renderPlugins()
+}
+
+function renderPlugins() {
+    pluginBox.hidden = pluginRecords.length === 0
+    if (pluginBox.hidden) return
+    const drafts = pluginRecords.filter((item) => item.status === 'draft').length
+    const enabled = pluginRecords.filter((item) => item.status === 'enabled').length
+    pluginSummary.textContent = drafts
+        ? `扩展插件（${drafts} 个待审核，${enabled} 个已启用）`
+        : `扩展插件（${enabled} 个已启用）`
+    if (drafts > 0) pluginBox.open = true
+    pluginList.replaceChildren(...pluginRecords.map((item) => {
+        const card = element('article', 'resident-item')
+        const statusLabel = { draft: '待审核', enabled: '已启用', disabled: '已停用' }[item.status] || item.status
+        const head = element('div', 'resident-item-head')
+        head.append(
+            element('p', 'resident-item-title', `${item.name}（${item.id}）`),
+            element('span', 'resident-item-meta', `${item.kind} · ${statusLabel}`),
+        )
+        const caps = item.capabilities?.length ? `只读能力：${item.capabilities.join('、')}` : '无额外能力'
+        const meta = element('p', 'resident-item-meta', caps)
+        const desc = element('p', 'resident-item-body', item.description)
+        card.append(head, meta, desc)
+        if (item.meta?.checkOutput) {
+            card.append(element('p', 'resident-item-meta', item.meta.checkOutput))
+        }
+        if (item.meta?.disabledReason) {
+            card.append(element('p', 'resident-item-meta', `停用原因：${item.meta.disabledReason}`))
+        }
+        if (item.status === 'draft' && item.code) {
+            card.append(element('pre', 'resident-item-code', item.code))
+        }
+        const actions = element('div', 'resident-item-actions')
+        const addAction = (label, action, primary = false) => {
+            const btn = element('button', primary ? 'button button-primary' : 'button button-secondary', label)
+            btn.type = 'button'
+            btn.addEventListener('click', async () => {
+                btn.disabled = true
+                try {
+                    await runPluginAction(item.id, action)
+                } catch (error) {
+                    showNotice(agentNotice, error.message)
+                    btn.disabled = false
+                }
+            })
+            actions.append(btn)
+        }
+        if (item.status === 'draft') addAction('批准启用', 'approve', true)
+        if (item.status === 'enabled') addAction('停用', 'disable')
+        if (item.status === 'disabled') addAction('重新启用', 'enable')
+        addAction('删除', 'delete')
+        card.append(actions)
+        return card
+    }))
+}
+
+async function loadResidentState() {
+    if (!state.session?.authenticated) return
+    const generation = state.generation
+    try {
+        const [historyData, patrolData, pluginData] = await Promise.all([
+            jsonRequest('/api/chat/history').catch(() => null),
+            jsonRequest('/api/patrol').catch(() => null),
+            jsonRequest('/api/plugins').catch(() => null),
+        ])
+        if (generation !== state.generation) return
+        if (Array.isArray(historyData?.turns) && historyData.turns.length && thread.contains(agentWelcome)) {
+            for (const turn of historyData.turns) {
+                const item = appendMessage(turn.role, turn.content)
+                if (turn.role === 'assistant' && Array.isArray(turn.tools) && turn.tools.length) {
+                    completeMessage(item, { answer: turn.content, tools: turn.tools })
+                }
+            }
+        }
+        if (Array.isArray(patrolData?.events)) {
+            patrolEvents = patrolData.events
+            renderPatrol()
+        }
+        if (Array.isArray(pluginData?.plugins)) {
+            pluginRecords = pluginData.plugins
+            renderPlugins()
+        }
+        closeEventStream()
+        if (typeof EventSource === 'function') {
+            eventSource = new EventSource('/api/events')
+            eventSource.addEventListener('patrol', (event) => {
+                try {
+                    const record = JSON.parse(event.data)
+                    patrolEvents = [record, ...patrolEvents.filter((item) => item.id !== record.id)].slice(0, 30)
+                    renderPatrol()
+                } catch {
+                    // Ignore malformed SSE payload
+                }
+            })
+            eventSource.addEventListener('plugins', async () => {
+                const latest = await jsonRequest('/api/plugins').catch(() => null)
+                if (Array.isArray(latest?.plugins)) {
+                    pluginRecords = latest.plugins
+                    renderPlugins()
+                }
+            })
+        }
+    } catch {
+        // Resident panels are non-blocking
+    }
+}
+
 async function sendMessage() {
     const message = messageInput.value.trim()
-    if (!message || state.sending || sendButton.disabled) return
+    if (!message || sendButton.disabled) return
     const generation = state.generation
+    if (state.sending) {
+        messageInput.value = ''
+        appendMessage('user', `（插话）${message}`)
+        try {
+            await jsonRequest('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message, mode: 'steer' }),
+            })
+        } catch (error) {
+            if (generation === state.generation) showNotice(agentNotice, error.message)
+        }
+        return
+    }
     const thinking = thinkingMode.checked
     state.sending = true
     messageInput.value = ''
@@ -736,6 +925,13 @@ async function sendMessage() {
             if (reasoning) reasoning.summary.textContent = '思考过程'
             completeMessage(pending, reply)
         })
+        if (Array.isArray(reply.tools) && reply.tools.includes('propose_plugin')) {
+            const latest = await jsonRequest('/api/plugins').catch(() => null)
+            if (Array.isArray(latest?.plugins)) {
+                pluginRecords = latest.plugins
+                renderPlugins()
+            }
+        }
     } catch (error) {
         if (generation !== state.generation) return
         if (error.status === 401) {
@@ -768,7 +964,7 @@ async function start() {
     }
     renderSession()
     renderDevices()
-    await loadDevices()
+    await Promise.all([loadDevices(), loadResidentState()])
 }
 
 async function disconnect() {

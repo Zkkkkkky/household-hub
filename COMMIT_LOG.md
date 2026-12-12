@@ -2,6 +2,12 @@
 
 按提交时间从新到旧排列，每条记录包含提交日期、标题和改动摘要。
 
+## 2026-12-12 · Add resident butler, patrol daemon, and plugin host
+
+- 引入基于 Node 内置 `node:sqlite` 的本地持久化存储与常驻 Pi 管家实例，支持重启恢复会话、家庭长期记忆管理及运行中插话纠偏（`steer`）。
+- 新增 24×7 后台只读 Home Assistant 事件守护进程与异常巡检排障，按冷却期去重并设每小时自动诊断预算熔断，通过 SSE 向看板实时推送提醒。
+- 新增受控轻插件外壳与自我扩展审批闭环，对插件草稿执行静态安全扫描和隔离测试，经页面人工批准后以只读能力加载，连续报错自动熔断停用；同步补充回归测试与文档说明。
+
 ## 2026-12-12 · Prepare encrypted Home Assistant migration
 
 - 保存 Home Assistant 配置、设备授权与 SQLite 历史记录的加密快照，提供 Windows 恢复步骤及独立密钥用法。
