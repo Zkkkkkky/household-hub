@@ -11,12 +11,13 @@ $container = 'household-home-assistant'
 $label = 'org.household-butler.project-directory'
 $dockerContext = 'desktop-linux'
 $homeAssistantUrl = 'http://127.0.0.1:8123/'
-$node = (Get-Command node.exe -CommandType Application).Source
-$docker = (Get-Command docker.exe -CommandType Application).Source
-$curl = (Get-Command curl.exe -CommandType Application).Source
+$node = (Get-Command node.exe -CommandType Application -TotalCount 1).Source
+$docker = (Get-Command docker.exe -CommandType Application -TotalCount 1).Source
+$curl = (Get-Command curl.exe -CommandType Application -TotalCount 1).Source
 
 function Test-Dashboard {
-    $body = & $curl --noproxy '*' --silent --fail --max-time 2 "$dashboardUrl/api/health"
+    param([string]$Url = $dashboardUrl)
+    $body = & $curl --noproxy '*' --silent --fail --max-time 2 "$Url/api/health"
     return ($LASTEXITCODE -eq 0 -and $body -ceq '{"service":"household-dashboard","status":"ok"}')
 }
 
@@ -45,14 +46,8 @@ if ($containerId) {
     }
 }
 
-New-Item -ItemType Directory -Path $config -Force | Out-Null
-$components = Join-Path $config 'custom_components'
-$ecovacs = Join-Path $projectRoot 'home-assistant\custom_components\household_ecovacs'
-$installed = Join-Path $components 'household_ecovacs'
-if ((Test-Path -LiteralPath $ecovacs -PathType Container) -and !(Test-Path -LiteralPath $installed)) {
-    New-Item -ItemType Directory -Path $components -Force | Out-Null
-    Copy-Item -LiteralPath $ecovacs -Destination $components -Recurse
-}
+& $node (Join-Path $projectRoot 'home-assistant\sync-components.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Could not synchronize the Home Assistant integrations.' }
 
 if ($containerId) {
     & $docker --context $dockerContext container start $containerId | Out-Null
@@ -61,6 +56,7 @@ if ($containerId) {
     $proxyOptions = @('--env', 'HOUSEHOLD_ECOVACS_PROXY=')
     if ($env:HOUSEHOLD_ECOVACS_PROXY) { $proxyOptions = @('--env', 'HOUSEHOLD_ECOVACS_PROXY') }
     if ($env:HOUSEHOLD_XIAOMI_PROXY) { $proxyOptions += @('--env', 'HOUSEHOLD_XIAOMI_PROXY') }
+    if ($env:HOUSEHOLD_PHILIPS_WATER_PROXY) { $proxyOptions += @('--env', 'HOUSEHOLD_PHILIPS_WATER_PROXY') }
     & $docker --context $dockerContext run --detach --name $container `
         --label "$label=$projectRoot" --publish '127.0.0.1:8123:8123' `
         --volume "${config}:/config" @proxyOptions 'ghcr.io/home-assistant/home-assistant:2026.12.1' | Out-Null
@@ -92,6 +88,17 @@ for ($attempt = 0; $attempt -lt 15; $attempt++) {
     if (Test-Dashboard) {
         Write-Host "Home Assistant  $homeAssistantUrl"
         Write-Host "Dashboard       $dashboardUrl/"
+        $lanIp = & $node "--env-file-if-exists=$envFile" -p 'process.env.HOUSEHOLD_LAN_IPV4 ?? String()'
+        if ($lanIp) {
+            $lanUrl = "http://${lanIp}:$port"
+            if ($lanIp -match '^\d{1,3}(\.\d{1,3}){3}$' -and
+                (Get-NetIPAddress -IPAddress $lanIp -AddressFamily IPv4 -ErrorAction SilentlyContinue) -and
+                (Test-Dashboard -Url $lanUrl)) {
+                Write-Host "LAN dashboard   $lanUrl/"
+            } else {
+                Write-Warning 'LAN access unavailable. Check HOUSEHOLD_LAN_IPV4 and runtime\dashboard-windows-error.log.'
+            }
+        }
         return
     }
     Start-Sleep -Seconds 1

@@ -37,9 +37,15 @@ function withAgentEnv(t) {
 test('memory store persists turns, memories, and patrol events across restarts', (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'household-butler-'))
     const dbPath = join(dir, 'butler.sqlite')
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    let store1 = null
+    let store2 = null
+    t.after(() => {
+        store1?.close()
+        store2?.close()
+        rmSync(dir, { recursive: true, force: true })
+    })
 
-    const store1 = createMemoryStore(dbPath)
+    store1 = createMemoryStore(dbPath)
     store1.appendTurn('household', { role: 'user', content: '主卧湿度多少？' })
     store1.appendTurn('household', { role: 'assistant', content: '主卧湿度 52%。', tools: ['read_home_device'] })
     store1.setMemory('quiet_hours', { category: 'preference', value: '主卧晚上22点后不提醒除湿', source: 'user' })
@@ -53,9 +59,9 @@ test('memory store persists turns, memories, and patrol events across restarts',
     assert.equal(alert.acknowledged, false)
     assert.equal(store1.acknowledgePatrolEvent(alert.id), true)
     store1.close()
+    store1 = null
 
-    const store2 = createMemoryStore(dbPath)
-    t.after(() => store2.close())
+    store2 = createMemoryStore(dbPath)
     assert.equal(store2.recentTurns('household', 10).length, 2)
     assert.deepEqual(store2.recentTurns('household', 10)[1].tools, ['read_home_device'])
     assert.equal(store2.listMemories(10)[0].value, '主卧晚上22点后不提醒除湿')

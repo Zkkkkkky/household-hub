@@ -52,14 +52,19 @@ class PhilipsWaterCoordinator(DataUpdateCoordinator[dict[str, int | float]]):
         self._api = PhilipsWaterApi(session, proxy=HOUSEHOLD_PROXY)
         self._token = entry.data[CONF_ACCESS_TOKEN]
         shadow_lock = asyncio.Lock()
-        self.presets = PhilipsWaterPresets(
-            self._api, session, self._token, self.device.device_id, shadow_lock=shadow_lock
-        )
         self.reported = None
         if self.device.product_type == "WaterDispenser":
             self.reported = PhilipsWaterReportedCoordinator(
                 hass, entry, self._api, session, self._token, self.device.device_id, shadow_lock
             )
+        self.presets = PhilipsWaterPresets(
+            self._api,
+            session,
+            self._token,
+            self.device.device_id,
+            shadow_lock=shadow_lock,
+            on_report=self.reported.async_accept_report if self.reported is not None else None,
+        )
 
     async def _async_update_data(self) -> dict[str, int | float]:
         try:

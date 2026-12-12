@@ -1,4 +1,4 @@
-"""Read robot status through the Ecovacs Open Platform gateway."""
+"""Read and control a selected robot through the Ecovacs Open Platform."""
 
 from dataclasses import dataclass
 import re
@@ -24,6 +24,16 @@ _KEY_REJECTION = re.compile(
 _RETURNING = {"goCharging", "goEmptying", "goWashing", "goDrying", "goSelfCleaning"}
 _LEGACY_CLEAN_ACTIVITY = {"s": "cleaning", "p": "paused", "h": "idle"}
 _LEGACY_CHARGE_ACTIVITY = {"g": "returning", "gp": "paused", "sc": "docked"}
+# CloudCtl commands from ecovacs-ai/ecovacs-skills-deebot-control, scripts/ecovacs.py.
+# Start a new whole-home sweep and mop only for an explicit start, never on resume.
+_CONTROL_COMMANDS = {
+    "start": ("Clean", {"act": "s", "type": "auto", "workMode": 0}),
+    "resume": ("Clean", {"act": "r"}),
+    "pause": ("Clean", {"act": "p"}),
+    "stop": ("Clean", {"act": "h"}),
+    "return_to_base": ("Charge", {"act": "go"}),
+    "stop_return": ("Charge", {"act": "stopGo"}),
+}
 
 
 class EcovacsApiError(Exception):
@@ -38,7 +48,7 @@ class _CommandRejected(EcovacsApiError):
     """The gateway returned a command-level error."""
 
     def __init__(self, code: int | None) -> None:
-        super().__init__("Ecovacs did not return the requested robot data")
+        super().__init__("Ecovacs rejected the robot command")
         self.code = code
 
 
@@ -94,6 +104,8 @@ def _key_rejected(response: object) -> bool:
 
 def _check_command_result(data: dict[str, Any]) -> None:
     errno = data.get("errno")
+    if errno is None or _zero(errno):
+        errno = data.get("code")
     if data.get("ret") == "fail" or (errno is not None and not _zero(errno)):
         if isinstance(errno, str) and re.fullmatch(r"[+-]?[0-9]{1,10}", errno):
             errno = int(errno)
@@ -123,11 +135,14 @@ def _command_data(root: object) -> dict[str, Any]:
 
 
 def _activity(data: dict[str, Any]) -> str | None:
+    """Keep explicit charging distinct from docking until the HA entity maps it."""
     station = data.get("stationState")
     station_state = _field(station, "state") if isinstance(station, dict) else None
     if station_state in _RETURNING:
         return "returning"
-    if station_state in {"charging", "charged", "docked"}:
+    if station_state == "charging":
+        return "charging"
+    if station_state in {"charged", "docked"}:
         return "docked"
 
     robot = data.get("robotState")
@@ -139,8 +154,10 @@ def _activity(data: dict[str, Any]) -> str | None:
 
     # GetWorkState can also report the legacy fields in the same response.
     charge = _field(data, "chargeSt")
-    if charge in {"wc", "charging"}:
-        # Wire charging and generic charging do not establish physical docking.
+    if charge == "charging":
+        return "charging"
+    if charge == "wc":
+        # Wire charging does not establish physical docking.
         return None
     if charge in _LEGACY_CHARGE_ACTIVITY:
         return _LEGACY_CHARGE_ACTIVITY[charge]
@@ -158,7 +175,7 @@ def _battery(data: dict[str, Any]) -> int | None:
 
 
 class EcovacsApi:
-    """Read one account using its Open Platform access key."""
+    """Access one account using its Open Platform access key."""
 
     def __init__(
         self, session: ClientSession, access_key: str, proxy: str | None
@@ -226,25 +243,43 @@ class EcovacsApi:
             robots.append(Robot(nickname, model))
         return robots
 
-    async def _read_command(self, robot: Robot, command: str) -> dict[str, Any]:
-        return _command_data(
-            await self._post(
-                "ctl",
-                {"nickName": robot.nickname, "ctl": {"cmd": command, "data": {}}},
-            )
-        )
-
-    async def read_state(self, robot: Robot) -> RobotState:
-        """Read activity and battery without issuing movement commands."""
+    async def _ensure_target(self, robot: Robot) -> None:
         if robot not in await self.list_devices():
             raise EcovacsApiError(
                 "The configured Ecovacs robot is no longer uniquely identifiable"
             )
+
+    async def _command(
+        self, robot: Robot, command: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        return _command_data(
+            await self._post(
+                "ctl",
+                {"nickName": robot.nickname, "ctl": {"cmd": command, "data": data}},
+            )
+        )
+
+    async def control(self, robot: Robot, action: str) -> None:
+        """Submit a single allowlisted command. Never replay an uncertain write."""
+        if action not in _CONTROL_COMMANDS:
+            raise EcovacsApiError("Unsupported Ecovacs control action")
+        # CloudCtl resolves a nickname by substring. Revalidate before every write.
+        await self._ensure_target(robot)
+        command, data = _CONTROL_COMMANDS[action]
+        result = await self._command(robot, command, data)
+        # The outer gateway code alone only confirms transport to the gateway.
+        code = result.get("code")
+        if not _zero(result.get("errno") if code is None else code):
+            raise EcovacsApiError("Ecovacs did not confirm the robot command")
+
+    async def read_state(self, robot: Robot) -> RobotState:
+        """Read activity and battery without issuing movement commands."""
+        await self._ensure_target(robot)
         responses: dict[str, dict[str, Any]] = {}
         errors = []
         for command in ("GetWorkState", "GetBatteryInfo"):
             try:
-                responses[command] = await self._read_command(robot, command)
+                responses[command] = await self._command(robot, command, {})
             except _CommandRejected as error:
                 errors.append(CommandError(command, error.code))
         return RobotState(

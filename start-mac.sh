@@ -16,6 +16,7 @@ for dependency in colima docker node; do
     fi
 done
 
+node home-assistant/sync-components.mjs
 sh resume.sh
 ha_url=http://127.0.0.1:8123/
 attempt=0

@@ -24,7 +24,11 @@ from .shadow import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Collection
+
     from aiohttp import ClientSession
+
+    from .api import PresetOptions
 
 _SERVICE = "set_preset"
 _SCHEMA = vol.Schema(
@@ -45,8 +49,20 @@ def _preset_code(value: Any) -> int | None:
     return None
 
 
+def temperature_choices(values: Collection[int | str]) -> tuple[list[int], list[str]]:
+    """Return the model's temperatures and modes allowed by the service schema."""
+    degrees = sorted(v for v in values if type(v) is int and 0 <= v <= 100)
+    modes = [mode for mode in ("ambient", "ice") if mode in values]
+    return degrees, modes
+
+
+def volume_choices(values: Collection[int | str]) -> list[int]:
+    """Return the model's volumes allowed by the service schema."""
+    return sorted(v for v in values if type(v) is int and 1 <= v <= 9999)
+
+
 def _observed(
-    requested: dict[str, int | str], options: dict[str, dict[int | str, int]], state: ShadowState
+    requested: dict[str, int | str], options: PresetOptions, state: ShadowState
 ) -> dict[str, int | str]:
     readings = {}
     for field in requested:
@@ -87,12 +103,14 @@ class PhilipsWaterPresets:
         device_id: str,
         *,
         shadow_lock: asyncio.Lock | None = None,
+        on_report: Callable[[ShadowState, PresetOptions], None] | None = None,
     ) -> None:
         self._api = api
         self._session = session
         self._token = token
         self._device_id = device_id
         self._lock = shadow_lock if shadow_lock is not None else asyncio.Lock()
+        self._on_report = on_report
 
     async def async_set(self, requested: dict[str, int | str]) -> dict[str, Any]:
         if self._lock.locked():
@@ -106,21 +124,23 @@ class PhilipsWaterPresets:
 
     async def _async_set(self, requested: dict[str, int | str]) -> dict[str, Any]:
         result: dict[str, Any] = {"status": "unavailable"}
+        latest = None
         try:
             options = await self._api.async_get_preset_options(self._token, self._device_id)
             if not all(value in options.get(field, {}) for field, value in requested.items()):
-                temperatures = options.get("SetTemp", {})
+                degrees, modes = temperature_choices(options.get("SetTemp", {}))
                 return {
                     "status": "unsupported",
-                    "availableTemperatureC": sorted(value for value in temperatures if isinstance(value, int)),
-                    "availableTemperatureModes": sorted(value for value in temperatures if isinstance(value, str)),
-                    "availableVolumeMl": sorted(options.get("SetOutlet", {})),
+                    "availableTemperatureC": degrees,
+                    "availableTemperatureModes": modes,
+                    "availableVolumeMl": volume_choices(options.get("SetOutlet", {})),
                 }
             host, client_id = await self._api.async_get_shadow_connection(self._token, self._device_id)
             async with PhilipsWaterShadow(
                 self._session, HOUSEHOLD_PROXY, host, client_id, self._device_id
             ) as shadow:
                 before = await shadow.async_read()
+                latest = before
                 result.update(_observed(requested, options, before))
                 if _preset_code(before.reported.get("Status")) in {3, 4}:
                     result["status"] = "busy"
@@ -149,12 +169,17 @@ class PhilipsWaterPresets:
                 for delay in (0, 0.5, 1):
                     await asyncio.sleep(delay)
                     after = await shadow.async_read()
+                    latest = after
                     result = {"status": "submitted", **_observed(requested, options, after)}
                     if _applied(before, after, changes):
                         result["status"] = "updated"
                         break
         except (PhilipsWaterApiError, PhilipsWaterShadowError):
             pass
+        finally:
+            # Only publish values the device actually reported, including no-op reads.
+            if latest is not None and self._on_report is not None:
+                self._on_report(latest, options)
         return result
 
 

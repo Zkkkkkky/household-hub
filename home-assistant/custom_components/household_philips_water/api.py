@@ -23,6 +23,7 @@ _PRESET_LABELS = {
     "SetOutlet": re.compile(r"([0-9]{1,4})\s*mL", re.IGNORECASE),
 }
 _TEMPERATURE_MODES = {"常温": "ambient", "normal": "ambient", "冰水": "ice", "ice": "ice"}
+type PresetOptions = dict[str, dict[int | str, int]]
 
 
 class PhilipsWaterApiError(Exception):
@@ -100,10 +101,11 @@ def _nonnegative_number(value: object) -> float | None:
     return number if isfinite(number) and number >= 0 else None
 
 
-def _preset_options(row: dict[str, Any]) -> dict[str, dict[int | str, int]]:
+def _preset_options(row: dict[str, Any]) -> PresetOptions:
     """Map physical units to the exact model-supplied setting codes."""
-    options: dict[str, dict[int | str, int]] = {field: {} for field in _PRESET_LABELS}
+    options: PresetOptions = {field: {} for field in _PRESET_LABELS}
     ambiguous: set[tuple[str, int | str]] = set()
+    labels_by_code: dict[tuple[str, int], set[int | str]] = {}
     attributes = row.get("showAttributes")
     if not isinstance(attributes, list):
         return options
@@ -129,6 +131,7 @@ def _preset_options(row: dict[str, Any]) -> dict[str, dict[int | str, int]]:
             if value is None:
                 continue
             setting_code = int(code)
+            labels_by_code.setdefault((field, setting_code), set()).add(value)
             if (field, value) in ambiguous:
                 continue
             if value in options[field] and options[field][value] != setting_code:
@@ -136,6 +139,12 @@ def _preset_options(row: dict[str, Any]) -> dict[str, dict[int | str, int]]:
                 ambiguous.add((field, value))
             else:
                 options[field][value] = setting_code
+    # A setting code with multiple labels cannot be verified on readback.
+    for field, choices in options.items():
+        options[field] = {
+            value: code for value, code in choices.items()
+            if len(labels_by_code[field, code]) == 1
+        }
     return options
 
 
@@ -260,7 +269,7 @@ class PhilipsWaterApi:
 
     async def async_get_preset_options(
         self, access_token: str, device_id: str, *, require_online: bool = True
-    ) -> dict[str, dict[int | str, int]]:
+    ) -> PresetOptions:
         """Read the live model-specific options for the authorized dispenser."""
         row = (await self._async_device_rows(access_token)).get(device_id)
         if row is None or row[0].product_type != "WaterDispenser":

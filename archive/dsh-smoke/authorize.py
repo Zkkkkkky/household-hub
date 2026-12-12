@@ -91,7 +91,7 @@ def authorize():
 
 def run(prefix):
     skill = Path(__file__).with_name('read-dehumidifier.mjs').resolve()
-    config = skill.parents[1] / 'runtime' / 'dsh-smoke-entity'
+    config = skill.parents[2] / 'runtime' / 'dsh-smoke-entity'
     entity_prefix = os.environ.get('HOUSEHOLD_DEHUMIDIFIER_ENTITY_PREFIX', '').strip()
     if not entity_prefix and config.is_file():
         entity_prefix = config.read_text(encoding='utf-8').strip()

@@ -2,12 +2,17 @@ import { createHash, randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { pipeline } from 'node:stream/promises'
-import { agentStatus } from './agent.mjs'
+import { agentStatus, classifyControlTargets, resolveAgentConfig, sanitizeControlParams } from './agent.mjs'
+import { executeDeviceControl, matchesReadback } from './dashboard-control.mjs'
 import { createHomeAssistantDaemon } from './ha-daemon.mjs'
-import { haForm, haOrigin, HomeAssistantError, openCameraStream, readDeviceDiagnostics, readDevices, setTargetHumidity, setWaterDispenserPreset } from './home-assistant.mjs'
+import { callHomeAssistantService, haForm, haOrigin, HomeAssistantError, openCameraStream, readDeviceDiagnostics, readDevices, setTargetHumidity, setWaterDispenserPreset } from './home-assistant.mjs'
+import { startLanAccess } from './lan-access.mjs'
 import { createMemoryStore } from './memory-store.mjs'
 import { createPluginHost } from './plugin-host.mjs'
 import { createResidentButler } from './resident-butler.mjs'
+import { createScheduler } from './scheduler.mjs'
+import { createSelfInspectTools } from './self-inspect.mjs'
+import { createSkillRegistry } from './skill-loader.mjs'
 
 const host = '127.0.0.1'
 const port = Number(process.env.HOUSEHOLD_PAGE_PORT ?? '8765')
@@ -26,7 +31,8 @@ if (externalOrigin || externalHaOrigin) {
 }
 const pending = new Map()
 const sessions = new Map()
-const activeHumidityChanges = new Set()
+const activeEntityControls = new Set()
+const activeDecisions = new Set()
 const sseClients = new Set()
 const loginLifetime = 600
 const sessionLifetime = 8 * 60 * 60
@@ -59,6 +65,9 @@ function broadcastEvent(eventName, payload) {
 
 let butler
 let daemon
+let scheduler
+
+const skillRegistry = createSkillRegistry()
 
 const pluginHost = createPluginHost({
   capabilitiesProvider: () => ({
@@ -86,6 +95,7 @@ const pluginHost = createPluginHost({
   onCircuitBreak: ({ id, reason }) => {
     const record = memoryStore.recordPatrolEvent({
       source: 'plugin-host',
+      kind: 'patrol',
       severity: 'warning',
       title: `插件 ${id} 已自动熔断停用`,
       summary: reason,
@@ -95,10 +105,56 @@ const pluginHost = createPluginHost({
   },
 })
 
+async function buildRuntimeSummary() {
+  let agentInfo = { configured: false }
+  try {
+    const cfg = resolveAgentConfig()
+    if (cfg) {
+      agentInfo = {
+        configured: true,
+        runtime: 'pi',
+        provider: cfg.provider,
+        api: cfg.api,
+        model: cfg.model,
+        baseUrlHost: new URL(cfg.baseUrl).host,
+      }
+    }
+  } catch {
+    agentInfo = { configured: false, invalidConfig: true }
+  }
+  const plugins = await pluginHost.listPlugins().catch(() => [])
+  return {
+    checkedAt: new Date().toISOString(),
+    nodeVersion: process.version,
+    agent: agentInfo,
+    butler: butler.status(),
+    daemon: daemon.status(),
+    scheduler: scheduler.status(),
+    skills: skillRegistry.listSkills().map(({ id, name, source }) => ({ id, name, source })),
+    plugins: plugins.map(({ id, name, kind, status, meta }) => ({
+      id,
+      name,
+      kind,
+      status,
+      ...(meta?.disabledReason ? { disabledReason: meta.disabledReason } : {}),
+    })),
+    memoryStats: memoryStore.stats(),
+    activeTools: butler.listActiveToolNames(),
+  }
+}
+
 butler = createResidentButler({
   memoryStore,
   getPluginTools: () => pluginHost.getAgentTools(),
   getProposalTools: () => [pluginHost.createProposalTool()],
+  getSelfInspectTools: (recordTool) => createSelfInspectTools({
+    getRuntimeSummary: buildRuntimeSummary,
+    memoryStore,
+    recordTool,
+  }),
+  getSkillTools: (recordTool) => skillRegistry.createSkillTools(recordTool),
+  getSkillPromptSummary: () => skillRegistry.promptSummary(),
+  getScheduleTools: (recordTool) => scheduler.createScheduleTools(recordTool),
 })
 
 daemon = createHomeAssistantDaemon({
@@ -109,8 +165,19 @@ daemon = createHomeAssistantDaemon({
   onPatrolTick: (snapshot) => pluginHost.dispatchPatrolTick(snapshot),
 })
 
+scheduler = createScheduler({
+  memoryStore,
+  butler,
+  daemon,
+  onReminder: (record) => broadcastEvent('reminder', record),
+  onPatrol: (record) => broadcastEvent('patrol', record),
+  onPendingAction: (record) => broadcastEvent('pending_action', record),
+  onScheduleChanged: (record) => broadcastEvent('schedule_updated', record),
+})
+
 void pluginHost.loadAllEnabled().catch(() => {})
 daemon.start()
+scheduler.start()
 
 function httpsOrigin(name, value) {
   const url = value && URL.canParse(value) ? new URL(value) : null
@@ -250,16 +317,40 @@ async function respondWithCamera(request, response, session, url, entityId, file
   await pipeline(upstream.body, response)
 }
 
-async function setHumidity(session, entityId, humidity, options) {
-  if (activeHumidityChanges.has(entityId)) {
-    throw new HomeAssistantError('这台设备正在调整目标湿度。', 409)
+async function withControlLock(lockKey, operation) {
+  if (activeEntityControls.has(lockKey)) {
+    throw new HomeAssistantError('这台设备正在执行控制操作，请稍候。', 409)
   }
-  activeHumidityChanges.add(entityId)
+  activeEntityControls.add(lockKey)
   try {
-    return await withHomeAssistant(session, (token) => setTargetHumidity(token, entityId, humidity, options))
+    return await operation()
   } finally {
-    activeHumidityChanges.delete(entityId)
+    activeEntityControls.delete(lockKey)
   }
+}
+
+function controlRuntime(session) {
+  return {
+    setHumidity: (id, humidity, options) => withControlLock(id, () =>
+      withHomeAssistant(session, (token) => setTargetHumidity(token, id, humidity, options))),
+    setWaterPreset: (deviceId, preset, options) => withControlLock(`water:${deviceId}`, () =>
+      withHomeAssistant(session, (token) => setWaterDispenserPreset(token, deviceId, preset, options))),
+    callService: (request, options) => withControlLock(request.entityId, () =>
+      withHomeAssistant(session, (token) => callHomeAssistantService(token, request, options))),
+    createPendingAction: (input) => {
+      const record = memoryStore.createPendingAction(input)
+      broadcastEvent('pending_action', record)
+      return record
+    },
+    recordAudit: (entry) => memoryStore.recordActionAudit(entry),
+  }
+}
+
+async function handleDeviceControl(request, response, session) {
+  const input = await body(request, 2048)
+  const snapshot = await getDevices(session)
+  const result = await executeDeviceControl(snapshot, input, controlRuntime(session))
+  return send(response, result.status === 'pending_confirmation' ? 202 : 200, result)
 }
 
 function startLogin(response, site) {
@@ -359,6 +450,7 @@ async function respondToChat(request, response, session) {
   }
   try {
     let snapshot
+    const controls = controlRuntime(session)
     const result = await butler.send({
       message,
       thinking,
@@ -368,18 +460,27 @@ async function respondToChat(request, response, session) {
       getDiagnostics: (device, options) => withHomeAssistant(session, (token) => readDeviceDiagnostics(token, device, options)),
       setHumidity: async (entityId, humidity, options) => {
         try {
-          return await setHumidity(session, entityId, humidity, options)
+          return await controls.setHumidity(entityId, humidity, options)
         } finally {
           snapshot = undefined
         }
       },
       setWaterDispenserPreset: async (device, preset, options) => {
         try {
-          return await withHomeAssistant(session, (token) => setWaterDispenserPreset(token, device.id, preset, options))
+          return await controls.setWaterPreset(device.id, preset, options)
         } finally {
           snapshot = undefined
         }
       },
+      callService: async (serviceReq, options) => {
+        try {
+          return await controls.callService(serviceReq, options)
+        } finally {
+          snapshot = undefined
+        }
+      },
+      createPendingAction: controls.createPendingAction,
+      recordAudit: controls.recordAudit,
     })
     if (result.queued) {
       return send(response, 202, result)
@@ -400,7 +501,12 @@ function respondWithEvents(request, response) {
     'Cache-Control': 'no-cache, no-store',
     Connection: 'keep-alive',
   })
-  response.write(`event: ready\ndata: ${JSON.stringify({ daemon: daemon.status(), plugins: pluginHost.status() })}\n\n`)
+  response.write(`event: ready\ndata: ${JSON.stringify({
+    daemon: daemon.status(),
+    plugins: pluginHost.status(),
+    scheduler: scheduler.status(),
+    skills: skillRegistry.status(),
+  })}\n\n`)
   sseClients.add(response)
   const heartbeat = setInterval(() => {
     if (response.destroyed) return
@@ -430,6 +536,130 @@ async function handlePluginAction(request, response) {
   } catch (error) {
     return send(response, 400, { error: error.message || '插件操作失败。' })
   }
+}
+
+async function handleScheduleCreate(request, response) {
+  const input = await body(request)
+  try {
+    const schedule = scheduler.createSchedule({
+      title: input?.title,
+      taskType: input?.taskType || 'reminder',
+      scheduleKind: input?.scheduleKind,
+      scheduleExpr: input?.scheduleExpr,
+      delayMinutes: input?.delayMinutes,
+      timezone: input?.timezone,
+      payload: input?.payload ?? { message: input?.message || input?.title },
+    })
+    return send(response, 200, { ok: true, schedule, schedules: memoryStore.listSchedules(50) })
+  } catch (error) {
+    return send(response, 400, { error: error.message || '创建定时任务失败。' })
+  }
+}
+
+async function handleScheduleAction(request, response) {
+  const input = await body(request)
+  const id = Number(input?.id)
+  const action = input?.action
+  try {
+    if (action === 'enable') scheduler.toggleSchedule(id, true)
+    else if (action === 'disable') scheduler.toggleSchedule(id, false)
+    else if (action === 'delete') scheduler.deleteSchedule(id)
+    else if (action === 'run_now') await scheduler.runNow(id)
+    else return send(response, 400, { error: '不支持的定时任务操作。' })
+    return send(response, 200, { ok: true, schedules: memoryStore.listSchedules(50) })
+  } catch (error) {
+    return send(response, 400, { error: error.message || '定时任务操作失败。' })
+  }
+}
+
+async function handlePendingActionDecision(request, response, session) {
+  const input = await body(request)
+  const id = typeof input?.id === 'string' ? input.id.trim() : ''
+  const decision = input?.decision
+  if (!id || (decision !== 'approve' && decision !== 'reject')) {
+    return send(response, 400, { error: '请提供有效的待确认操作 ID 与审批结果。' })
+  }
+  memoryStore.expirePendingActions()
+  const record = memoryStore.getPendingAction(id)
+  if (!record) return send(response, 404, { error: '未找到对应的待确认操作。' })
+  if (activeDecisions.has(id)) return send(response, 409, { error: '操作正在执行，请勿重复批准。' })
+  if (record.status !== 'pending') {
+    return send(response, 409, { error: `该操作当前状态为 ${record.status}，无法重复处理。` })
+  }
+
+  if (decision === 'reject') {
+    const updated = memoryStore.decidePendingAction(id, { status: 'rejected', result: { cancelledByUser: true } })
+    broadcastEvent('pending_action', updated)
+    return send(response, 200, { ok: true, action: updated, pending: memoryStore.listPendingActions() })
+  }
+
+  activeDecisions.add(id)
+  try {
+    const snapshot = await getDevices(session)
+    memoryStore.expirePendingActions()
+    if (memoryStore.getPendingAction(id)?.status !== 'pending') return send(response, 409, { error: '该操作已过期。' })
+    const updated = await executeApprovedActions(record, snapshot, controlRuntime(session))
+    broadcastEvent('pending_action', updated)
+    return send(response, 200, { ok: true, action: updated, pending: memoryStore.listPendingActions() })
+  } finally {
+    activeDecisions.delete(id)
+  }
+}
+
+async function executeApprovedActions(record, snapshot, runtime) {
+  const results = []
+  let failures = 0
+  for (const item of record.actions) {
+    try {
+      if (record.source === 'dashboard') {
+        const outcome = await executeDeviceControl(snapshot, {
+          deviceId: item.deviceId, entityId: item.entityId, action: item.service, params: item.data,
+        }, runtime, { approved: true })
+        results.push({ entityId: item.entityId, ...outcome })
+        continue
+      }
+      const { entityId, domain, service, data = {} } = item
+      const check = classifyControlTargets(snapshot, { entityId, domain, action: service })
+      if (!entityId || check.status !== 'ready' || check.targets[0].domain !== domain ||
+          check.targets[0].state === 'unavailable' || service !== service.trim()) {
+        throw new HomeAssistantError('当前设备不支持这项操作。', 403)
+      }
+      const params = sanitizeControlParams(domain, service, data)
+      if (Object.keys(data).some((key) => !Object.hasOwn(params, key))) {
+        throw new HomeAssistantError('待确认的操作含不支持的参数。', 400)
+      }
+      const command = { domain, service, entityId, data: params }
+      const outcome = await runtime.callService(command)
+      const status = matchesReadback(command, outcome.observed) ? 'updated' : 'submitted'
+      runtime.recordAudit({
+        source: record.source === 'schedule' ? 'schedule_approved' : 'chat_approved',
+        deviceName: item.deviceName,
+        room: item.room,
+        entityId: item.entityId,
+        domain: item.domain,
+        service: item.service,
+        params: item.data ?? {},
+        outcomeStatus: status,
+        observed: outcome.observed,
+      })
+      results.push({ entityId: item.entityId, status, observed: outcome.observed })
+    } catch (error) {
+      failures += 1
+      if (record.source !== 'dashboard') runtime.recordAudit({
+        source: record.source === 'schedule' ? 'schedule_approved' : 'chat_approved',
+        deviceName: item.deviceName,
+        room: item.room,
+        entityId: item.entityId,
+        domain: item.domain,
+        service: item.service,
+        params: item.data ?? {},
+        outcomeStatus: 'failed',
+      })
+      results.push({ entityId: item.entityId, status: 'failed', error: error?.message || '执行失败' })
+    }
+  }
+  const finalStatus = failures === record.actions.length ? 'failed' : 'executed'
+  return memoryStore.decidePendingAction(record.id, { status: finalStatus, result: { results, failures } })
 }
 
 async function route(request, response, site) {
@@ -474,12 +704,16 @@ async function route(request, response, site) {
     if (url.pathname === '/auth/login') return session ? redirect(response, '/') : startLogin(response, site)
     if (url.pathname === '/auth/callback') return finishLogin(response, url.searchParams, browserCookies, site)
     if (url.pathname === '/api/session') {
+      if (!session) return send(response, 200, { authenticated: false })
       return send(response, 200, {
-        authenticated: Boolean(session),
+        authenticated: true,
         ...agentStatus(),
         butler: butler.status(),
         daemon: daemon.status(),
         plugins: pluginHost.status(),
+        scheduler: scheduler.status(),
+        skills: skillRegistry.status(),
+        pendingActionsCount: memoryStore.stats().pendingActionsCount,
       })
     }
     if (url.pathname === '/api/devices' && session) return send(response, 200, await getDevices(session))
@@ -491,6 +725,18 @@ async function route(request, response, site) {
     }
     if (url.pathname === '/api/plugins' && session) {
       return send(response, 200, { plugins: await pluginHost.listPlugins() })
+    }
+    if (url.pathname === '/api/skills' && session) {
+      return send(response, 200, { skills: skillRegistry.listSkills() })
+    }
+    if (url.pathname === '/api/schedules' && session) {
+      return send(response, 200, { schedules: memoryStore.listSchedules(50), scheduler: scheduler.status() })
+    }
+    if (url.pathname === '/api/actions/pending' && session) {
+      return send(response, 200, {
+        pending: memoryStore.listPendingActions({ limit: 30 }),
+        recentAudit: memoryStore.listActionAudit(15),
+      })
     }
     if (url.pathname === '/api/events' && session) {
       return respondWithEvents(request, response)
@@ -506,6 +752,7 @@ async function route(request, response, site) {
     if (session) await endSession(id, session)
     return send(response, 200, { ok: true })
   }
+  if (method === 'POST' && url.pathname === '/api/devices/control' && session) return handleDeviceControl(request, response, session)
   if (method === 'POST' && url.pathname === '/api/chat' && session) return respondToChat(request, response, session)
   if (method === 'POST' && url.pathname === '/api/patrol/ack' && session) {
     const input = await body(request)
@@ -514,9 +761,20 @@ async function route(request, response, site) {
   if (method === 'POST' && url.pathname === '/api/plugins/action' && session) {
     return handlePluginAction(request, response)
   }
+  if (method === 'POST' && url.pathname === '/api/schedules' && session) {
+    return handleScheduleCreate(request, response)
+  }
+  if (method === 'POST' && url.pathname === '/api/schedules/action' && session) {
+    return handleScheduleAction(request, response)
+  }
+  if (method === 'POST' && url.pathname === '/api/actions/decision' && session) {
+    return handlePendingActionDecision(request, response, session)
+  }
   if ([
-    '/api/devices', '/api/chat', '/api/chat/history', '/api/patrol',
+    '/api/devices', '/api/devices/control', '/api/chat', '/api/chat/history', '/api/patrol',
     '/api/patrol/ack', '/api/plugins', '/api/plugins/action', '/api/events',
+    '/api/skills', '/api/schedules', '/api/schedules/action',
+    '/api/actions/pending', '/api/actions/decision',
   ].includes(url.pathname) && !session) {
     return send(response, 401, { error: '请先连接 Home Assistant。' })
   }
@@ -528,8 +786,7 @@ function errorResponse(error) {
   return { status, error: status === 500 ? '家庭管家暂时无法处理这个请求。' : error.message }
 }
 
-const server = createServer((request, response) => {
-  const site = requestSite(request)
+function handleDashboard(request, response, site) {
   route(request, response, site).catch((error) => {
     if (response.headersSent || response.destroyed) return
     const { status, error: message } = errorResponse(error)
@@ -541,7 +798,9 @@ const server = createServer((request, response) => {
     }
     send(response, status, { error: message })
   })
-})
+}
+
+const server = createServer((request, response) => handleDashboard(request, response, requestSite(request)))
 
 setInterval(() => {
   for (const [state, attempt] of pending) if (attempt.expiresAt < Date.now()) pending.delete(state)
@@ -549,8 +808,10 @@ setInterval(() => {
 }, 30_000).unref()
 
 function stop() {
+  lan?.close()
   server.close()
   daemon.stop()
+  scheduler.stop()
   for (const client of sseClients) client.end()
   sseClients.clear()
   Promise.allSettled([
@@ -564,3 +825,4 @@ function stop() {
 process.once('SIGTERM', stop)
 process.once('SIGINT', stop)
 server.listen(port, host, () => console.log(`家庭管家 ${origin}/`))
+const lan = startLanAccess(process.env.HOUSEHOLD_LAN_IPV4, port, handleDashboard)

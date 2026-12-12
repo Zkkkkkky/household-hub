@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="color-scheme" content="light">
     <meta name="theme-color" content="#f5f6f1">
     <title>家庭管家</title>
@@ -19,7 +19,7 @@
                 </a>
                 <nav class="navigation" aria-label="主导航">
                     <a class="nav-link" href="#devices"><span class="nav-icon icon-grid" aria-hidden="true"></span>全屋设备</a>
-                    <a class="nav-link" href="#agent"><span class="nav-icon icon-chat" aria-hidden="true"></span>管家对话</a>
+                    <a class="nav-link" href="#agent"><span class="nav-icon icon-chat" aria-hidden="true"></span>管家对话<span class="nav-count" id="nav-count" hidden></span></a>
                 </nav>
             </div>
         </header>
@@ -30,7 +30,7 @@
                 <div class="workspace-actions" id="workspace-actions">
                     <span class="connection-label" id="connection-label" role="status">正在检查连接</span>
                     <a class="button button-primary" id="sign-in" href="/auth/login" hidden>连接 Home Assistant</a>
-                    <button type="button" class="button button-secondary" id="sign-out" hidden>退出连接</button>
+                    <button type="button" class="button button-secondary" id="sign-out" hidden>退出<span>连接</span></button>
                 </div>
             </header>
 
@@ -62,17 +62,22 @@
                         <div class="metric"><dt>状态可读</dt><dd id="available-count">—</dd></div>
                     </dl>
 
-                    <div class="device-toolbar" id="device-toolbar" hidden>
-                        <h2>设备列表</h2>
-                        <label class="search">
-                            <span class="icon-search" aria-hidden="true"></span>
-                            <span class="visually-hidden">搜索设备、房间或实体</span>
-                            <input id="device-search" type="search" autocomplete="off" placeholder="搜索设备、房间或实体" disabled>
-                        </label>
-                        <button type="button" class="button button-secondary refresh" id="refresh" disabled>刷新设备</button>
+                    <div class="device-tools">
+                        <div class="device-toolbar" id="device-toolbar" hidden>
+                            <h2>设备列表</h2>
+                            <label class="search">
+                                <span class="icon-search" aria-hidden="true"></span>
+                                <span class="visually-hidden">搜索设备、房间或实体</span>
+                                <input id="device-search" type="search" autocomplete="off" placeholder="搜索设备、房间或实体" disabled>
+                            </label>
+                            <button type="button" class="button button-secondary refresh" id="refresh" disabled>
+                                <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14-4L3 10m0-6v6h6m-5 3a8 8 0 0 0 14 4l3-3m0 6v-6h-6"/></svg>
+                                <span id="refresh-label">刷新设备</span>
+                            </button>
+                        </div>
+                        <p class="snapshot-time" id="snapshot-time" role="status" hidden></p>
+                        <div class="room-filters" id="room-filters" role="group" aria-label="按房间筛选" hidden></div>
                     </div>
-                    <p class="snapshot-time" id="snapshot-time" role="status" hidden></p>
-                    <div class="room-filters" id="room-filters" role="group" aria-label="按房间筛选" hidden></div>
                     <p class="notice notice-error" id="device-error" role="alert" hidden></p>
                     <div class="devices" id="device-groups" aria-busy="true">
                         <div class="empty-state"><span class="empty-icon" aria-hidden="true"><span class="icon-grid"></span></span><h2>正在连接家庭设备</h2></div>
@@ -93,19 +98,47 @@
                         </label>
                     </header>
                     <div class="agent-extras">
-                        <details class="resident-drawer" id="patrol-box" hidden>
-                            <summary id="patrol-summary">后台巡检提醒</summary>
-                            <div class="resident-list" id="patrol-list"></div>
+                        <div class="reminder-toast" id="reminder-toast" role="status" hidden>
+                            <div class="reminder-toast-copy">
+                                <p class="reminder-toast-title" id="reminder-toast-title"></p>
+                                <p class="reminder-toast-body" id="reminder-toast-body"></p>
+                            </div>
+                            <button type="button" class="button button-secondary" id="reminder-toast-close">收起</button>
+                        </div>
+                        <details class="resident-drawer pending-alert" id="pending-box" hidden>
+                            <summary id="pending-summary">待确认操作</summary>
+                            <div class="resident-list" id="pending-list"></div>
                         </details>
-                        <details class="resident-drawer" id="plugin-box" hidden>
-                            <summary id="plugin-summary">扩展插件</summary>
-                            <div class="resident-list" id="plugin-list"></div>
-                        </details>
+                        <button class="tools-toggle" type="button" id="tools-toggle" aria-expanded="false" aria-controls="agent-tools">
+                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0c0 5 2 5 2 7H4c0-2 2-2 2-7Zm4 10a3 3 0 0 0 4 0M12 2v2"/></svg>
+                            提醒与工具
+                            <span id="tools-status"></span>
+                        </button>
+                        <div class="agent-tools" id="agent-tools">
+                            <details class="resident-drawer" id="patrol-box" hidden>
+                                <summary id="patrol-summary">巡检与主动提醒</summary>
+                                <div class="resident-list" id="patrol-list"></div>
+                            </details>
+                            <details class="resident-drawer" id="schedule-box" hidden>
+                                <summary id="schedule-summary">定时任务</summary>
+                                <div class="resident-list" id="schedule-list"></div>
+                            </details>
+                            <details class="resident-drawer" id="plugin-box" hidden>
+                                <summary id="plugin-summary">扩展插件</summary>
+                                <div class="resident-list" id="plugin-list"></div>
+                            </details>
+                            <details class="resident-drawer" id="skill-box" hidden>
+                                <summary id="skill-summary">已加载技能</summary>
+                                <div class="resident-list" id="skill-list"></div>
+                            </details>
+                        </div>
                     </div>
                     <div class="agent-body" id="thread" role="log" aria-label="对话消息" aria-live="polite">
                         <div class="agent-welcome" id="agent-welcome">
+                            <span class="welcome-mark" aria-hidden="true">✦</span>
                             <p class="agent-intro">想了解家里的什么？</p>
                             <button class="prompt" id="sample-prompt" type="button" disabled>主卧现在湿度多少，除湿机开着吗？</button>
+                            <button class="prompt" type="button" disabled>哪些设备当前不可用？</button>
                         </div>
                     </div>
                     <div class="agent-bottom">
@@ -128,8 +161,13 @@
                 <h2 id="detail-title"></h2>
                 <p class="detail-model" id="detail-model" hidden></p>
             </div>
-            <form method="dialog"><button class="button button-secondary" autofocus>关闭</button></form>
+            <form class="detail-actions" method="dialog">
+                <button class="button button-secondary" id="detail-refresh" type="button">刷新</button>
+                <button class="button button-secondary" aria-label="关闭设备详情" autofocus>关闭</button>
+            </form>
         </header>
+        <p class="detail-note" id="detail-note" hidden></p>
+        <p class="notice notice-error detail-note" id="detail-error" role="alert" hidden></p>
         <section class="camera-view" id="camera-view" data-state="idle" aria-labelledby="camera-title" hidden>
             <div class="camera-header">
                 <div class="camera-heading">

@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import logging
 from typing import TYPE_CHECKING
 
+from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import PhilipsWaterApiError, _nonnegative_number
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
-    from .api import PhilipsWaterApi
+    from .api import PhilipsWaterApi, PresetOptions
     from .shadow import ShadowState
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,8 +33,9 @@ _TEMPERATURE_MODES = {"ambient": "常温", "ice": "冰水"}
 class ReportedReading:
     """One setting or measurement with the device shadow's field timestamp."""
 
-    value: int | float | str
+    value: int | float | str | None
     reported_at: str | None
+    choices: frozenset[int | str] = frozenset()
 
 
 def _reported_at(timestamp: int | None) -> str | None:
@@ -45,20 +47,18 @@ def _reported_at(timestamp: int | None) -> str | None:
         return None
 
 
-def _readings(
-    state: ShadowState, options: dict[str, dict[int | str, int]]
-) -> dict[str, ReportedReading]:
+def _readings(state: ShadowState, options: PresetOptions) -> dict[str, ReportedReading]:
     readings: dict[str, ReportedReading] = {}
     for field, key in (("SetTemp", "preset_temperature"), ("SetOutlet", "preset_volume")):
         code = _preset_code(state.reported.get(field))
-        matches = [value for value, option in options.get(field, {}).items() if option == code]
-        if len(matches) != 1:
-            continue
-        value = matches[0]
+        choices = options.get(field, {})
+        matches = [value for value, option in choices.items() if option == code]
+        value = matches[0] if len(matches) == 1 else None
         if isinstance(value, str):
             value = _TEMPERATURE_MODES.get(value) if field == "SetTemp" else None
-        if value is not None:
-            readings[key] = ReportedReading(value, _reported_at(state.timestamps.get(field)))
+        if choices:
+            reported_at = _reported_at(state.timestamps.get(field)) if value is not None else None
+            readings[key] = ReportedReading(value, reported_at, frozenset(choices))
 
     for field, key in (("TDS", "purified_tds"), ("PC5in1FilterLife", "filter_life")):
         number = _nonnegative_number(state.reported.get(field))
@@ -93,6 +93,13 @@ class PhilipsWaterReportedCoordinator(DataUpdateCoordinator[dict[str, ReportedRe
         self._token = token
         self._device_id = device_id
         self._shadow_lock = shadow_lock
+
+    @callback
+    def async_accept_report(self, state: ShadowState, options: PresetOptions) -> None:
+        """Publish the last actual service readback without polling the cloud again."""
+        readings = _readings(state, options)
+        if not self.last_update_success or readings != self.data:
+            self.async_set_updated_data(readings)
 
     async def _async_update_data(self) -> dict[str, ReportedReading]:
         try:

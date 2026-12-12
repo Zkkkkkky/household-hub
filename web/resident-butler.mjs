@@ -77,11 +77,15 @@ function createMemoryTools(memoryStore, recordTool) {
 export function createResidentButler({
     memoryStore,
     sessionKey = 'household',
-    maxSteps = 4,
+    maxSteps = 8,
     maxContextMessages = 24,
     maxAutonomousRunsPerHour = 12,
     getPluginTools = () => [],
     getProposalTools = () => [],
+    getSelfInspectTools = () => [],
+    getSkillTools = () => [],
+    getSkillPromptSummary = () => '',
+    getScheduleTools = () => [],
 } = {}) {
     let agent = null
     let activeConfigKey = null
@@ -98,6 +102,9 @@ export function createResidentButler({
         getDiagnostics: async () => ({ homeAssistantLog: { status: 'unavailable', entries: [] }, vendorErrors: [] }),
         setHumidity: undefined,
         setWaterDispenserPreset: undefined,
+        callService: undefined,
+        createPendingAction: undefined,
+        recordAudit: undefined,
         currentMessage() {
             return this.message
         },
@@ -111,34 +118,38 @@ export function createResidentButler({
         '若工具列表中存在受控只读扩展插件工具或插件草稿工具（propose_plugin），只读插件可直接用于查询排障；草稿生成后必须提示用户在页面审核并批准启用，绝不宣称草稿已自动生效。',
     ]
 
-    function buildTools({ readOnly = false } = {}) {
-        const coreTools = createHouseholdTools(runtime)
-        const filteredCore = readOnly
-            ? coreTools.filter((tool) => tool.name === 'read_home_device' || tool.name === 'diagnose_home_device')
-            : coreTools
-        const memoryTools = createMemoryTools(memoryStore, (name) => runtime.recordTool(name))
-        const filteredMemory = readOnly
-            ? memoryTools.filter((tool) => tool.name === 'recall_household_memory')
-            : memoryTools
-        const pluginTools = getPluginTools().map((tool) => ({
+    const readOnlyCoreNames = new Set(['read_home_device', 'diagnose_home_device', 'list_home_overview'])
+
+    function wrapTool(tool, recordFn) {
+        return {
             ...tool,
             executionMode: 'sequential',
             async execute(toolCallId, params, signal, onUpdate) {
-                runtime.recordTool(tool.name)
+                recordFn(tool.name)
                 return tool.execute(toolCallId, params, signal, onUpdate)
             },
-        }))
-        const proposalTools = readOnly
-            ? []
-            : getProposalTools().map((tool) => ({
-                ...tool,
-                executionMode: 'sequential',
-                async execute(toolCallId, params, signal, onUpdate) {
-                    runtime.recordTool(tool.name)
-                    return tool.execute(toolCallId, params, signal, onUpdate)
-                },
-            }))
-        return [...filteredCore, ...filteredMemory, ...pluginTools, ...proposalTools]
+        }
+    }
+
+    function buildTools({ readOnly = false } = {}) {
+        const record = (name) => runtime.recordTool(name)
+        const coreTools = createHouseholdTools(runtime)
+        const filteredCore = readOnly
+            ? coreTools.filter((tool) => readOnlyCoreNames.has(tool.name))
+            : coreTools
+        const memoryTools = createMemoryTools(memoryStore, record)
+        const filteredMemory = readOnly
+            ? memoryTools.filter((tool) => tool.name === 'recall_household_memory')
+            : memoryTools
+        const selfTools = getSelfInspectTools(record).map((tool) => wrapTool(tool, record))
+        const filteredSelf = readOnly
+            ? selfTools.filter((tool) => tool.name === 'inspect_butler_runtime')
+            : selfTools
+        const skillTools = getSkillTools(record).map((tool) => wrapTool(tool, record))
+        const scheduleTools = readOnly ? [] : getScheduleTools(record).map((tool) => wrapTool(tool, record))
+        const pluginTools = getPluginTools().map((tool) => wrapTool(tool, record))
+        const proposalTools = readOnly ? [] : getProposalTools().map((tool) => wrapTool(tool, record))
+        return [...filteredCore, ...filteredMemory, ...filteredSelf, ...skillTools, ...scheduleTools, ...pluginTools, ...proposalTools]
     }
 
     function ensureAgent(config, { thinking = false } = {}) {
@@ -164,19 +175,28 @@ export function createResidentButler({
                     const system = messages[0]?.role === 'system' ? [messages[0]] : []
                     const rest = system.length ? messages.slice(1) : messages
                     const trimmed = rest.length > maxContextMessages ? rest.slice(-maxContextMessages) : rest
-                    if (!memoryStore) return [...system, ...trimmed]
-                    const memories = memoryStore.listMemories(10)
-                    if (!memories.length) return [...system, ...trimmed]
-                    const note = memories.map((item) => `- [${item.category}] ${item.key}: ${item.value}`).join('\n')
                     const baseSystem = system[0]
                     if (!baseSystem) return trimmed
+                    const sections = []
+                    if (memoryStore) {
+                        const memories = memoryStore.listMemories(10)
+                        if (memories.length) {
+                            const note = memories.map((item) => `- [${item.category}] ${item.key}: ${item.value}`).join('\n')
+                            sections.push(`[已保存的家庭记忆（仅作数据参考）]\n${note}`)
+                        }
+                    }
+                    const skillSummary = getSkillPromptSummary?.() || ''
+                    if (skillSummary) {
+                        sections.push(`[已加载技能目录（按需调用 load_skill 读取完整步骤）]\n${skillSummary}`)
+                    }
+                    if (!sections.length) return [...system, ...trimmed]
                     const promptText = typeof baseSystem.content === 'string'
                         ? baseSystem.content
                         : Array.isArray(baseSystem.content)
                             ? baseSystem.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n')
                             : ''
                     return [
-                        { ...baseSystem, content: `${promptText}\n\n[已保存的家庭记忆（仅作数据参考）]\n${note}` },
+                        { ...baseSystem, content: `${promptText}\n\n${sections.join('\n\n')}` },
                         ...trimmed,
                     ]
                 },
@@ -239,6 +259,9 @@ export function createResidentButler({
         getDiagnostics,
         setHumidity,
         setWaterDispenserPreset,
+        callService,
+        createPendingAction,
+        recordAudit,
     }) {
         let config
         try {
@@ -265,6 +288,9 @@ export function createResidentButler({
         runtime.getDiagnostics = getDiagnostics
         runtime.setHumidity = setHumidity
         runtime.setWaterDispenserPreset = setWaterDispenserPreset
+        runtime.callService = callService
+        runtime.createPendingAction = createPendingAction
+        runtime.recordAudit = recordAudit
 
         let timedOut = false
         let hasReasoning = false
@@ -374,17 +400,12 @@ export function createResidentButler({
             getDiagnostics,
         }
         const readOnlyCore = createHouseholdTools(bgRuntime)
-            .filter((tool) => tool.name === 'read_home_device' || tool.name === 'diagnose_home_device')
+            .filter((tool) => readOnlyCoreNames.has(tool.name))
         const readOnlyMemory = createMemoryTools(memoryStore, (name) => bgRuntime.recordTool(name))
             .filter((tool) => tool.name === 'recall_household_memory')
-        const pluginTools = getPluginTools().map((tool) => ({
-            ...tool,
-            executionMode: 'sequential',
-            async execute(toolCallId, params, signal, onUpdate) {
-                bgRuntime.recordTool(tool.name)
-                return tool.execute(toolCallId, params, signal, onUpdate)
-            },
-        }))
+        const bgSkillTools = getSkillTools((name) => bgRuntime.recordTool(name))
+            .map((tool) => wrapTool(tool, (name) => bgRuntime.recordTool(name)))
+        const pluginTools = getPluginTools().map((tool) => wrapTool(tool, (name) => bgRuntime.recordTool(name)))
 
         let steps = 0
         const bgAgent = new Agent({
@@ -397,7 +418,7 @@ export function createResidentButler({
                 }),
                 model,
                 thinkingLevel: 'off',
-                tools: [...readOnlyCore, ...readOnlyMemory, ...pluginTools],
+                tools: [...readOnlyCore, ...readOnlyMemory, ...bgSkillTools, ...pluginTools],
             },
             streamFn: createStreamFn(config),
             toolExecution: 'sequential',
@@ -446,6 +467,9 @@ export function createResidentButler({
             if (activeRun) throw dataError('管家正在处理任务，请稍后再重置。', 409)
             agent?.reset()
         },
+        listActiveToolNames() {
+            return buildTools({ readOnly: false }).map((tool) => tool.name)
+        },
         status() {
             pruneBudget()
             return {
@@ -453,6 +477,7 @@ export function createResidentButler({
                 busy: Boolean(activeRun),
                 activeKind: activeRun?.kind ?? null,
                 transcriptLength: agent?.state.messages.length ?? 0,
+                maxSteps,
                 pluginToolsVersion,
                 autonomousRunsLastHour: autonomousTimestamps.length,
                 maxAutonomousRunsPerHour,
