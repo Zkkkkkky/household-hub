@@ -2,6 +2,11 @@
 
 按提交时间从新到旧排列，每条记录包含提交日期、标题和改动摘要。
 
+## 2026-12-12 · Prepare encrypted Home Assistant migration
+
+- 保存 Home Assistant 配置、设备授权与 SQLite 历史记录的加密快照，提供 Windows 恢复步骤及独立密钥用法。
+- 将看板 Agent 切换到 Pi，更新依赖、已有设备与对话回归测试和跨平台安装说明。
+
 ## 2026-12-11 · Adapt dashboard for mobile access
 
 - 调整桌面与手机看板布局，增加按房间筛选，并在手机端使用底部导航切换全屋设备与管家对话。

@@ -136,7 +136,7 @@ test('chat switches reasoning per message and streams it ahead of the device ans
             else process.env[key] = previous
         })
     }
-    if (!agentStatus().agentConfigured) return t.skip('Optional DSH runtime is not installed')
+    assert.equal(agentStatus().agentConfigured, true)
 
     const requests = []
     const releaseToolCall = Promise.withResolvers()

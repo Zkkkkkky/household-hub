@@ -2,6 +2,8 @@
   "name": "household-dashboard",
   "private": true,
   "dependencies": {
+    "@earendil-works/pi-agent-core": "1.9.1",
+    "@earendil-works/pi-ai": "1.9.1",
     "hls.js": "1.7.5"
   }
 }

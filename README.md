@@ -17,13 +17,31 @@
 
 ### Windows
 
-先启动 Docker Desktop，选择 Linux 容器，安装 Node.js 24 或更新版本。在 Windows PowerShell 中进入项目目录，用 `.\start-windows.ps1` 启动，用 `.\stop-windows.ps1` 关闭。
+先启动 Docker Desktop，选择 Linux 容器，安装 Node.js 24 或更新版本。在 Windows PowerShell 中进入项目目录，运行 `npm ci --prefix web` 安装看板依赖，然后用 `.\start-windows.ps1` 启动，用 `.\stop-windows.ps1` 关闭。已有加密快照时，先按下节恢复配置再启动。
 
-首次启动会创建 Home Assistant 容器，配置保存在本机 `runtime/config/`，并安装项目自带的科沃斯集成。关闭脚本停止项目的看板进程和 Home Assistant 容器。首次部署到另一台机器时，在该机器完成 Home Assistant 初始化和设备授权。使用 Agent 对话还需在 Windows 上安装下文列出的 DSH 依赖并配置模型密钥。 [Docker Desktop 的 Windows 安装说明](https://docs.docker.com/desktop/setup/install/windows-install/)
+首次启动会创建 Home Assistant 容器，配置保存在本机 `runtime/config/`，并安装项目自带的科沃斯集成。关闭脚本停止项目的看板进程和 Home Assistant 容器。全新安装时，在 Windows 完成 Home Assistant 初始化和设备授权。使用 Agent 对话还需配置模型密钥。 [Docker Desktop 的 Windows 安装说明](https://docs.docker.com/desktop/setup/install/windows-install/)
 
 Windows 的科沃斯集成默认直连。如果需使用代理，在首次创建容器前，从当前 PowerShell 会话设置 `HOUSEHOLD_ECOVACS_PROXY` 为容器可访问的代理地址。安装了带代理适配的小米集成时，可同样设置 `HOUSEHOLD_XIAOMI_PROXY`。Docker Desktop 的容器可以用 `host.docker.internal` 访问宿主机。 [Docker Desktop 容器网络说明](https://docs.docker.com/desktop/features/networking/networking-how-tos/)
 
 启动后可打开 [家庭管家看板](http://127.0.0.1:8765/) 或 [Home Assistant](http://127.0.0.1:8123/)。
+
+### 在 Windows 恢复 Home Assistant 快照
+
+迁移分支里的 `migration/home-assistant-config.tar.gz.gpg` 是 Home Assistant 2026.12.1 的加密配置快照，包含设备授权、实体和设备注册表、自定义集成以及 SQLite 历史记录。把恢复密钥文件通过私密渠道单独传到 Windows。先安装 Gpg4win 并确认 PowerShell 能运行 `gpg --version`。 [Gpg4win 下载](https://www.gpg4win.org/download.html)
+
+如已有 Windows 实例，先用 `.\stop-windows.ps1` 停止，然后把旧 `runtime/config` 移到一个独立的备份目录。准备把 Windows 作为常开实例时，先停止 Mac 上使用同一份配置的 Home Assistant。
+
+在 Windows 的项目目录执行以下命令。将示例密钥路径改为实际路径。
+
+```powershell
+node .\migration\restore-home-assistant.mjs 'C:\Users\你的用户名\windows-ha-migration.key'
+if ($LASTEXITCODE -ne 0) { throw '迁移失败，请先检查上方的错误。' }
+npm ci --prefix web
+if ($LASTEXITCODE -ne 0) { throw '看板依赖安装失败。' }
+.\start-windows.ps1
+```
+
+启动后用已有的 Home Assistant 账号登录 Windows 本机，依次检查设备和摄像头。摄像头由 Windows 上的 Docker 直接访问家里的局域网，云端集成按 Windows 的网络状况配置。模型密钥和 Tailscale HTTPS 地址填到 Windows 自己的 `runtime/dashboard.env`。
 
 ## 首台设备
 
@@ -67,11 +85,11 @@ docker --context colima-household restart household-home-assistant
 
 打开 Home Assistant 的「设置 → 设备与服务 → 添加集成」，搜索「家庭管家 · 飞利浦水健康」。在本机页面用已绑定设备的手机号接收验证码，完成授权并选择饮水机。在设备页核对用水统计，再刷新家庭管家看板。访问令牌保存在本机 Home Assistant 运行配置中，失效时可在集成卡片重新授权。
 
-启用下文的 DSH 对话后，可以说「把飞利浦饮水机的水温设为 45 度、水量设为 200 毫升」，也可以指定常温或冰水。`set_water_dispenser_preset` 通过当前 Home Assistant 会话设置用户明确指定的预设档位，档位以该设备返回的选项为准。饮水机的出水键仍由人操作。设备回报设定值后，工具才确认设置成功。
+启用下文的管家对话后，可以说「把飞利浦饮水机的水温设为 45 度、水量设为 200 毫升」，也可以指定常温或冰水。`set_water_dispenser_preset` 通过当前 Home Assistant 会话设置用户明确指定的预设档位，档位以该设备返回的选项为准。饮水机的出水键仍由人操作。设备回报设定值后，工具才确认设置成功。
 
 ## 验证 DSH 读取主卧除湿机
 
-在现有 Home Assistant 运行时，从项目根目录执行。以下依赖用于读取试验和页面中的 DSH 对话。可以复用包含同版本依赖的 npm 安装目录，也可以将依赖安装到 `runtime/`。
+在现有 Home Assistant 运行时，从项目根目录执行。以下依赖用于独立的 DSH 读取试验。可以复用包含同版本依赖的 npm 安装目录，也可以将依赖安装到 `runtime/`。
 
 首次运行时，在 Home Assistant 的实体页找到米家除湿机的实体 ID。将去掉 `humidifier.` 后的部分写入 `runtime/dsh-smoke-entity` 的第一行，例如 `example_dehumidifier`，也可通过 `HOUSEHOLD_DEHUMIDIFIER_ENTITY_PREFIX` 指定。脚本按米家集成的命名读取对应的 `sensor.example_dehumidifier_temperature_p_3_2` 温度实体。
 
@@ -96,9 +114,10 @@ python3 dsh-smoke/authorize.py runtime/dsh-smoke
 
 ## 自建家庭管家页面
 
-在本机 Home Assistant 运行时，用 Node.js 启动家庭管家。已在这台 Mac 的 Node.js 25 上验证。
+在本机 Home Assistant 运行时，用 Node.js 启动家庭管家。首次启动先安装看板依赖。已在这台 Mac 的 Node.js 25 上验证。
 
 ```sh
+npm ci --prefix web
 sh web/dashboard.sh start
 ```
 
@@ -108,7 +127,7 @@ sh web/dashboard.sh start
 
 ### 查看摄像头实时画面
 
-首次配置播放器时，在项目目录运行 `npm ci --prefix web --registry=https://registry.npmjs.org`。家庭管家只有一台通过 Home Assistant 接入的摄像头时，授权后会在「全屋设备」顶部直接显示摄像头模块并静音播放。点击「停止播放」可暂停取流，点击「播放」可继续。如果摄像头提供多路码流，可以在模块中切换。视频由本机家庭管家通过已有的 Home Assistant 授权转发。
+家庭管家只有一台通过 Home Assistant 接入的摄像头时，授权后会在「全屋设备」顶部直接显示摄像头模块并静音播放。点击「停止播放」可暂停取流，点击「播放」可继续。如果摄像头提供多路码流，可以在模块中切换。视频由本机家庭管家通过已有的 Home Assistant 授权转发。
 
 ### 从手机访问家里的 Windows 实例
 
@@ -134,14 +153,14 @@ HOUSEHOLD_HA_HTTPS_ORIGIN=https://home-pc.example.ts.net:8443
 
 ### 启用 Agent 对话
 
-设备看板可直接使用。Agent 需要前一节的 DSH 依赖，以及配置在本机 `runtime/dashboard.env` 的模型凭据。将该文件权限设为仅自己可读。
+管家对话使用随看板安装的 Pi 依赖。将模型凭据配置在本机 `runtime/dashboard.env`，文件权限设为仅自己可读。
 
 ```dotenv
 HOUSEHOLD_AGENT_API_KEY=填入自己的模型密钥
 HOUSEHOLD_AGENT_MODEL=deepseek-v4-flash
 ```
 
-默认模型服务为 `https://api.deepseek.com`，可用 `HOUSEHOLD_AGENT_BASE_URL` 指定兼容的 HTTPS 或本机回环 HTTP 服务。DSH 安装在其他目录时，用绝对路径设置 `HOUSEHOLD_DSH_PREFIX`。保存后重启页面服务。Mac 可单独运行 `sh web/dashboard.sh stop` 和 `sh web/dashboard.sh start`，Windows 可用上面的关闭和启动脚本。
+默认模型服务为 `https://api.deepseek.com`，可用 `HOUSEHOLD_AGENT_BASE_URL` 指定兼容的 HTTPS 或本机回环 HTTP 服务。保存后重启页面服务。Mac 可单独运行 `sh web/dashboard.sh stop` 和 `sh web/dashboard.sh start`，Windows 可用上面的关闭和启动脚本。
 
 「管家对话」右上角的「思考模式」默认关闭，切换后对下一条发送的消息生效。开启后，在回复中点「思考过程」即可展开或折叠模型实时返回的内容。兼容服务需支持 DeepSeek 的 `thinking` 参数，并通过流式响应返回 `reasoning_content` 才能显示思考过程。
 

@@ -85,7 +85,7 @@ async function runStubbedTurn(t, { message, argumentsList, devices = [kitchen], 
     return { writes, outcomes: outcomes.map((content) => JSON.parse(content)) }
 }
 
-test('DSH executes the exact preset once and only for a unique authorized target', async (t) => {
+test('Agent executes the exact preset once and only for a unique authorized target', async (t) => {
     const original = {}
     for (const [key, value] of Object.entries({
         HOUSEHOLD_AGENT_BASE_URL: endpoint,
@@ -100,7 +100,7 @@ test('DSH executes the exact preset once and only for a unique authorized target
             else process.env[key] = value
         }
     })
-    if (!agentStatus().agentConfigured) return t.skip('Optional DSH runtime is not installed')
+    assert.equal(agentStatus().agentConfigured, true)
 
     const temperatureCommand = '把厨房饮水机的水温设为55度'
     const ambientCommand = '把厨房飞利浦饮水机的水温设为常温、水量设为200毫升'
