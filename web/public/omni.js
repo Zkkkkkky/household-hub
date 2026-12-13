@@ -26,8 +26,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         if (memory.hidden) personal.checked = false
         mute.setAttribute('aria-pressed', String(Boolean(call?.muted)))
         mute.textContent = call?.muted ? '取消静音' : '静音'
-        const disclosure = personal.checked
-            ? '通话可直接控制设备，语音、相关记忆和近期话题会发送至阿里云百炼。'
+        const disclosure = personal.checked ? '通话可直接控制设备，语音、相关记忆和近期话题会发送至阿里云百炼。'
             : '通话可直接控制设备，语音和相关共享记忆会发送至阿里云百炼。'
         const statusText = call?.muted ? '麦克风已静音' : picker?.notice || message || disclosure
         const text = call?.personal && call.ready ? '个人记忆已启用 · ' + statusText : statusText
@@ -52,8 +51,12 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
     function stop(reason = '') {
         picker?.stop()
         personal.checked = false
-        if (!call) return display()
+        if (!call) {
+            message = ''
+            return display()
+        }
         const { audio, socket, timer, access } = call
+        clearTimeout(call.visionTimer)
         call = null
         clearTimeout(timer)
         access?.abort()
@@ -61,6 +64,32 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000)
         message = reason
         display()
+        onChange()
+    }
+
+    // Only request a known HA camera by ID. The browser never relays image data.
+    function shareCamera(entityId) {
+        if (!call?.ready || call.vision?.state === 'stopping') return
+        if (entityId === null ? !call.vision?.entityId
+            : call.muted || call.vision?.entityId || !/^camera\.[a-z0-9_]+$/.test(entityId)) return
+        const job = call
+        try {
+            if (job.socket.readyState !== WebSocket.OPEN || job.socket.bufferedAmount > 32000) {
+                return stop('网络异常，通话已断开。')
+            }
+            job.socket.send(JSON.stringify({ type: 'vision', entityId }))
+            if (entityId === null) {
+                job.vision.state = 'stopping'
+                job.visionTimer = setTimeout(() => {
+                    if (job === call) stop('未能确认停止共享，已断开通话。')
+                }, 5000)
+            } else {
+                job.vision = { state: 'starting', entityId }
+                message = '正在连接摄像头…'
+            }
+        } catch {
+            return stop('无法切换画面共享，已断开通话。')
+        }
         onChange()
     }
 
@@ -80,7 +109,20 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
                 clearTimeout(job.timer)
                 job.ready = true
                 message = '已接通，可直接控制设备'
-                break
+                return onChange()
+            case 'vision':
+                // An automatic timeout or upstream failure may race with the user's
+                // stop. Wait for the explicit stop acknowledgement before restarting.
+                if (job.vision?.state === 'stopping' && (event.state !== 'off' || event.message)) return
+                if (event.state === 'off' || event.state === 'error') {
+                    clearTimeout(job.visionTimer)
+                    job.vision = { state: event.state, message: event.message }
+                    message = '画面共享已停止'
+                } else if (event.state === 'active' && job.vision?.state === 'starting') {
+                    job.vision.state = 'active'
+                    message = '正在共享画面'
+                } else return
+                return onChange()
             case 'speech':
                 job.audio.interrupt()
                 job.playing = false
@@ -216,8 +258,14 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
     mute.addEventListener('click', () => {
         if (!call) return
         call.muted = !call.muted
-        display()
+        if (call.muted && call.vision?.entityId && call.vision.state !== 'stopping') return shareCamera(null)
+        onChange()
     })
 
-    return { render, stop, get active() { return Boolean(call) } }
+    return {
+        render, stop, shareCamera,
+        get notice() { return message },
+        get active() { return Boolean(call) },
+        get vision() { return call && { ready: call.ready, muted: call.muted, ...call.vision } },
+    }
 }

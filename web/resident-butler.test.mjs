@@ -34,6 +34,31 @@ function withAgentEnv(t) {
     })
 }
 
+test('camera delegation finishes in one round and keeps observations out of the resident and memory', async t => {
+    withAgentEnv(t)
+    const store = createMemoryStore(':memory:')
+    t.after(() => store.close())
+    const requests = []
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const body = JSON.parse(options.body)
+        requests.push(body)
+        if (requests.length > 1) return streamCompletion({ content: '你好' })
+        return streamCompletion({ tool_calls: [{
+            index: 0, id: 'inspect', type: 'function', function: { name: 'inspect_camera', arguments: '{}' },
+        }] }, 'tool_calls')
+    })
+    const resident = createResidentButler({ memoryStore: store, cameraConfigured: true })
+    const inspectCamera = t.mock.fn(async () => ({ answer: '画面中的猫', tools: ['inspect_camera'] }))
+    const reply = await resident.send({ message: '帮我看看猫在干嘛', inspectCamera })
+    assert.ok(requests[0].tools.some(tool => tool.function.name === 'inspect_camera'))
+    assert.equal(requests.length, 1)
+    assert.equal(inspectCamera.mock.callCount(), 1)
+    assert.equal(reply.answer, '画面中的猫')
+    assert.deepEqual(resident.history(), [])
+    await resident.send({ message: '你好' })
+    assert.doesNotMatch(JSON.stringify(requests[1]), /帮我看看猫|画面中的猫/)
+})
+
 test('memory store persists turns, memories, and patrol events across restarts', (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'household-butler-'))
     const dbPath = join(dir, 'butler.sqlite')
@@ -139,6 +164,11 @@ test('resident butler persists conversation, supports mid-flight steer, and enfo
     toolGate.resolve()
     const reply = await firstTurn
     assert.equal(reply.answer, '已收到插话，改为查看客厅状态。')
+    for (const request of requests.slice(0, 2)) {
+        assert.match(request.messages[0].content, /小满/)
+        assert.match(request.messages[0].content, /俏皮/)
+        assert.match(request.messages[0].content, /小话痨/)
+    }
     assert.ok(requests[1].messages.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('算了顺便看客厅')))
     assert.ok(store.recentTurns('household', 10).length >= 2)
 
@@ -150,6 +180,8 @@ test('resident butler persists conversation, supports mid-flight steer, and enfo
         getDiagnostics: async () => ({ homeAssistantLog: { status: 'ok', entries: [] }, vendorErrors: [] }),
     })
     assert.equal(patrol.status, 'ok')
+    assert.match(requests[2].messages[0].content, /巡检口吻/)
+    assert.doesNotMatch(requests[2].messages[0].content, /小话痨|俏皮|小满/)
     const patrolToolNames = requests[2].tools.map((item) => item.function.name)
     assert.ok(patrolToolNames.includes('read_home_device'))
     assert.ok(patrolToolNames.includes('diagnose_home_device'))

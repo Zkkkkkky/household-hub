@@ -129,6 +129,7 @@ function visibleAttributes(raw) {
 
 export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRegistry, config], includeDiagnostics = false) {
   const compatibleCamera = config?.components?.includes('household_camera') === true
+  const disabledDevices = new Set(deviceRegistry.filter((device) => device.disabled_by).map((device) => device.id))
   const robotVideos = robotVideoBindings([states, deviceRegistry, entityRegistry, areaRegistry])
   const liveDevices = new Set()
   const statesById = new Map(states.map((state) => [state.entity_id, state]))
@@ -179,12 +180,14 @@ export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRe
       ? deviceTime : null
     const reportedAt = deviceMeasurement ? validDeviceTime : raw?.last_reported ?? raw?.last_updated ?? raw?.last_changed ?? null
     const room = areaNames.get(entry.area_id) || device.room
+    const onvifCamera = entry.platform === 'onvif' && domain === 'camera' && !disabledDevices.has(device.id)
     device.entities.push({
       id: entry.entity_id,
       name,
       room,
       domain,
-      ...(compatibleCamera && entry.platform === 'onvif' && domain === 'camera' ? { compatibleVideo: true } : {}),
+      ...(onvifCamera ? { visionCamera: true } : {}),
+      ...(compatibleCamera && onvifCamera ? { compatibleVideo: true } : {}),
       state: raw?.state ?? 'unavailable',
       unit: raw?.attributes?.unit_of_measurement ?? null,
       reportedAt,

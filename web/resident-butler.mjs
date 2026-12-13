@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { Agent } from '@earendil-works/pi-agent-core'
 import { isSensitiveMemory, forgetRequest } from './memory-extractor.mjs'
+import { defaultPersona, personaPrompt } from './persona.mjs'
+import { cameraTool } from './camera-inspection.mjs'
 import {
     buildModel,
     buildSystemPrompt,
@@ -101,6 +103,8 @@ export function createResidentButler({
     getSkillTools = () => [],
     getSkillPromptSummary = () => '',
     getScheduleTools = () => [],
+    getPersona = () => defaultPersona,
+    cameraConfigured = false,
 } = {}) {
     let agent = null
     let activeConfigKey = null
@@ -153,6 +157,18 @@ export function createResidentButler({
     function buildTools({ readOnly = false } = {}) {
         const record = (name) => runtime.recordTool(name)
         const coreTools = createHouseholdTools(runtime)
+        if (cameraConfigured && !readOnly) coreTools.push({
+            ...cameraTool,
+            async execute() {
+                if (!activeRun?.canInspect || activeRun.steps || activeRun.messages.length !== 1) {
+                    return jsonToolResult({ status: 'not_requested', message: '本轮无法取图。请用户单独提出查看实景的要求。' })
+                }
+                // Defer capture until the agent stops. Never include an observation
+                // in tool results, the resident context or a memory extraction.
+                activeRun.cameraRequested = true
+                return { ...jsonToolResult({ status: 'delegated' }), terminate: true }
+            },
+        })
         const filteredCore = readOnly
             ? coreTools.filter((tool) => readOnlyCoreNames.has(tool.name))
             : coreTools
@@ -179,6 +195,9 @@ export function createResidentButler({
     }
 
     function ensureAgent(config, { thinking = false } = {}) {
+        // Refresh once per user turn without rebuilding the resident, losing
+        // guest history or changing style halfway through a tool round trip.
+        runtime.style = personaPrompt(getPersona(), memberMemory ? 'text' : 'guest')
         const key = configKey(config)
         const model = buildModel(config, { thinking })
         const state = memberMemory?.contextState()
@@ -188,7 +207,7 @@ export function createResidentButler({
             const history = memoryStore ? memoryStore.recentTurns(sessionKey, 24).filter(turn => turn.id > (state?.floor || 0)) : []
             agent = new Agent({
                 initialState: {
-                    systemPrompt: buildSystemPrompt({ extraGuidelines }),
+                    systemPrompt: buildSystemPrompt({ extraGuidelines, persona: null }),
                     model,
                     thinkingLevel: thinking ? 'high' : 'off',
                     tools: buildTools({ readOnly: false }),
@@ -199,6 +218,12 @@ export function createResidentButler({
                 steeringMode: 'all',
                 followUpMode: 'one-at-a-time',
                 sessionId: `household-resident-${randomUUID()}`,
+                beforeToolCall({ assistantMessage }) {
+                    const calls = assistantMessage.content.filter(part => part.type === 'toolCall')
+                    if (calls.length > 1 && calls.some(call => call.name === cameraTool.name)) {
+                        return { block: true, reason: '查看画面必须单独进行，不得混用其他工具。' }
+                    }
+                },
                 identity: { attribution: null },
                 async transformContext(messages) {
                     const system = messages[0]?.role === 'system' ? [messages[0]] : []
@@ -221,14 +246,13 @@ export function createResidentButler({
                     if (skillSummary) {
                         sections.push(`[已加载技能目录（按需调用 load_skill 读取完整步骤）]\n${skillSummary}`)
                     }
-                    if (!sections.length) return [...system, ...trimmed]
                     const promptText = typeof baseSystem.content === 'string'
                         ? baseSystem.content
                         : Array.isArray(baseSystem.content)
                             ? baseSystem.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n')
                             : ''
                     return [
-                        { ...baseSystem, content: `${promptText}\n\n${sections.join('\n\n')}` },
+                        { ...baseSystem, content: [runtime.style, promptText, ...sections].join('\n\n') },
                         ...trimmed,
                     ]
                 },
@@ -260,6 +284,7 @@ export function createResidentButler({
     }
 
     function queueMidFlight(message, mode) {
+        if (activeRun.cameraRequested) throw dataError('正在查看画面，请等回答结束后再发送。', 409)
         if (!agent || !agent.state.isStreaming) {
             throw dataError('当前没有进行中的管家任务。', 409)
         }
@@ -287,6 +312,7 @@ export function createResidentButler({
         thinking = false,
         mode,
         onReasoning,
+        inspectCamera,
         getDevices,
         getDiagnostics,
         setHumidity,
@@ -334,7 +360,7 @@ export function createResidentButler({
         let timedOut = false
         let hasReasoning = false
         let reasoningInCurrentMessage = false
-        activeRun = { steps: 0, kind: 'chat', messages: [message] }
+        activeRun = { steps: 0, kind: 'chat', messages: [message], canInspect: Boolean(inspectCamera) }
 
         const unsubscribe = resident.subscribe((event) => {
             if (event.type === 'message_start' && event.message?.role === 'assistant') {
@@ -364,6 +390,11 @@ export function createResidentButler({
         const startIndex = resident.state.messages.length
         try {
             await resident.prompt(message)
+            if (activeRun.cameraRequested) {
+                resident.state.messages = resident.state.messages.slice(0, startIndex)
+                clearTimeout(timer)
+                return await inspectCamera()
+            }
             const produced = resident.state.messages.slice(startIndex)
             const final = produced.findLast((item) => item.role === 'assistant')
             const tools = [...runtime.called]
@@ -467,6 +498,7 @@ export function createResidentButler({
         const bgAgent = new Agent({
             initialState: {
                 systemPrompt: buildSystemPrompt({
+                    persona: getPersona(), channel: 'patrol',
                     extraGuidelines: [
                         '当前为后台自动巡检与只读排障任务，严禁执行任何设备写操作。',
                         '请结合给定事件与只读工具结果，用 2~3 句简明中文给出诊断结论和建议。',

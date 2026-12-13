@@ -7,6 +7,7 @@ import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.l
 import { diagnoseHumidityOutcome, humidityFailure, humidityRecoveryReport } from './humidity-recovery.mjs'
 import { protectedDomains, sensitiveSwitchPattern } from './control-options.mjs'
 import { matchesReadback } from './dashboard-control.mjs'
+import { defaultPersona, personaPrompt } from './persona.mjs'
 
 const deviceToolName = 'read_home_device'
 const overviewToolName = 'list_home_overview'
@@ -583,9 +584,12 @@ function jsonToolResult(value, details = {}) {
     }
 }
 
-export function buildSystemPrompt({ extraGuidelines = [] } = {}) {
+export function buildSystemPrompt({ extraGuidelines = [], persona = defaultPersona, channel = 'text' } = {}) {
     return [
-        '你是家庭管家。用中文简洁回答。',
+        persona ? personaPrompt(persona, channel) : '',
+        channel === 'patrol' ? '你是家庭管家，用简明中文报告巡检结果。' :
+            '你是家庭管家，用中文交流。查状态、执行操作时简明准确。闲聊、分享趣事时可以顺着对方的话题多聊几句，长短以用户的要求为准。以下行为规则优先于表达风格。',
+        '普通文字消息不含摄像头画面，不能据此描述实景。用户本句请你查看现场时，优先单独调用 inspect_camera，服务端按用户原话选镜头并直接用千问回答。查在线状态、讨论功能、否定查看或任务调度时不要调用。没有取图能力时请说明限制。实时通话也可口头要求看一帧，连续取图才需要点「持续共享」。',
         '当用户询问你是什么模型、运行框架、工具能力、定时任务、扩展插件、后台巡检状态或自身行为原因时，必须先调用 inspect_butler_runtime（必要时配合只读项目代码/日志工具）查证后再如实回答，严禁凭记忆猜测或自称其他厂商模型。',
         '了解全屋整体状态、排查有哪些离线/异常或长期停更设备、或查找可用场景与脚本时，先调用 list_home_overview。',
         '查询单台设备详细状态时调用 read_home_device，排查设备状态未知、不可用或其他故障时调用 diagnose_home_device。',

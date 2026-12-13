@@ -60,6 +60,8 @@
 
 ## 3. 必须守住的架构与安全不变量
 
+人格系统由 `web/persona.mjs` 读取 `runtime/butler/` 下的五份 Markdown，模板位于 `web/persona/`。人格中心的 `GET /api/persona` 面向已确认身份的成员，`POST` 复核 Home Assistant 管理员身份、会话标识与文件版本，只可修改昵称、欢迎语和性格。常驻对话每轮读取一次人设，模型调用前组合风格和固定行为规则，不重建会话。实时通话在发起时读取，看图按请求读取，后台诊断只用巡检口吻。修改人设不改变工具、成员隔离或操作审批。可用 `node --test "web/persona*.test.mjs" web/thinking-mode.test.mjs web/resident-butler.test.mjs web/aliyun-voice.test.mjs web/aliyun-vision.test.mjs` 验证。
+
 接手工作时，**严禁破坏以下红线**：
 
 1. **静态安全内核不可自我修改**：HA 凭据、模型 API Key、设备写操作护栏、日志脱敏和预算熔断必须留在受保护的静态代码中，绝不暴露给插件或模型。
