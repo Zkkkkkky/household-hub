@@ -1,5 +1,6 @@
 """Set up a selected Ecovacs robot through the official Open Platform."""
 
+from dataclasses import dataclass
 from datetime import timedelta
 import logging
 
@@ -16,7 +17,17 @@ from .const import CONF_ACCESS_KEY, CONF_MODEL, CONF_NICKNAME, HOUSEHOLD_PROXY
 _LOGGER = logging.getLogger(__name__)
 _PLATFORMS = (Platform.VACUUM,)
 
-type EcovacsEntry = ConfigEntry[DataUpdateCoordinator[RobotState]]
+
+@dataclass(frozen=True)
+class EcovacsRuntime:
+    """Share the authenticated client and selected target with the vacuum entity."""
+
+    api: EcovacsApi
+    robot: Robot
+    coordinator: DataUpdateCoordinator[RobotState]
+
+
+type EcovacsEntry = ConfigEntry[EcovacsRuntime]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: EcovacsEntry) -> bool:
@@ -57,7 +68,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: EcovacsEntry) -> bool:
         always_update=False,
     )
     await coordinator.async_config_entry_first_refresh()
-    entry.runtime_data = coordinator
+    entry.runtime_data = EcovacsRuntime(api, robot, coordinator)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     return True
 

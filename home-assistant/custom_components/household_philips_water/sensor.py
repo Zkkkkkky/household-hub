@@ -17,6 +17,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
 
 from .const import DOMAIN
+from .preset import temperature_choices, volume_choices
 
 if TYPE_CHECKING:
     from . import PhilipsWaterEntry
@@ -140,8 +141,22 @@ class PhilipsWaterReportedSensor(PhilipsWaterSensor):
         return reading.value
 
     @property
-    def extra_state_attributes(self) -> dict[str, bool | str]:
+    def extra_state_attributes(self) -> dict[str, bool | str | list[int] | list[str]]:
+        """Expose only model-supplied choices accepted by the preset service."""
+        attrs: dict[str, bool | str | list[int] | list[str]] = {"device_measurement": True}
         reading = self._reading
-        if reading is not None and reading.reported_at is not None:
-            return {"device_measurement": True, "device_reported_at": reading.reported_at}
-        return {"device_measurement": True}
+        if reading is None:
+            return attrs
+        if reading.reported_at is not None:
+            attrs["device_reported_at"] = reading.reported_at
+        if self.entity_description.key == "preset_temperature":
+            degrees, modes = temperature_choices(reading.choices)
+            if degrees:
+                attrs["available_temperature_c"] = degrees
+            if modes:
+                attrs["available_temperature_modes"] = modes
+        elif self.entity_description.key == "preset_volume":
+            volumes = volume_choices(reading.choices)
+            if volumes:
+                attrs["available_volume_ml"] = volumes
+        return attrs

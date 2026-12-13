@@ -1,3 +1,6 @@
+import { createRobotVideo, jpegFrames } from './robot-video.js'
+import { createVoice } from './voice.js'
+
 const byId = (id) => document.getElementById(id)
 const deviceGroups = byId('device-groups')
 const deviceError = byId('device-error')
@@ -9,17 +12,63 @@ const connectionLabel = byId('connection-label')
 const signIn = byId('sign-in')
 const signOut = byId('sign-out')
 const detailDialog = byId('device-dialog')
+const detailRefresh = byId('detail-refresh')
+const detailEntities = byId('detail-entities')
+const controlDrafts = new Map()
+const controlFeedback = new Map()
+const submittingEntities = new Set()
+const decidingActions = new Set()
 const homeCamera = cameraControls('home-camera')
 const detailCamera = cameraControls('camera')
+const robotVideo = createRobotVideo(byId, () => {
+    if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
+    stopCamera(cameraFeed?.view)
+}, refreshAfterControl)
 const thread = byId('thread')
 const agentWelcome = byId('agent-welcome')
 const agentNotice = byId('agent-notice')
 const thinkingMode = byId('thinking-mode')
 const messageInput = byId('message')
+const voice = createVoice({
+    byId, jsonRequest, renderSession,
+    onExpired: () => clearConnection('授权已失效，请重新连接。'),
+})
+let omni
+const callMessages = new Map()
 const sendButton = byId('send-message')
-const samplePrompt = byId('sample-prompt')
+const prompts = agentWelcome.querySelectorAll('.prompt')
+const toolsToggle = byId('tools-toggle')
+const patrolBox = byId('patrol-box')
+const patrolSummary = byId('patrol-summary')
+const patrolList = byId('patrol-list')
+const pluginBox = byId('plugin-box')
+const pluginSummary = byId('plugin-summary')
+const pluginList = byId('plugin-list')
+const pendingBox = byId('pending-box')
+const pendingSummary = byId('pending-summary')
+const pendingList = byId('pending-list')
+const scheduleBox = byId('schedule-box')
+const scheduleSummary = byId('schedule-summary')
+const scheduleList = byId('schedule-list')
+const skillBox = byId('skill-box')
+const skillSummary = byId('skill-summary')
+const skillList = byId('skill-list')
+const reminderToast = byId('reminder-toast')
+const reminderToastTitle = byId('reminder-toast-title')
+const reminderToastBody = byId('reminder-toast-body')
+const reminderToastClose = byId('reminder-toast-close')
 const workspace = document.querySelector('.workspace')
+const workbench = document.querySelector('.workbench')
+const capabilityPanel = byId('capabilities')
+let capabilities
+const memoryPanel = byId('memory')
+let memoryCenter
+let proactive
+let historyRevision = 0
+const accountEvents = typeof BroadcastChannel === 'function' ? new BroadcastChannel('household-login') : null
 const singlePanelLayout = window.matchMedia('(max-width: 900px)')
+const deviceBoard = byId('devices')
+const deviceTools = document.querySelector('.device-tools')
 
 const state = {
     session: null,
@@ -27,6 +76,7 @@ const state = {
     snapshot: null,
     deviceError: '',
     refreshing: false,
+    refreshQueued: false,
     sending: false,
     signingOut: false,
     detailId: null,
@@ -35,6 +85,14 @@ const state = {
 }
 let cameraFeed = null
 let homeCameraAutoplay = true
+let eventSource = null
+let patrolEvents = []
+let pluginRecords = []
+let pendingActions = []
+let scheduleRecords = []
+let skillRecords = []
+let toastTimer = null
+let followThread = true
 
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const calendar = new Intl.DateTimeFormat('zh-CN', {
@@ -49,6 +107,8 @@ const values = new Map([
     ['paused', '已暂停'], ['standby', '待机'], ['drying', '除湿'], ['heating', '加热'],
     ['cooling', '制冷'], ['auto', '自动'], ['dry', '除湿模式'], ['heat', '制热模式'],
     ['cool', '制冷模式'], ['open', '打开'], ['closed', '关闭'],
+    ['cleaning', '清扫中'], ['returning', '回充中'], ['docked', '已停靠'],
+    ['error', '故障'], ['opening', '打开中'], ['closing', '关闭中'],
 ])
 const deviceTypes = new Map([
     ['humidifier', { label: '湿', priority: 1 }], ['climate', { label: '温', priority: 2 }],
@@ -58,6 +118,33 @@ const deviceTypes = new Map([
     ['switch', { label: '开', priority: 9 }], ['sensor', { label: '测', priority: 10 }],
     ['binary_sensor', { label: '测', priority: 11 }], ['device_tracker', { label: '网', priority: 12 }],
 ])
+const deviceIcons = {
+    humidifier: 'M12 3c-2 3-7 8-7 12a7 7 0 0 0 14 0c0-4-5-9-7-12ZM9 15a3 3 0 0 0 3 3',
+    water: 'M5 3h14v18H5zM5 9h14m-7 0v3m-3 3 1 3h4l1-3M9 6h1',
+    climate: 'M4 4h16a2 2 0 0 1 2 2v7H2V6a2 2 0 0 1 2-2ZM6 10h12M8 16l-2 3m6-3v4m4-4 2 3',
+    media_player: 'M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM8 20h8m-4-3v3',
+    light: 'M9 17c0-3-4-4-4-8a7 7 0 0 1 14 0c0 4-4 5-4 8ZM10 21h4M9 9a3 3 0 0 1 3-3',
+    fan: 'M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM10 10C4 1 17-1 14 6l-1 4m1 1c10-4 9 9 3 5l-3-3m-3 1c-1 11-12 4-5 1l4-2',
+    cover: 'M3 4h18M5 5v15h4l-1-7c2-2 3-5 3-8m8 0v15h-4l1-7c-2-2-3-5-3-8M5 13h3m8 0h3',
+    camera: 'M4 6h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Zm12 4 6-3v10l-6-3',
+    vacuum: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-7-3a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm-9 6q7 5 14 0',
+    switch: 'M7 5a9 9 0 1 0 10 0m-5-3v9',
+    sensor: 'M2 12h5l3-8 4 16 3-8h5',
+    binary_sensor: 'M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8m-4-4h.01',
+    device_tracker: 'M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-4 8 0m-4 4h.01',
+    home: 'M3 10 12 3l9 7v10h-6v-6H9v6H3Z',
+}
+
+function lineIcon(pathData) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('class', 'line-icon')
+    svg.setAttribute('viewBox', '0 0 24 24')
+    const path = document.createElementNS(svg.namespaceURI, 'path')
+    path.setAttribute('d', pathData)
+    svg.append(path)
+    return svg
+}
+
 const visibleAttributes = [
     ['current_humidity', '当前湿度', '%'], ['humidity', '目标湿度', '%'],
     ['current_temperature', '当前温度', '°C'], ['temperature', '目标温度', '°C'],
@@ -92,6 +179,11 @@ function formattedValue(value, unit) {
     return unit === '%' ? `${raw}%` : `${raw} ${unit}`
 }
 
+function formattedState(entity) {
+    if (entity.domain === 'vacuum' && entity.state === 'docked' && entity.attributes?.charging === true) return '充电中'
+    return formattedValue(entity.state, entity.unit)
+}
+
 function showNotice(node, message) {
     node.hidden = !message
     node.textContent = message || ''
@@ -123,7 +215,7 @@ async function requestChat(message, thinking, onReasoning) {
     const response = await request('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: thinking ? 'application/x-ndjson' : 'application/json' },
-        body: JSON.stringify({ message, thinking }),
+        body: JSON.stringify({ message, thinking, sessionStamp: state.session?.sessionStamp }),
     })
     if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/x-ndjson')) {
         return jsonResponse(response)
@@ -162,19 +254,20 @@ async function requestChat(message, thinking, onReasoning) {
 function renderSession() {
     const authenticated = Boolean(state.session?.authenticated)
     connectionLabel.classList.toggle('connected', authenticated)
-    if (authenticated) {
-        connectionLabel.textContent = 'Home Assistant 已连接'
-    } else if (state.sessionError) {
+    if (!authenticated && state.sessionError) {
         connectionLabel.textContent = state.sessionError
+    } else if (state.session) {
+        connectionLabel.replaceChildren(element('span', null, 'Home Assistant'), authenticated ? '已连接' : '未连接')
     } else {
-        connectionLabel.textContent = state.session ? 'Home Assistant 未连接' : '正在检查连接'
+        connectionLabel.textContent = '正在检查连接'
     }
     signIn.hidden = authenticated || !state.session
     signOut.hidden = !authenticated
     signOut.disabled = state.signingOut
     byId('device-toolbar').hidden = !authenticated
     refreshButton.disabled = !authenticated || state.refreshing
-    refreshButton.textContent = state.refreshing ? '刷新中…' : '刷新设备'
+    detailRefresh.disabled = refreshButton.disabled
+    byId('refresh-label').textContent = state.refreshing ? '刷新中…' : '刷新设备'
     deviceSearch.disabled = !authenticated || !state.snapshot
 
     const configured = state.session?.agentConfigured
@@ -183,27 +276,40 @@ function renderSession() {
     if (state.session) {
         if (!authenticated) {
             agentStatus = '等待设备授权'
-            notice = '连接 Home Assistant 后可查询家里的设备。'
+            notice = state.sessionError || '连接 Home Assistant 后可查询家里的设备。'
         } else if (!configured) {
             agentStatus = '模型未配置'
             notice = '在本机服务配置 Agent 模型后即可对话。配置方法见项目 README。'
         } else {
             agentStatus = state.session.agentModel || 'Agent 已就绪'
-            notice = '排障时，设备状态、相关日志摘要和厂商错误码会发送给已配置的模型。'
+            notice = '对话和相关记忆会发送给已配置的模型。排障时还会发送设备状态、日志摘要和厂商错误码。'
         }
     } else if (state.sessionError) {
         agentStatus = '服务不可用'
     }
+    if (omni?.active) agentStatus = 'Qwen Omni Realtime'
+    else if (authenticated && !configured && state.session.omniConfigured) {
+        agentStatus = '实时通话已就绪'
+        notice = '实时通话可直接控制设备。文字对话需要配置 Agent 模型。'
+    }
     byId('agent-status').textContent = agentStatus
     showNotice(agentNotice, notice)
 
-    const canChooseMode = authenticated && configured && !state.signingOut
+    omni?.render({
+        enabled: authenticated && !state.signingOut && !state.sending && !voice.busy,
+        configured: state.session?.omniConfigured,
+        voiceMemory: state.session?.voiceMemory,
+        sessionStamp: state.session?.sessionStamp,
+    })
+    const canChooseMode = authenticated && configured && !state.signingOut && !omni?.active
     thinkingMode.disabled = !canChooseMode
-    const canChat = canChooseMode && !state.sending
-    samplePrompt.disabled = !canChat
+    const canChat = canChooseMode
+    voice.render(canChat, state.session?.voiceConfigured)
+    for (const prompt of prompts) prompt.disabled = !canChat || state.sending || voice.busy
     messageInput.disabled = !canChat
-    sendButton.disabled = !canChat
-    sendButton.textContent = state.sending ? '查询中…' : '发送'
+    sendButton.disabled = !canChat || voice.busy
+    sendButton.textContent = state.sending ? '插话' : '发送'
+    messageInput.placeholder = state.sending ? '管家正在处理，可直接输入插话纠偏…' : '问问家里的设备状态…'
 }
 
 function emptyDevices(title, message) {
@@ -213,6 +319,12 @@ function emptyDevices(title, message) {
     icon.append(element('span', 'icon-grid'))
     empty.append(icon, element('h2', null, title))
     if (message) empty.append(element('p', null, message))
+    if (!signIn.hidden) {
+        icon.append(document.querySelector('.overview .home-schematic').cloneNode(true))
+        const connect = element('a', 'button button-primary mobile-connect', signIn.textContent)
+        connect.href = signIn.href
+        empty.append(connect)
+    }
     deviceGroups.replaceChildren(empty)
 }
 
@@ -237,11 +349,18 @@ function primaryEntity(device) {
     }, null)
 }
 
+function entityReading(entity, label = labelOf(entity), reported = null) {
+    return [label, formattedState(entity), reported, entity]
+}
+
 function quickReadings(device, primary) {
     if (!primary) return [['实体状态', '暂无状态']]
     const readings = []
     if (primary.domain !== 'sensor' && primary.domain !== 'binary_sensor') {
-        readings.push(['状态', formattedValue(primary.state, primary.unit)])
+        readings.push(entityReading(primary, '状态'))
+    }
+    if (primary.domain === 'vacuum' && isAvailable(primary) && primary.attributes?.battery_level != null) {
+        readings.push(['电量', formattedValue(primary.attributes.battery_level, '%')])
     }
     if (isAvailable(primary) && primary.attributes?.current_humidity != null) {
         readings.push(['当前湿度', formattedValue(primary.attributes.current_humidity, '%')])
@@ -249,16 +368,16 @@ function quickReadings(device, primary) {
     const seen = new Set([primary.id])
     const temperature = device.entities.find((entity) => /^(°C|°F|℃|℉)$/.test(entity.unit))
     if (temperature && temperature !== primary) {
-        readings.push(['温度', formattedValue(temperature.state, temperature.unit)])
+        readings.push(entityReading(temperature, '温度'))
         seen.add(temperature.id)
     }
     const availableSensors = device.entities.filter((entity) => entity.domain === 'sensor' && isAvailable(entity))
     for (const sensor of availableSensors) {
         if (readings.length >= 3) break
         if (sensor !== primary && seen.has(sensor.id)) continue
-        readings.push([labelOf(sensor), formattedValue(sensor.state, sensor.unit)])
+        readings.push(entityReading(sensor))
     }
-    if (!readings.length) readings.push([labelOf(primary), formattedValue(primary.state, primary.unit)])
+    if (!readings.length) readings.push(entityReading(primary))
     return readings
 }
 
@@ -275,33 +394,49 @@ function createCard(device) {
     }
     const name = element('span', 'card-name', device.name)
     name.id = `card-name-${device.id}`
-    const label = element('span')
+    const label = element('span', 'card-title')
     label.append(name)
     const metadata = deviceMetadata(device)
     if (metadata) label.append(element('span', 'card-subtitle', metadata))
     const glyph = element('span', 'device-glyph', device.philipsWater ? '水' : deviceTypes.get(primary?.domain)?.label || '家')
     glyph.setAttribute('aria-hidden', 'true')
     glyph.dataset.kind = device.philipsWater ? 'water' : primary?.domain ?? ''
+    glyph.append(lineIcon(deviceIcons[glyph.dataset.kind] || deviceIcons.home))
     const header = element('span', 'card-header')
     const arrow = element('span', 'card-arrow')
     arrow.setAttribute('aria-hidden', 'true')
     header.append(glyph, label, arrow)
     const waterSensors = device.philipsWater ? device.entities.filter((entity) => entity.domain === 'sensor') : []
     const hasDeviceMeasurements = waterSensors.some((entity) => entity.deviceMeasurement)
-    const readings = waterSensors.length ? waterSensors.map((entity) => [
-        labelOf(entity), formattedValue(entity.state, entity.unit),
+    const readings = waterSensors.length ? waterSensors.map((entity) => entityReading(
+        entity, labelOf(entity),
         entity.deviceMeasurement ? formatTime(entity.reportedAt, reportCalendar) || '上报时间未知' : null,
-    ]) : quickReadings(device, primary).slice(0, 3)
+    )) : quickReadings(device, primary).slice(0, 3)
     const metrics = element('span', waterSensors.length ? 'card-readings water-readings' : 'card-readings')
-    for (const [name, value, reported] of readings) {
+    const measurements = element('span', 'card-measurements')
+    for (const [name, value, reported, entity] of readings) {
         const reading = element('span', 'card-reading')
+        if (entity && !isAvailable(entity)) reading.classList.add('unavailable')
+        else if (['on', 'cool', 'heat', 'dry', 'cleaning', 'playing'].includes(entity?.state)) reading.classList.add('active')
         reading.append(element('span', 'reading-label', name), element('span', null, value))
         if (reported) reading.append(element('span', 'reading-time', reported))
-        metrics.append(reading)
+        if (waterSensors.length) {
+            metrics.append(reading)
+        } else if (entity && entity === primary && !['sensor', 'binary_sensor'].includes(entity.domain)) {
+            reading.classList.add('card-state')
+            metrics.append(reading)
+        } else {
+            measurements.append(reading)
+        }
     }
+    if (measurements.childElementCount) metrics.append(measurements)
     const detail = hasLiveView ? '查看实时画面' : hasDeviceMeasurements
         ? '时间为设备最后上报' : `${device.entities.length} 个实体`
     const footer = element('span', 'device-detail-meta', detail)
+    if (hasDeviceMeasurements || hasLiveView) footer.classList.add('card-note')
+    if (!hasLiveView && device.entities.some((entity) => entity.controls?.length)) {
+        footer.append(element('span', 'control-badge', '可控制'))
+    }
     footer.id = `card-detail-${device.id}`
     metrics.id = `card-readings-${device.id}`
     button.setAttribute('aria-labelledby', name.id)
@@ -413,10 +548,15 @@ function stopCamera(view, message = '') {
         const feed = cameraFeed
         cameraFeed = null
         window.clearTimeout(feed.timeout)
-        feed.hls?.destroy()
-        feed.video.pause()
-        feed.video.removeAttribute('src')
-        feed.video.load()
+        if (feed.canvas) {
+            feed.controller.abort()
+            feed.canvas.width = feed.canvas.height = 0
+        } else {
+            feed.hls?.destroy()
+            feed.video.pause()
+            feed.video.removeAttribute('src')
+            feed.video.load()
+        }
     }
     view.frame.replaceChildren()
     if (message) setCameraState(view, 'error', '重试', message)
@@ -433,11 +573,20 @@ function startVideo(feed) {
     })
 }
 
-async function playCamera(view) {
-    const entityId = view.profiles.value
-    if (!entityId) return
-    stopCamera(cameraFeed?.view)
+const cameraFormatError = '无法解码当前视频源，请切换视频源或使用其他浏览器。'
+const cameraNetworkError = '摄像头视频连接已中断，请检查网络后重试。'
 
+function cameraLoadError(data) {
+    const code = data.response?.code ?? data.networkDetails?.status
+    if (code === 401) return '登录已过期，请重新连接 Home Assistant。'
+    if (code === 403) return '当前账号或访问地址无权播放摄像头视频。'
+    if (code === 404) return '当前视频源不可用，请刷新设备或切换视频源。'
+    if (code >= 500 && code < 600) return 'Home Assistant 未能提供视频，请检查摄像头连接。'
+    if (data.details?.endsWith('TimeOut')) return '获取摄像头视频超时，请检查网络后重试。'
+    return cameraNetworkError
+}
+
+function mountCameraPlayer(view, deadline = Date.now() + 36_000) {
     const video = element('video')
     video.controls = true
     video.playsInline = true
@@ -445,16 +594,14 @@ async function playCamera(view) {
     video.defaultMuted = true
     video.muted = true
     video.setAttribute('aria-label', '摄像头实时画面')
-    const feed = { view, video, hls: null, timeout: null, needsTap: false }
-    function playbackFailed(message = '暂时无法播放，请重试。') {
-        if (cameraFeed === feed) stopCamera(view, message)
-    }
+    const feed = { view, video, deadline, hls: null, timeout: null, needsTap: false }
     video.addEventListener('canplay', () => {
         if (cameraFeed === feed && video.paused) startVideo(feed)
     }, { once: true })
     video.addEventListener('playing', () => {
         if (cameraFeed !== feed) return
         window.clearTimeout(feed.timeout)
+        feed.deadline = undefined
         feed.needsTap = false
         setCameraState(view, 'playing', '停止')
     })
@@ -464,47 +611,136 @@ async function playCamera(view) {
         setCameraState(view, 'paused', '继续播放')
     })
     video.addEventListener('error', () => {
-        if (!feed.hls) playbackFailed()
+        if (cameraFeed !== feed || feed.hls) return
+        stopCamera(view, video.error?.code === 2 ? cameraNetworkError : cameraFormatError)
     })
     feed.timeout = window.setTimeout(() => {
         if (cameraFeed === feed) stopCamera(view, '连接摄像头超时')
-    }, 25_000)
+    }, Math.max(0, deadline - Date.now()))
     cameraFeed = feed
     setCameraState(view, 'loading', '取消', '正在连接摄像头…')
     view.frame.replaceChildren(video)
+    return feed
+}
 
-    const source = `/api/cameras/${encodeURIComponent(entityId)}/stream/master_playlist.m3u8`
-    if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = source
+async function playCompatibleCamera(view, entityId) {
+    const canvas = element('canvas')
+    const context = canvas.getContext('2d')
+    if (!context || typeof createImageBitmap !== 'function') {
+        stopCamera(view, '当前浏览器不支持兼容播放，请切换原画或更新浏览器。')
         return
     }
+    canvas.setAttribute('aria-label', '摄像头实时画面（兼容模式，无声音）')
+    const feed = { view, canvas, controller: new AbortController(), timeout: null }
+    function watchFrames(first) {
+        window.clearTimeout(feed.timeout)
+        feed.timeout = window.setTimeout(() => {
+            if (cameraFeed === feed) stopCamera(view, first ? '连接摄像头超时' : '画面更新超时，请重试。')
+        }, first ? 36_000 : 15_000)
+    }
+    cameraFeed = feed
+    setCameraState(view, 'loading', '取消', '正在连接摄像头（兼容模式，无声音）…')
+    view.frame.replaceChildren(canvas)
+    watchFrames(true)
+    try {
+        const response = await fetch(`/api/cameras/${encodeURIComponent(entityId)}/stream/live.mjpeg`, {
+            method: 'GET', mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
+            cache: 'no-store', signal: feed.controller.signal,
+        })
+        if (cameraFeed !== feed) return
+        if (response.status !== 200) {
+            stopCamera(view, cameraLoadError({ response: { code: response.status } }))
+            return
+        }
+        if (!response.body || !/^multipart\/x-mixed-replace;\s*boundary="?frame"?$/i.test(response.headers.get('content-type'))) {
+            stopCamera(view, '未收到兼容视频流，请刷新页面。')
+            return
+        }
+        for await (const jpeg of jpegFrames(response.body)) {
+            if (cameraFeed !== feed) return
+            const frame = await createImageBitmap(jpeg)
+            try {
+                if (cameraFeed !== feed) return
+                if (canvas.width !== frame.width || canvas.height !== frame.height) {
+                    canvas.width = frame.width
+                    canvas.height = frame.height
+                }
+                context.drawImage(frame, 0, 0)
+                if (view.live.hidden) setCameraState(view, 'playing', '停止')
+                watchFrames(false)
+            } finally {
+                frame.close()
+            }
+        }
+        if (cameraFeed === feed) stopCamera(view, '视频流已结束，请重试。')
+    } catch {
+        if (cameraFeed === feed) stopCamera(view, '兼容视频中断，请重试或切换视频源。')
+    }
+}
+
+async function playCamera(view) {
+    const selection = view.profiles.value
+    const compatible = selection.startsWith('mjpeg:')
+    const entityId = compatible ? selection.slice(6) : selection
+    if (!/^camera\.[a-z0-9_]+$/.test(entityId)) return
+    robotVideo.stop()
+    stopCamera(cameraFeed?.view)
+    if (compatible) return playCompatibleCamera(view, entityId)
+    const feed = mountCameraPlayer(view)
+    const source = `/api/cameras/${encodeURIComponent(entityId)}/stream/master_playlist.m3u8`
+
+    function playNative(message = cameraFormatError) {
+        if (cameraFeed !== feed) return
+        if (!feed.video.canPlayType('application/vnd.apple.mpegurl')) return stopCamera(view, message)
+        // A fresh element keeps late MSE events out of native playback. Both
+        // attempts use the same selected source and share the startup deadline.
+        if (feed.hls) {
+            stopCamera(view)
+            mountCameraPlayer(view, feed.deadline).video.src = source
+        } else {
+            feed.video.src = source
+        }
+    }
+
+    // Some Android browsers return "maybe" for HLS but fail on fMP4 segments.
+    // Prefer MSE and keep native HLS for browsers without it.
     try {
         const { default: Hls } = await import('/vendor/hls.js')
         if (cameraFeed !== feed) return
-        if (Hls.isSupported()) {
-            let recovered = false
-            const hls = new Hls({ enableWorker: false, lowLatencyMode: false })
-            feed.hls = hls
-            hls.on(Hls.Events.ERROR, (_event, data) => {
-                if (!data.fatal || cameraFeed !== feed) return
-                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
-                    recovered = true
+        if (!Hls.isSupported()) return playNative('当前浏览器不支持实时视频，请使用其他浏览器。')
+        const policy = () => ({
+            default: { maxTimeToFirstByteMs: 35_000, maxLoadTimeMs: 35_000, timeoutRetry: null, errorRetry: null },
+        })
+        const hls = new Hls({
+            enableWorker: false, lowLatencyMode: false,
+            manifestLoadPolicy: policy(), playlistLoadPolicy: policy(), fragLoadPolicy: policy(),
+        })
+        feed.hls = hls
+        let recovered = false
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (cameraFeed !== feed || !data.fatal) return
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) return stopCamera(view, cameraLoadError(data))
+            // Reattaching the same decoder cannot add support for a missing codec.
+            if (data.details === 'manifestIncompatibleCodecsError' || data.details === 'bufferIncompatibleCodecsError') {
+                return playNative()
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
+                recovered = true
+                try {
                     hls.recoverMediaError()
                     return
+                } catch {
+                    return playNative()
                 }
-                playbackFailed(data.type === Hls.ErrorTypes.NETWORK_ERROR
-                    ? '摄像头视频连接已中断，请重试。' : '暂时无法播放，请重试。')
-            })
-            hls.loadSource(source)
-            hls.attachMedia(video)
-            return
-        }
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR || data.type === Hls.ErrorTypes.MUX_ERROR) return playNative()
+            stopCamera(view, '视频播放器出错，请刷新页面。')
+        })
+        hls.attachMedia(feed.video)
+        if (cameraFeed === feed) hls.loadSource(source)
     } catch {
-        if (cameraFeed !== feed) return
-        feed.hls?.destroy()
-        feed.hls = null
+        playNative('未能加载视频播放器，请刷新页面。')
     }
-    playbackFailed('当前浏览器暂时无法播放实时画面。')
 }
 
 function cameraProfileLabel(camera) {
@@ -516,26 +752,34 @@ function cameraProfileLabel(camera) {
 function renderCameraView(view, device) {
     const cameras = device?.entities.filter((entity) => entity.domain === 'camera') ?? []
     const available = cameras.filter((camera) => camera.state !== 'off' && isAvailable(camera))
+    const profiles = available.flatMap(camera => {
+        const label = cameraProfileLabel(camera)
+        if (camera.compatibleVideo !== true) return [{ id: camera.id, label }]
+        return [
+            { id: 'mjpeg:' + camera.id, label: label + ' · 兼容' },
+            { id: camera.id, label: label + ' · 原画' },
+        ]
+    })
     const selected = view.profiles.value
     const wasAvailable = !view.toggle.disabled
     view.section.hidden = cameras.length === 0
     view.deviceId = device?.id ?? null
 
-    const keepSelection = available.some((camera) => camera.id === selected)
+    const keepSelection = profiles.some(profile => profile.id === selected)
     if (!keepSelection && cameraFeed?.view === view) stopCamera(view)
-    if (view.profiles.options.length !== available.length || available.some((camera, index) => {
+    if (view.profiles.options.length !== profiles.length || profiles.some((profile, index) => {
         const option = view.profiles.options[index]
-        return option.value !== camera.id || option.textContent !== cameraProfileLabel(camera)
+        return option.value !== profile.id || option.textContent !== profile.label
     })) {
-        view.profiles.replaceChildren(...available.map((camera) => {
-            const option = element('option', null, cameraProfileLabel(camera))
-            option.value = camera.id
+        view.profiles.replaceChildren(...profiles.map((profile) => {
+            const option = element('option', null, profile.label)
+            option.value = profile.id
             return option
         }))
         if (keepSelection) view.profiles.value = selected
     }
 
-    view.profile.hidden = available.length < 2
+    view.profile.hidden = profiles.length < 2
     view.toggle.disabled = available.length === 0
     if (view.toggle.disabled || !wasAvailable) {
         stopCamera(view)
@@ -543,7 +787,7 @@ function renderCameraView(view, device) {
 }
 
 function autoplayHomeCamera() {
-    if (!homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || cameraFeed ||
+    if (!homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || cameraFeed || robotVideo.active ||
         !homeCamera.profiles.value || workspace.dataset.page !== 'devices') return
     homeCameraAutoplay = false
     void playCamera(homeCamera)
@@ -557,25 +801,226 @@ function renderHomeCamera(devices) {
     autoplayHomeCamera()
 }
 
+function controlResult(result) {
+    const fallback = {
+        updated: '已读取到更新后的状态。',
+        already_set: '当前已是目标状态。',
+        submitted: '指令已提交，暂未确认状态变化。请稍后刷新。',
+        pending_confirmation: '请在「待确认操作」中审批。',
+        unconfirmed: '暂时无法确认执行结果，请刷新核对。',
+        failed: '操作失败，请检查设备状态和控制权限。',
+    }
+    const observed = result?.observed
+    const readings = []
+    if (Number.isFinite(observed?.humidity)) readings.push(`目标湿度 ${observed.humidity}%`)
+    if (Number.isFinite(observed?.observedTemperatureC)) readings.push(`预设水温 ${observed.observedTemperatureC} °C`)
+    else if (observed?.observedTemperatureMode === 'ambient') readings.push('常温')
+    else if (observed?.observedTemperatureMode === 'ice') readings.push('冰水')
+    if (Number.isFinite(observed?.observedVolumeMl)) readings.push(`预设水量 ${observed.observedVolumeMl} mL`)
+    const message = result?.error || result?.message || fallback[result?.status] || fallback.unconfirmed
+    const detail = readings.length ? `回读到${readings.join('、')}。` : ''
+    return {
+        message: detail && result?.status === 'updated' ? detail : [message, detail].filter(Boolean).join(' '),
+        error: result?.status === 'failed' || Boolean(result?.error),
+        uncertain: !['updated', 'already_set', 'failed'].includes(result?.status),
+    }
+}
+
+function refreshAfterControl() {
+    if (state.refreshing) state.refreshQueued = true
+    else void loadDevices()
+}
+
+function syncControlStatus() {
+    for (const group of detailEntities.querySelectorAll('.entity-controls')) {
+        const id = group.dataset.entity
+        const pending = pendingActions.filter((item) => item.status === 'pending' &&
+            item.actions?.length === 1 && item.actions[0].entityId === id &&
+            (!item.actions[0].deviceId || item.actions[0].deviceId === state.detailId))
+        const busy = submittingEntities.has(id)
+        group.querySelector('fieldset').disabled = busy || pending.length > 0
+        const status = group.querySelector('.control-status')
+        const feedback = controlFeedback.get(id)
+        status.classList.toggle('notice-error', Boolean(feedback?.error))
+        status.classList.toggle('unconfirmed', Boolean(feedback?.uncertain))
+        showNotice(status, busy ? '正在提交…' : feedback?.message)
+        group.querySelector('.control-pending').replaceChildren(...pending.map(pendingCard))
+    }
+}
+
+async function submitControl(entityId, control, value, draftKey) {
+    if (submittingEntities.has(entityId) || !state.session?.authenticated || state.signingOut) return
+    const generation = state.generation
+    const params = control.field ? { [control.field]: value } : {}
+    submittingEntities.add(entityId)
+    controlFeedback.delete(entityId)
+    syncControlStatus()
+    try {
+        const data = await jsonRequest('/api/devices/control', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: state.detailId, entityId, action: control.action, params }),
+        })
+        if (generation !== state.generation) return
+        controlDrafts.delete(draftKey)
+        if (data?.status === 'pending_confirmation' && data.action?.id) {
+            pendingActions = [data.action, ...pendingActions.filter((item) => item.id !== data.action.id)]
+            renderPendingActions()
+            if (detailDialog.open && state.detailId === data.action.actions[0]?.deviceId) {
+                const group = [...detailEntities.querySelectorAll('.entity-controls')].find((node) => node.dataset.entity === entityId)
+                group?.querySelector('.control-pending')?.scrollIntoView({ block: 'nearest' })
+            }
+        } else {
+            controlFeedback.set(entityId, controlResult(data))
+            refreshAfterControl()
+        }
+    } catch (error) {
+        if (generation !== state.generation) return
+        if (error.status === 401) return clearConnection('授权已失效，请重新连接。')
+        controlFeedback.set(entityId, error.status ? { message: error.message, error: true } : controlResult())
+        refreshAfterControl()
+    } finally {
+        submittingEntities.delete(entityId)
+        if (generation === state.generation) syncControlStatus()
+    }
+}
+
+function controlSetting(entity, control) {
+    const key = JSON.stringify([entity.id, control.action, control.field])
+    const row = element('div', 'control-setting')
+    const label = element('label')
+    const title = element('span', null, control.label)
+    const field = element(control.options ? 'select' : 'input')
+    const caption = labelOf(entity) === control.label ? `设置${control.label}` : `设置${labelOf(entity)}的${control.label}`
+    const value = controlDrafts.get(key) ?? control.value
+    field.required = true
+    if (control.options) {
+        const placeholder = element('option', null, '请选择')
+        placeholder.value = ''
+        placeholder.disabled = true
+        field.append(placeholder)
+        for (const option of control.options) {
+            const choice = element('option', null, option.label)
+            choice.value = String(option.value)
+            field.append(choice)
+        }
+        field.value = value == null ? '' : String(value)
+    } else {
+        field.type = 'number'
+        field.min = control.min
+        field.max = control.max
+        field.step = control.step ?? 'any'
+        field.value = value ?? ''
+        title.append(element('small', null, `${control.min}–${control.max} ${control.unit || ''}`))
+    }
+    field.addEventListener('input', () => controlDrafts.set(key, field.value))
+    label.append(title, field)
+    const apply = element('button', 'button button-primary', '设置')
+    apply.type = 'button'
+    apply.setAttribute('aria-label', caption)
+    apply.addEventListener('click', () => {
+        if (!field.reportValidity()) return
+        const chosen = control.options ? control.options[field.selectedIndex - 1].value : field.valueAsNumber
+        void submitControl(entity.id, control, chosen, key)
+    })
+    row.append(label, apply)
+    if (!control.options) {
+        const slider = element('input', 'control-slider')
+        slider.type = 'range'
+        slider.setAttribute('aria-label', `${caption}（${control.unit || '数值'}）`)
+        slider.min = field.min
+        slider.max = field.max
+        slider.step = field.step
+        if (field.value !== '') slider.value = field.value
+        slider.addEventListener('input', () => {
+            field.value = slider.value
+            controlDrafts.set(key, field.value)
+        })
+        field.addEventListener('input', () => {
+            if (field.validity.valid) slider.value = field.value
+        })
+        row.append(slider)
+    }
+    return row
+}
+
+function entityControls(entity) {
+    const group = element('div', 'entity-controls')
+    group.dataset.entity = entity.id
+    const fields = element('fieldset', 'control-fields')
+    fields.setAttribute('aria-label', `控制${labelOf(entity)}`)
+    const buttons = element('div', 'control-buttons')
+    for (const control of entity.controls ?? []) {
+        if (control.field) {
+            fields.append(controlSetting(entity, control))
+            continue
+        }
+        const button = element('button', 'button button-secondary', control.label)
+        button.type = 'button'
+        button.disabled = (control.action === 'turn_on' && entity.state === 'on') ||
+            (control.action === 'turn_off' && entity.state === 'off')
+        button.addEventListener('click', () => void submitControl(entity.id, control))
+        buttons.append(button)
+    }
+    if (buttons.childElementCount) fields.prepend(buttons)
+    if (entity.controls?.some((control) => control.confirm)) {
+        fields.append(element('p', 'entity-time', '此操作需要再次确认。'))
+    }
+    const status = element('p', 'control-status')
+    status.setAttribute('role', 'status')
+    group.append(fields, status, element('div', 'control-pending'))
+    return group
+}
+
+function remotePanel(keys) {
+    const panel = element('article', 'entity')
+    panel.append(element('h3', null, '电视遥控器'))
+    const pad = element('div', 'remote-keys')
+    const layout = ['主页', '向上', '菜单', '向左', '确定', '向右', '返回', '向下', '开机', '音量减', '暂停', '音量加', '播放']
+    keys.sort((a, b) => layout.indexOf(a.controls[0].label) - layout.indexOf(b.controls[0].label))
+    for (const key of keys) {
+        const controls = entityControls(key)
+        const button = controls.querySelector('button')
+        const pressedAt = formatTime(key.state, calendar)
+        if (pressedAt) button.title = `上次按键 ${pressedAt}`
+        button.addEventListener('click', () => {
+            for (const other of keys) controlFeedback.delete(other.id)
+            syncControlStatus()
+        })
+        pad.append(controls)
+    }
+    panel.append(pad)
+    return panel
+}
+
 function renderDetails(device) {
     byId('detail-title').textContent = device.name
     byId('detail-room').textContent = roomOf(device)
     showNotice(byId('detail-model'), deviceMetadata(device))
+    showNotice(byId('detail-note'), device.controlNote)
+    showNotice(byId('detail-error'), state.deviceError)
     renderCameraView(detailCamera, device.id === homeCamera.deviceId ? null : device)
-    const entityList = byId('detail-entities')
+    robotVideo.render(device.robotVideo)
     if (!device.entities.length) {
-        entityList.replaceChildren(element('p', null, 'Home Assistant 暂未返回这台设备的实体。'))
+        detailEntities.replaceChildren(element('p', null, 'Home Assistant 暂未返回这台设备的实体。'))
         return
     }
-    const rows = device.entities.map((entity) => {
+    const isRemoteKey = (entity) => entity.domain === 'button' && entity.controls?.length === 1 &&
+        entity.controls[0].action === 'press' && !entity.controls[0].confirm
+    const remoteKeys = device.entities.filter(isRemoteKey)
+    const priority = (entity) => entity.controls?.length ? deviceTypes.get(entity.domain)?.priority ?? 99 : 100
+    const ordered = device.entities.filter((entity) => !isRemoteKey(entity)).sort((a, b) => priority(a) - priority(b))
+    const rows = ordered.map((entity) => {
         const row = element('article', 'entity')
-        const reading = formattedValue(entity.state, entity.unit)
+        const reading = formattedState(entity)
         row.append(element('h3', null, labelOf(entity)), element('p', isAvailable(entity) ? 'entity-reading' : 'entity-reading unavailable', reading))
         const lastReported = formatTime(entity.reportedAt, calendar)
         if (entity.deviceMeasurement) {
             row.append(element('p', 'entity-time', lastReported ? `设备最后上报 ${lastReported}` : '设备最后上报时间未知'))
         } else if (lastReported) {
-            row.append(element('p', 'entity-time', `Home Assistant 报告于 ${lastReported}`))
+            const time = element('p', 'entity-time')
+            time.append(element('span', 'report-source', 'Home Assistant '), `报告于 ${lastReported}`)
+            row.append(time)
         }
         const details = element('dl', 'entity-details')
         for (const [key, label, unit] of visibleAttributes) {
@@ -586,9 +1031,17 @@ function renderDetails(device) {
             details.append(item)
         }
         if (details.childElementCount) row.append(details)
+        if (entity.controls?.length || controlFeedback.has(entity.id) || submittingEntities.has(entity.id)) {
+            row.append(entityControls(entity))
+        }
         return row
     })
-    entityList.replaceChildren(...rows)
+    if (remoteKeys.length) {
+        const player = ordered.findIndex((entity) => entity.domain === 'media_player')
+        rows.splice(player + 1, 0, remotePanel(remoteKeys))
+    }
+    detailEntities.replaceChildren(...rows)
+    syncControlStatus()
 }
 
 function openDetails(device) {
@@ -596,17 +1049,42 @@ function openDetails(device) {
     state.detailId = device.id
     renderDetails(device)
     detailDialog.showModal()
+    detailDialog.scrollTop = 0
 }
 
 function clearConnection(error = '') {
+    omni?.stop()
+    callMessages.clear()
+    voice.stop()
+    byId('voice-auto').setAttribute('aria-pressed', 'false')
     state.generation += 1
     state.session = { authenticated: false, agentConfigured: state.session?.agentConfigured }
     state.sessionError = error
     state.snapshot = null
     state.deviceError = ''
     state.refreshing = false
+    state.refreshQueued = false
+    controlFeedback.clear()
+    controlDrafts.clear()
     state.sending = false
+    robotVideo.render(null)
     stopCamera(cameraFeed?.view)
+    closeEventStream()
+    patrolEvents = []
+    pluginRecords = []
+    pendingActions = []
+    scheduleRecords = []
+    skillRecords = []
+    capabilities?.reset(error)
+    memoryCenter?.reset(error)
+    proactive?.reset()
+    toolsToggle.setAttribute('aria-expanded', 'false')
+    reminderToast.hidden = true
+    renderPatrol()
+    renderPlugins()
+    renderPendingActions()
+    renderSchedules()
+    renderSkills()
     renderHomeCamera([])
     if (detailDialog.open) detailDialog.close()
     if (agentWelcome) thread.replaceChildren(agentWelcome)
@@ -643,33 +1121,64 @@ async function loadDevices() {
             return
         }
         state.deviceError = error.message
+        showNotice(byId('detail-error'), state.deviceError)
     } finally {
         if (generation === state.generation) {
             state.refreshing = false
             renderSession()
             renderDevices()
+            if (state.refreshQueued) {
+                state.refreshQueued = false
+                void loadDevices()
+            }
         }
     }
 }
 
-function appendMessage(role, content) {
+function appendMessage(role, content, author = role === 'user' ? '你' : '家庭管家') {
     agentWelcome.remove()
     const item = element('article', `chat-message ${role}`)
-    const author = role === 'user' ? '你' : '家庭管家'
     item.append(element('p', 'chat-role', author))
     const bubble = element('div', 'chat-content')
     bubble.append(element('p', 'chat-answer', content))
     item.append(bubble)
     thread.append(item)
+    followThread = true
     thread.scrollTop = thread.scrollHeight
     return item
 }
 
 function updateThread(update) {
-    const following = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 32
     update()
-    if (following) thread.scrollTop = thread.scrollHeight
+    if (followThread) thread.scrollTop = thread.scrollHeight
 }
+
+function renderCallTranscript({ id, role, text }) {
+    const key = role + '/' + id
+    updateThread(() => {
+        let item = callMessages.get(key)
+        if (!item) {
+            item = appendMessage(role, '', role === 'user' ? '你 · 通话' : '管家 · 实时通话')
+            callMessages.set(key, item)
+        }
+        item.querySelector('.chat-answer').textContent = text
+    })
+}
+
+function renderCallControlResult(result) {
+    const feedback = controlResult(result)
+    appendMessage(feedback.error ? 'device-operation error' : 'device-operation', feedback.message, '设备操作')
+    if (result.status === 'pending_confirmation') void refreshPendingActions()
+    else refreshAfterControl()
+}
+
+// A hidden tab has no scroll height. Resume following only if the reader was at the end.
+thread.addEventListener('scroll', () => {
+    if (thread.clientHeight) followThread = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 32
+})
+new ResizeObserver(() => {
+    if (followThread && thread.clientHeight) thread.scrollTop = thread.scrollHeight
+}).observe(thread)
 
 function showReasoning(item) {
     const details = element('details', 'chat-reasoning')
@@ -684,9 +1193,10 @@ function showReasoning(item) {
     return { summary, text }
 }
 
-function completeMessage(item, { answer, tools, humidityReport }) {
+function completeMessage(item, { answer, tools, humidityReport, memoryWarning }) {
     const bubble = item.querySelector('.chat-content')
     bubble.querySelector('.chat-answer').textContent = answer
+    if (memoryWarning) bubble.append(element('p', 'notice notice-error', memoryWarning))
     const checks = Array.isArray(humidityReport)
         ? humidityReport.filter((line) => typeof line === 'string' && line.trim())
         : []
@@ -701,19 +1211,521 @@ function completeMessage(item, { answer, tools, humidityReport }) {
     }
     if (Array.isArray(tools) && tools.length) {
         const labels = tools.map((tool) => ({
+            list_home_overview: '全屋总览',
             read_home_device: '设备状态',
             diagnose_home_device: '只读排障',
             set_home_target_humidity: '设置目标湿度',
             set_water_dispenser_preset: '设置饮水机预设',
+            control_home_device: '全屋设备控制',
+            run_home_scene_or_script: '执行场景/脚本',
+            remember_household_fact: '记录家庭偏好',
+            recall_household_memory: '读取家庭记忆',
+            inspect_butler_runtime: '运行时自检',
+            list_project_files: '查看项目文件',
+            read_project_file: '只读源码',
+            read_runtime_logs: '只读运行日志',
+            list_skills: '技能目录',
+            load_skill: '加载技能',
+            create_schedule: '创建定时任务',
+            list_schedules: '查看定时任务',
+            update_schedule: '更新定时任务',
+            delete_schedule: '删除定时任务',
+            propose_plugin: '生成插件草稿',
         })[tool] || tool)
         item.append(element('p', 'chat-tools', `技能调用 · ${labels.join('、')}`))
     }
 }
 
+function closeEventStream() {
+    if (eventSource) {
+        eventSource.close()
+        eventSource = null
+    }
+}
+
+function updateDocumentBadge() {
+    const alerts = patrolEvents.filter((item) => !item.acknowledged).length
+    const drafts = pluginRecords.filter((item) => item.status === 'draft').length
+    const unread = alerts + pendingActions.filter((item) => item.status === 'pending').length
+    document.title = unread > 0 ? `(${unread}) 家庭管家` : '家庭管家'
+    const badge = byId('nav-count')
+    showNotice(badge, unread ? String(unread) : '')
+    badge.setAttribute('aria-label', `${unread} 条提醒或待确认操作`)
+    byId('tools-status').textContent = [alerts && `${alerts} 条未读`, drafts && `${drafts} 个待审核`].filter(Boolean).join(' · ')
+}
+
+function showReminderToast(title, body) {
+    reminderToastTitle.textContent = title
+    reminderToastBody.textContent = body
+    reminderToast.hidden = false
+    if (toastTimer) clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => {
+        reminderToast.hidden = true
+        toastTimer = null
+    }, 15_000)
+}
+
+function renderPatrol() {
+    const active = patrolEvents.filter((item) => !item.acknowledged)
+    patrolBox.hidden = active.length === 0
+    updateDocumentBadge()
+    if (patrolBox.hidden) return
+    patrolSummary.textContent = `巡检与主动提醒（${active.length} 条未读）`
+    patrolList.replaceChildren(...active.map((item) => {
+        const card = element('article', 'resident-item')
+        const kindLabel = item.kind === 'reminder' ? '定时提醒' : '巡检'
+        const head = element('div', 'resident-item-head')
+        head.append(
+            element('p', 'resident-item-title', `[${kindLabel}] ${item.title}`),
+            element('span', 'resident-item-meta', formatTime(item.createdAt, reportCalendar) || ''),
+        )
+        const actions = element('div', 'resident-item-actions')
+        const ackBtn = element('button', 'button button-secondary', '已知悉')
+        ackBtn.type = 'button'
+        ackBtn.addEventListener('click', async () => {
+            ackBtn.disabled = true
+            try {
+                await jsonRequest('/api/patrol/ack', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: item.id }),
+                })
+                item.acknowledged = true
+                renderPatrol()
+            } catch {
+                ackBtn.disabled = false
+            }
+        })
+        actions.append(ackBtn)
+        card.append(head, element('p', 'resident-item-body', item.summary), actions)
+        return card
+    }))
+}
+
+async function runPluginAction(id, action) {
+    const data = await jsonRequest('/api/plugins/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, action }),
+    })
+    pluginRecords = Array.isArray(data?.plugins) ? data.plugins : []
+    renderPlugins()
+}
+
+function renderPlugins() {
+    updateDocumentBadge()
+    pluginBox.hidden = pluginRecords.length === 0
+    if (pluginBox.hidden) return
+    const drafts = pluginRecords.filter((item) => item.status === 'draft').length
+    const enabled = pluginRecords.filter((item) => item.status === 'enabled').length
+    pluginSummary.textContent = drafts
+        ? `扩展插件（${drafts} 个待审核，${enabled} 个已启用）`
+        : `扩展插件（${enabled} 个已启用）`
+    if (drafts > 0) pluginBox.open = true
+    pluginList.replaceChildren(...pluginRecords.map((item) => {
+        const card = element('article', 'resident-item')
+        const statusLabel = { draft: '待审核', enabled: '已启用', disabled: '已停用' }[item.status] || item.status
+        const head = element('div', 'resident-item-head')
+        head.append(
+            element('p', 'resident-item-title', `${item.name}（${item.id}）`),
+            element('span', 'resident-item-meta', `${item.kind} · ${statusLabel}`),
+        )
+        const caps = item.capabilities?.length ? `只读能力：${item.capabilities.join('、')}` : '无额外能力'
+        const meta = element('p', 'resident-item-meta', caps)
+        const desc = element('p', 'resident-item-body', item.description)
+        card.append(head, meta, desc)
+        if (item.meta?.checkOutput) {
+            card.append(element('p', 'resident-item-meta', item.meta.checkOutput))
+        }
+        if (item.meta?.disabledReason) {
+            card.append(element('p', 'resident-item-meta', `停用原因：${item.meta.disabledReason}`))
+        }
+        if (item.status === 'draft' && item.code) {
+            card.append(element('pre', 'resident-item-code', item.code))
+        }
+        const actions = element('div', 'resident-item-actions')
+        const addAction = (label, action, primary = false) => {
+            const btn = element('button', primary ? 'button button-primary' : 'button button-secondary', label)
+            btn.type = 'button'
+            btn.addEventListener('click', async () => {
+                btn.disabled = true
+                try {
+                    await runPluginAction(item.id, action)
+                } catch (error) {
+                    showNotice(agentNotice, error.message)
+                    btn.disabled = false
+                }
+            })
+            actions.append(btn)
+        }
+        if (item.status === 'draft') addAction('批准启用', 'approve', true)
+        if (item.status === 'enabled') addAction('停用', 'disable')
+        if (item.status === 'disabled') addAction('重新启用', 'enable')
+        addAction('删除', 'delete')
+        card.append(actions)
+        return card
+    }))
+}
+
+async function decideAction(item, decision) {
+    if (decidingActions.has(item.id)) return
+    const generation = state.generation
+    decidingActions.add(item.id)
+    renderPendingActions()
+    try {
+        const data = await jsonRequest('/api/actions/decision', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: item.id, decision }),
+        })
+        if (generation !== state.generation) return
+        if (!data?.action) throw new Error('暂未取得操作结果，请刷新核对。')
+        pendingActions = data.pending ?? pendingActions.filter((record) => record.id !== item.id)
+        const results = data.action.result?.results ?? []
+        const messages = item.actions.map((action) => {
+            const result = results.find((entry) => entry.entityId === action.entityId)
+            const feedback = decision === 'reject' ? { message: '已取消操作。' } : controlResult(result)
+            controlFeedback.set(action.entityId, feedback)
+            return `${action.deviceName || action.entityId} · ${feedback.message}`
+        })
+        showReminderToast('操作结果', messages.join('\n'))
+        if (decision === 'approve') refreshAfterControl()
+    } catch (error) {
+        if (generation !== state.generation) return
+        if (error.status === 401) return clearConnection('授权已失效，请重新连接。')
+        showReminderToast('未能确认操作结果', error.message)
+        for (const action of item.actions) controlFeedback.set(action.entityId, { message: error.message, error: true })
+        const latest = await jsonRequest('/api/actions/pending').catch(() => null)
+        if (generation === state.generation && Array.isArray(latest?.pending)) pendingActions = latest.pending
+    } finally {
+        decidingActions.delete(item.id)
+        if (generation === state.generation) renderPendingActions()
+    }
+}
+
+function pendingCard(item) {
+    const card = element('article', 'resident-item')
+    const riskText = { batch: '批量控制', sensitive: '敏感开关', scheduled: '定时确认' }[item.riskLevel] || item.riskLevel
+    const head = element('div', 'resident-item-head')
+    head.append(
+        element('p', 'resident-item-title', item.summary),
+        element('span', 'resident-item-meta', `${riskText} · 截止 ${formatTime(item.expiresAt, clock) || ''}`),
+    )
+    const details = (item.actions || []).map((act) => `${act.room || ''}${act.deviceName || act.entityId} → ${act.domain}.${act.service}`).join('；')
+    const actions = element('div', 'resident-item-actions')
+    for (const [label, decision] of [['批准执行', 'approve'], ['取消', 'reject']]) {
+        const btn = element('button', decision === 'approve' ? 'button button-primary' : 'button button-secondary', label)
+        btn.type = 'button'
+        btn.disabled = decidingActions.has(item.id)
+        btn.addEventListener('click', () => void decideAction(item, decision))
+        actions.append(btn)
+    }
+    card.append(head, element('p', 'resident-item-body', details), actions)
+    return card
+}
+
+async function refreshPendingActions() {
+    const generation = state.generation
+    const latest = await jsonRequest('/api/actions/pending').catch(() => null)
+    if (generation !== state.generation || !Array.isArray(latest?.pending)) return
+    pendingActions = latest.pending
+    renderPendingActions()
+}
+
+function renderPendingActions() {
+    pendingActions = pendingActions.filter((item) => !item.expiresAt || Date.parse(item.expiresAt) > Date.now() || decidingActions.has(item.id))
+    syncControlStatus()
+    const open = pendingActions.filter((item) => item.status === 'pending')
+    if (open.length && pendingBox.hidden) pendingBox.parentElement.scrollTop = 0
+    pendingBox.hidden = open.length === 0
+    updateDocumentBadge()
+    if (pendingBox.hidden) return
+    pendingSummary.textContent = `待确认操作（${open.length} 项待审批）`
+    pendingBox.open = true
+    pendingList.replaceChildren(...open.map(pendingCard))
+}
+
+async function runScheduleAction(id, action) {
+    const data = await jsonRequest('/api/schedules/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, action }),
+    })
+    scheduleRecords = Array.isArray(data?.schedules) ? data.schedules : []
+    renderSchedules()
+}
+
+function renderSchedules() {
+    scheduleBox.hidden = scheduleRecords.length === 0
+    if (scheduleBox.hidden) return
+    const activeCount = scheduleRecords.filter((item) => item.enabled).length
+    scheduleSummary.textContent = `定时任务（${activeCount}/${scheduleRecords.length} 启用中）`
+    scheduleList.replaceChildren(...scheduleRecords.map((item) => {
+        const card = element('article', 'resident-item')
+        const typeLabel = { reminder: '主动提醒', patrol: '定时巡检', action_confirm: '定时确认' }[item.taskType] || item.taskType
+        const head = element('div', 'resident-item-head')
+        head.append(
+            element('p', 'resident-item-title', item.title),
+            element('span', 'resident-item-meta', `${typeLabel} · ${item.enabled ? '启用中' : '已暂停'}`),
+        )
+        const nextText = item.nextRunAt ? `下次：${formatTime(item.nextRunAt, calendar) || item.nextRunAt}` : '无后续计划'
+        const exprText = item.scheduleKind === 'cron' ? `Cron: ${item.scheduleExpr} (${item.timezone})` : `一次性`
+        const bodyText = item.payload?.message || item.payload?.prompt || ''
+        const actions = element('div', 'resident-item-actions')
+        const addBtn = (label, action) => {
+            const btn = element('button', 'button button-secondary', label)
+            btn.type = 'button'
+            btn.addEventListener('click', async () => {
+                btn.disabled = true
+                try {
+                    await runScheduleAction(item.id, action)
+                } catch (error) {
+                    showNotice(agentNotice, error.message)
+                    btn.disabled = false
+                }
+            })
+            actions.append(btn)
+        }
+        addBtn(item.enabled ? '暂停' : '启用', item.enabled ? 'disable' : 'enable')
+        addBtn('立即执行', 'run_now')
+        addBtn('删除', 'delete')
+        card.append(
+            head,
+            element('p', 'resident-item-meta', `${exprText} · ${nextText}`),
+            ...(bodyText ? [element('p', 'resident-item-body', bodyText)] : []),
+            actions,
+        )
+        return card
+    }))
+}
+
+async function refreshProactive() {
+    if (!state.session?.authenticated || state.signingOut || document.hidden) return
+    if (!proactive) {
+        try {
+            const { createProactive } = await import('./proactive.js')
+            proactive ??= createProactive({
+                byId, element, jsonRequest,
+                sessionStamp: () => !state.signingOut && state.session?.sessionStamp,
+                onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
+                onApplied: refreshAfterControl,
+            })
+        } catch {
+            showNotice(agentNotice, '管家建议加载失败，请刷新页面。')
+            return
+        }
+    }
+    await proactive.load()
+}
+
+function setVoiceMemory(enabled) {
+    if (!state.session?.authenticated || state.session.voiceMemory === enabled) return
+    state.session.voiceMemory = enabled
+    renderSession()
+}
+
+async function showMemory() {
+    if (memoryPanel.hidden) return
+    if (!memoryCenter) {
+        try {
+            const { createMemoryCenter } = await import('./memory.js')
+            memoryCenter ??= createMemoryCenter({
+                byId, element, jsonRequest,
+                formatTime: value => formatTime(value, calendar),
+                sessionStamp: () => state.session?.sessionStamp,
+                onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
+                onChanged: () => void refreshHistory(),
+                onVoiceMemory: setVoiceMemory,
+            })
+        } catch {
+            byId('memory-status').textContent = '无法加载记忆中心，请刷新页面。'
+            return
+        }
+    }
+    if (state.session?.authenticated) await memoryCenter.load()
+    else memoryCenter.reset(state.sessionError || (state.session ? '' : '正在检查连接…'))
+}
+
+async function showCapabilities() {
+    if (capabilityPanel.hidden) return
+    if (!capabilities) {
+        try {
+            const { createCapabilities } = await import('./capabilities.js')
+            capabilities ??= createCapabilities({
+                byId, element, lineIcon, jsonRequest, formatTime,
+                agentConfigured: state.session?.agentConfigured,
+                onExpired: () => clearConnection('授权已失效，请重新连接。'),
+            })
+        } catch {
+            byId('capability-status').textContent = '无法加载能力清单，请刷新页面。'
+            return
+        }
+    }
+    if (state.session?.authenticated) {
+        await capabilities.load()
+    } else {
+        capabilities.reset(state.sessionError || (state.session ? '' : '正在检查连接…'))
+    }
+}
+
+function renderSkills() {
+    skillBox.hidden = skillRecords.length === 0
+    if (skillBox.hidden) return
+    skillSummary.textContent = `已加载技能（${skillRecords.length} 个 SKILL）`
+    skillList.replaceChildren(...skillRecords.map((item) => {
+        const card = element('article', 'resident-item')
+        const head = element('div', 'resident-item-head')
+        head.append(
+            element('p', 'resident-item-title', `${item.name}（${item.id}）`),
+            element('span', 'resident-item-meta', item.source === 'local' ? '本机扩展' : '内置技能'),
+        )
+        card.append(head, element('p', 'resident-item-body', item.description))
+        return card
+    }))
+}
+
+function renderHistory(history, reply) {
+    if (history && history.sessionStamp !== state.session?.sessionStamp) {
+        clearConnection('登录状态已变化，请重新连接。')
+        return
+    }
+    if (history) setVoiceMemory(history.voiceMemory === true)
+    if (!thread.contains(agentWelcome)) return
+    const turns = Array.isArray(history?.turns) ? history.turns : []
+    for (const turn of turns) {
+        const item = appendMessage(turn.role, turn.content)
+        if (turn.role === 'assistant') voice.addReply(item, turn.content)
+        if (turn.role === 'assistant' && turn.tools?.length) {
+            completeMessage(item, { answer: turn.content, tools: turn.tools })
+        }
+    }
+    if (reply && turns.at(-1)?.content !== reply.answer) {
+        const item = appendMessage('assistant', reply.answer)
+        completeMessage(item, reply)
+        voice.addReply(item, reply.answer, true)
+    }
+}
+
+async function refreshHistory(reply) {
+    const generation = state.generation
+    const revision = ++historyRevision
+    thread.replaceChildren(agentWelcome)
+    callMessages.clear()
+    try {
+        const history = await jsonRequest('/api/chat/history')
+        if (generation === state.generation && revision === historyRevision) renderHistory(history, reply)
+    } catch (error) {
+        if (generation !== state.generation || revision !== historyRevision) return
+        if (error.status === 401) return clearConnection('登录状态已变化，请重新连接。')
+        renderHistory(null, reply)
+        showNotice(agentNotice, '对话记录刷新失败，请稍后重新加载页面。')
+    }
+}
+
+async function loadResidentState() {
+    if (!state.session?.authenticated) return
+    const generation = state.generation
+    const revision = historyRevision
+    try {
+        const [historyData, patrolData, pluginData, pendingData, scheduleData, skillData] = await Promise.all([
+            jsonRequest('/api/chat/history').catch(() => null),
+            jsonRequest('/api/patrol').catch(() => null),
+            jsonRequest('/api/plugins').catch(() => null),
+            jsonRequest('/api/actions/pending').catch(() => null),
+            jsonRequest('/api/schedules').catch(() => null),
+            jsonRequest('/api/skills').catch(() => null),
+        ])
+        if (generation !== state.generation) return
+        if (revision === historyRevision) renderHistory(historyData)
+        if (generation !== state.generation) return
+        if (Array.isArray(patrolData?.events)) {
+            patrolEvents = patrolData.events
+            renderPatrol()
+        }
+        if (Array.isArray(pluginData?.plugins)) {
+            pluginRecords = pluginData.plugins
+            renderPlugins()
+        }
+        if (Array.isArray(pendingData?.pending)) {
+            pendingActions = pendingData.pending
+            renderPendingActions()
+        }
+        if (Array.isArray(scheduleData?.schedules)) {
+            scheduleRecords = scheduleData.schedules
+            renderSchedules()
+        }
+        if (Array.isArray(skillData?.skills)) {
+            skillRecords = skillData.skills
+            renderSkills()
+        }
+        closeEventStream()
+        if (typeof EventSource === 'function') {
+            eventSource = new EventSource('/api/events')
+            const handleAlertEvent = (event, showToast) => {
+                try {
+                    const record = JSON.parse(event.data)
+                    patrolEvents = [record, ...patrolEvents.filter((item) => item.id !== record.id)].slice(0, 30)
+                    renderPatrol()
+                    if (showToast) showReminderToast(record.title, record.summary)
+                } catch {
+                    // Ignore malformed SSE payload
+                }
+            }
+            eventSource.addEventListener('patrol', (event) => handleAlertEvent(event, false))
+            eventSource.addEventListener('reminder', (event) => handleAlertEvent(event, true))
+            eventSource.addEventListener('pending_action', async (event) => {
+                try {
+                    const record = JSON.parse(event.data)
+                    if (record?.status === 'pending') {
+                        showReminderToast('有待确认的设备操作', record.summary)
+                    }
+                } catch {
+                    // Ignore malformed SSE payload
+                }
+                await refreshPendingActions()
+            })
+            eventSource.addEventListener('schedule_updated', async () => {
+                const latest = await jsonRequest('/api/schedules').catch(() => null)
+                if (Array.isArray(latest?.schedules)) {
+                    scheduleRecords = latest.schedules
+                    renderSchedules()
+                }
+            })
+            eventSource.addEventListener('plugins', async () => {
+                if (state.session?.authenticated) void capabilities?.load()
+                const latest = await jsonRequest('/api/plugins').catch(() => null)
+                if (Array.isArray(latest?.plugins)) {
+                    pluginRecords = latest.plugins
+                    renderPlugins()
+                }
+            })
+        }
+    } catch {
+        // Resident panels are non-blocking
+    }
+}
+
 async function sendMessage() {
     const message = messageInput.value.trim()
-    if (!message || state.sending || sendButton.disabled) return
+    if (!message || sendButton.disabled) return
+    voice.stop()
     const generation = state.generation
+    if (state.sending) {
+        messageInput.value = ''
+        appendMessage('user', `（插话）${message}`)
+        try {
+            await jsonRequest('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message, mode: 'steer', sessionStamp: state.session?.sessionStamp }),
+            })
+        } catch (error) {
+            if (generation !== state.generation) return
+            if (error.status === 401) return clearConnection('登录状态已变化，请重新连接。')
+            showNotice(agentNotice, error.message)
+        }
+        return
+    }
     const thinking = thinkingMode.checked
     state.sending = true
     messageInput.value = ''
@@ -732,10 +1744,33 @@ async function sendMessage() {
         })
         if (generation !== state.generation) return
         if (typeof reply?.answer !== 'string' || !reply.answer.trim()) throw new Error('家庭管家没有返回可展示的回答。')
+        if (reply.historyChanged || !thread.contains(pending)) {
+            await refreshHistory(reply)
+            return
+        }
         updateThread(() => {
             if (reasoning) reasoning.summary.textContent = '思考过程'
             completeMessage(pending, reply)
+            voice.addReply(pending, reply.answer, true)
         })
+        if (Array.isArray(reply.tools) && reply.tools.includes('propose_plugin')) {
+            const latest = await jsonRequest('/api/plugins').catch(() => null)
+            if (Array.isArray(latest?.plugins)) {
+                pluginRecords = latest.plugins
+                renderPlugins()
+            }
+        }
+        if (Array.isArray(reply.tools) && reply.tools.some((t) => ['create_schedule', 'update_schedule', 'delete_schedule'].includes(t))) {
+            const latest = await jsonRequest('/api/schedules').catch(() => null)
+            if (Array.isArray(latest?.schedules)) {
+                scheduleRecords = latest.schedules
+                renderSchedules()
+            }
+        }
+        if (Array.isArray(reply.tools) && reply.tools.some((t) => ['control_home_device', 'run_home_scene_or_script', 'set_home_target_humidity', 'set_water_dispenser_preset'].includes(t))) {
+            await refreshPendingActions()
+            refreshAfterControl()
+        }
     } catch (error) {
         if (generation !== state.generation) return
         if (error.status === 401) {
@@ -751,7 +1786,22 @@ async function sendMessage() {
         if (generation === state.generation) {
             state.sending = false
             renderSession()
+            if (!memoryPanel.hidden) void memoryCenter?.load()
         }
+    }
+}
+
+// A different tab can replace the shared login cookie while this page is still open.
+async function verifySession() {
+    const stamp = state.session?.sessionStamp
+    if (!stamp || state.signingOut) return
+    try {
+        const current = await jsonRequest('/api/session')
+        if (stamp !== state.session?.sessionStamp || stamp === current?.sessionStamp) return
+        clearConnection('登录状态已变化，请重新连接。')
+        if (current?.authenticated) location.reload()
+    } catch {
+        // A temporary network error does not prove a login change.
     }
 }
 
@@ -763,17 +1813,51 @@ async function start() {
     try {
         state.session = await jsonRequest('/api/session')
         if (!state.session) throw new Error('服务返回的连接状态无法识别。')
+        accountEvents?.postMessage('check')
     } catch (error) {
         state.sessionError = error.message
     }
     renderSession()
     renderDevices()
-    await loadDevices()
+    void showCapabilities()
+    void showMemory()
+    void refreshProactive()
+    if (state.session?.authenticated && 'omniConfigured' in state.session) {
+        try {
+            const { createOmni } = await import('./omni.js')
+            let picker
+            if (state.session.omniVoices?.length) {
+                const { createOmniPicker } = await import('./omni-picker.js')
+                picker = createOmniPicker({
+                    byId, voices: state.session.omniVoices, defaultVoice: state.session.omniDefaultVoice,
+                    beforePreview: () => voice.stop(), onChange: renderSession,
+                })
+            }
+            omni = createOmni({
+                byId, picker, jsonRequest,
+                beforeStart() {
+                    voice.stop()
+                    callMessages.clear()
+                },
+                onTranscript: renderCallTranscript,
+                onControlResult: renderCallControlResult,
+                onChange: renderSession,
+                onExpired: () => clearConnection('授权已失效，请重新连接。'),
+            })
+            renderSession()
+        } catch {
+            showNotice(agentNotice, '实时通话组件加载失败，请刷新页面。')
+        }
+    }
+    await Promise.all([!workbench.hidden && loadDevices(), loadResidentState()])
 }
 
 async function disconnect() {
     if (state.signingOut) return
+    omni?.stop()
+    voice.stop()
     state.signingOut = true
+    robotVideo.stop()
     stopCamera(cameraFeed?.view)
     renderSession()
     try {
@@ -781,51 +1865,109 @@ async function disconnect() {
         clearConnection()
     } catch (error) {
         if (error.status === 401) clearConnection()
+        else if (error.status === 502) clearConnection('无法确认 Home Assistant 是否已撤销授权，请重新连接。')
         else {
             state.deviceError = error.message
             renderDevices()
         }
     } finally {
         state.signingOut = false
+        if (!state.session?.authenticated) accountEvents?.postMessage('check')
         renderSession()
     }
 }
 
 function markNavigation() {
-    const page = location.hash === '#agent' ? 'agent' : 'devices'
+    const route = location.hash.slice(1)
+    const page = ['agent', 'capabilities', 'memory'].includes(route) ? route : 'devices'
+    const standalone = page === 'capabilities' || page === 'memory'
     const previous = workspace.dataset.page
+    const leavingStandalone = previous === 'capabilities' || previous === 'memory'
     const singlePanel = singlePanelLayout.matches
+    if (singlePanel && snapshotTime.parentElement !== byId('device-overview')) {
+        byId('device-overview').prepend(snapshotTime)
+    } else if (!singlePanel && snapshotTime.parentElement !== deviceTools) {
+        roomFilters.before(snapshotTime)
+    }
     workspace.dataset.page = page
-    byId('workspace-title').textContent = singlePanel && page === 'agent' ? '管家对话' : '全屋设备'
+    signIn.href = standalone ? '/auth/login?view=' + page : '/auth/login'
+    workbench.hidden = standalone
+    capabilityPanel.hidden = page !== 'capabilities'
+    memoryPanel.hidden = page !== 'memory'
+    if (standalone || (singlePanel && page !== 'agent')) {
+        proactive?.close()
+        omni?.stop()
+        voice.stop()
+    } else if (previous !== page) {
+        void refreshProactive()
+    }
+    byId('workspace-title').textContent = page === 'memory' ? '记忆中心' : page === 'capabilities' ? '管家能力'
+        : singlePanel && page === 'agent' ? '管家对话' : '全屋设备'
     for (const link of document.querySelectorAll('.nav-link')) {
-        if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel ? 'page' : 'location')
+        if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel || standalone ? 'page' : 'location')
         else link.removeAttribute('aria-current')
     }
-    if (singlePanel && previous !== page) {
-        window.scrollTo(0, 0)
-        if (page === 'devices') homeCameraAutoplay = true
+    if (previous !== page) {
+        if (singlePanel || standalone || leavingStandalone) window.scrollTo(0, 0)
+        if (previous === 'memory') memoryCenter?.reset()
+        if (page === 'memory' && (state.session || state.sessionError)) void showMemory()
+        if (page === 'capabilities' && (state.session || state.sessionError)) void showCapabilities()
+        if (leavingStandalone && !standalone) void loadDevices()
     }
-    if (singlePanel && page === 'agent' && cameraFeed?.view === homeCamera) stopCamera(homeCamera)
+    if ((standalone || (singlePanel && page === 'agent')) && cameraFeed?.view === homeCamera) {
+        homeCameraAutoplay = true
+        stopCamera(homeCamera)
+    }
     autoplayHomeCamera()
 }
 
-deviceSearch.addEventListener('input', renderDevices)
+function filterDevices() {
+    renderDevices()
+    if (!singlePanelLayout.matches) return
+    // Bring the first match below the sticky filters, including when the keyboard is open.
+    deviceBoard.scrollTop += deviceGroups.getBoundingClientRect().top -
+        deviceBoard.getBoundingClientRect().top - deviceTools.offsetHeight
+}
+
+// Some mobile keyboards resize only the visual viewport. Leave pinch zoom alone.
+function fitViewport() {
+    const viewport = window.visualViewport
+    const style = document.documentElement.style
+    if (singlePanelLayout.matches && viewport?.scale === 1 && viewport.height < window.innerHeight) {
+        style.setProperty('--viewport-height', `${viewport.height}px`)
+    } else {
+        style.removeProperty('--viewport-height')
+    }
+}
+
+window.visualViewport?.addEventListener('resize', fitViewport)
+fitViewport()
+deviceSearch.addEventListener('input', filterDevices)
+deviceSearch.addEventListener('keydown', (event) => {
+    if (singlePanelLayout.matches && event.key === 'Enter' && !event.isComposing) deviceSearch.blur()
+})
 roomFilters.addEventListener('click', (event) => {
     const button = event.target.closest('.room-filter')
     if (!button || state.room === button.dataset.room) return
     state.room = button.dataset.room
-    renderDevices()
+    filterDevices()
+    if (singlePanelLayout.matches) {
+        roomFilters.scrollLeft = button.offsetLeft - (roomFilters.clientWidth - button.offsetWidth) / 2
+    }
 })
 refreshButton.addEventListener('click', loadDevices)
+detailRefresh.addEventListener('click', loadDevices)
 signOut.addEventListener('click', disconnect)
 detailDialog.addEventListener('close', () => {
     stopCamera(detailCamera)
+    controlDrafts.clear()
+    controlFeedback.clear()
     state.detailId = null
     autoplayHomeCamera()
 })
 for (const view of [homeCamera, detailCamera]) {
     view.profiles.addEventListener('change', () => {
-        if (cameraFeed?.view === view) void playCamera(view)
+        if (cameraFeed?.view === view || view.section.dataset.state === 'error') void playCamera(view)
         else stopCamera(view)
     })
     view.toggle.addEventListener('click', () => {
@@ -836,6 +1978,10 @@ for (const view of [homeCamera, detailCamera]) {
     })
 }
 document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        omni?.stop()
+        voice.stop()
+    }
     if (document.hidden && singlePanelLayout.matches && cameraFeed?.view === homeCamera) {
         homeCameraAutoplay = true
         stopCamera(homeCamera)
@@ -844,15 +1990,33 @@ document.addEventListener('visibilitychange', () => {
     }
 })
 window.addEventListener('pagehide', () => {
+    omni?.stop()
+    voice.stop()
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
 })
 window.addEventListener('pageshow', (event) => {
-    if (event.persisted) autoplayHomeCamera()
+    if (event.persisted) void verifySession().then(autoplayHomeCamera)
 })
-samplePrompt.addEventListener('click', () => {
-    messageInput.value = samplePrompt.textContent
-    messageInput.focus()
+accountEvents?.addEventListener('message', verifySession)
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) void verifySession().then(refreshProactive)
+})
+for (const prompt of prompts) {
+    prompt.addEventListener('click', () => {
+        messageInput.value = prompt.textContent
+        messageInput.focus()
+    })
+}
+toolsToggle.addEventListener('click', () => {
+    toolsToggle.setAttribute('aria-expanded', String(toolsToggle.getAttribute('aria-expanded') !== 'true'))
+})
+reminderToastClose.addEventListener('click', () => {
+    reminderToast.hidden = true
+    if (toastTimer) {
+        clearTimeout(toastTimer)
+        toastTimer = null
+    }
 })
 byId('composer').addEventListener('submit', (event) => {
     event.preventDefault()
@@ -865,8 +2029,15 @@ messageInput.addEventListener('keydown', (event) => {
 })
 window.addEventListener('hashchange', markNavigation)
 singlePanelLayout.addEventListener('change', markNavigation)
+window.setInterval(refreshProactive, 60_000)
 window.setInterval(() => {
-    if (!document.hidden) void loadDevices()
+    if (pendingActions.some((item) => Date.parse(item.expiresAt) <= Date.now())) renderPendingActions()
+    if (document.hidden) return
+    if (!capabilityPanel.hidden) {
+        if (state.session?.authenticated && !state.signingOut) void capabilities?.load()
+    } else if (!memoryPanel.hidden) {
+        if (state.session?.authenticated && !state.signingOut && !memoryPanel.contains(document.activeElement)) void memoryCenter?.load()
+    } else if (!detailEntities.contains(document.activeElement)) void loadDevices()
 }, 30_000)
 markNavigation()
 void start()

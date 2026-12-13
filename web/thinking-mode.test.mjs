@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import test from 'node:test'
 import { agentStatus } from './agent.mjs'
@@ -31,16 +34,16 @@ class DashboardResponse extends PassThrough {
     }
 }
 
-async function dashboardRequests(t) {
+async function dashboardRequests(t, module = './server.mjs') {
     let serve
     const createServer = t.mock.method(http, 'createServer', (handler) => {
         serve = handler
-        return { listen() {} }
+        return Object.assign(new http.Server(), { listen() {} })
     })
     const signalListeners = ['SIGINT', 'SIGTERM'].map((signal) => [signal, new Set(process.listeners(signal))])
     syncBuiltinESMExports()
     try {
-        await import('./server.mjs')
+        await import(module)
     } finally {
         createServer.mock.restore()
         syncBuiltinESMExports()
@@ -78,7 +81,11 @@ async function dashboardRequests(t) {
 }
 
 const registries = {
-    get_states: [{ entity_id: 'humidifier.test', state: 'on', attributes: { current_humidity: 51 } }],
+    'auth/current_user': { id: 'mock-member', is_admin: true },
+    get_states: [{
+        entity_id: 'humidifier.test', state: 'on',
+        attributes: { current_humidity: 51, humidity: 65, min_humidity: 30, max_humidity: 80 },
+    }],
     'config/area_registry/list': [{ area_id: 'bedroom', name: '主卧' }],
     'config/device_registry/list': [{ id: 'test-device', name: '除湿机', area_id: 'bedroom' }],
     'config/entity_registry/list': [{ entity_id: 'humidifier.test', device_id: 'test-device' }],
@@ -127,7 +134,19 @@ function providerStream(initial, final = [], wait) {
 }
 
 test('chat switches reasoning per message and streams it ahead of the device answer', { timeout: 10_000 }, async (t) => {
-    const config = { HOUSEHOLD_PAGE_PORT: '18765', HOUSEHOLD_AGENT_BASE_URL: new URL(provider).origin, HOUSEHOLD_AGENT_API_KEY: 'sk-offline-reasoning' }
+    const root = mkdtempSync(join(tmpdir(), 'household-chat-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const config = {
+        HOUSEHOLD_PAGE_PORT: '18765',
+        HOUSEHOLD_AGENT_BASE_URL: new URL(provider).origin,
+        HOUSEHOLD_AGENT_API_KEY: 'sk-offline-reasoning',
+        HOUSEHOLD_STATE_DB: ':memory:',
+        HOUSEHOLD_PLUGINS_DIR: join(root, 'plugins'),
+        HOUSEHOLD_SKILLS_DIR: join(root, 'skills'),
+    }
+    const skill = join(config.HOUSEHOLD_SKILLS_DIR, 'test-guide')
+    mkdirSync(skill, { recursive: true })
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: 测试指南\ndescription: 核对接入清单\n---\nprivate-skill-body')
     for (const [key, value] of Object.entries(config)) {
         const previous = process.env[key]
         process.env[key] = value
@@ -136,7 +155,7 @@ test('chat switches reasoning per message and streams it ahead of the device ans
             else process.env[key] = previous
         })
     }
-    if (!agentStatus().agentConfigured) return t.skip('Optional DSH runtime is not installed')
+    assert.equal(agentStatus().agentConfigured, true)
 
     const requests = []
     const releaseToolCall = Promise.withResolvers()
@@ -172,10 +191,11 @@ test('chat switches reasoning per message and streams it ahead of the device ans
         }
     })
     const send = await dashboardRequests(t)
-    const login = await send('/auth/login').complete
+    const login = await send('/auth/login?view=capabilities').complete
     const state = new URL(login.headers.get('location')).searchParams.get('state')
     const attemptCookie = login.headers.getSetCookie()[0].split(';')[0]
     const callback = await send(`/auth/callback?state=${state}&code=stub`, { cookie: attemptCookie }).complete
+    assert.equal(callback.headers.get('location'), '/#capabilities')
     const cookie = callback.headers.getSetCookie().find((item) => item.startsWith('household_session=')).split(';')[0]
     const chat = (body, accept) => send('/api/chat', { cookie, body, accept })
     const events = ({ text }) => text.trim().split('\n').map((line) => JSON.parse(line))
@@ -183,6 +203,25 @@ test('chat switches reasoning per message and streams it ahead of the device ans
     const ordinary = await chat({ message: '你好' }).complete
     assert.equal(ordinary.status, 200)
     assert.deepEqual(JSON.parse(ordinary.text), { answer: '你好。', tools: [] })
+
+    await t.test('capabilities require login and expose only display metadata for the registered tools and skills', async () => {
+        assert.equal((await send('/api/capabilities').complete).status, 401)
+        const response = await send('/api/capabilities', { cookie }).complete
+        assert.equal(response.status, 200)
+        const { checkedAt, tools, skills, cli } = JSON.parse(response.text)
+        assert.ok(Number.isFinite(Date.parse(checkedAt)))
+        assert.deepEqual(cli, [])
+        assert.deepEqual(tools.map(tool => tool.id).sort(), requests[0].tools.map(tool => tool.function.name).sort())
+        for (const tool of tools) {
+            assert.deepEqual(Object.keys(tool).sort(), ['description', 'id', 'name', 'source'])
+            assert.equal(tool.source, 'builtin')
+        }
+        assert.deepEqual(skills.find(item => item.id === 'test-guide'), {
+            id: 'test-guide', name: '测试指南', description: '核对接入清单', tags: [], source: 'local',
+        })
+        assert.deepEqual(skills, JSON.parse((await send('/api/skills', { cookie }).complete).text).skills)
+        assert.doesNotMatch(response.text, /private-skill-body|mock-access|mock-refresh|sk-offline-reasoning/)
+    })
 
     const thinking = chat({ message: '主卧湿度多少？', thinking: true }, ndjson)
     const initialText = await thinking.firstChunk
@@ -219,4 +258,275 @@ test('chat switches reasoning per message and streams it ahead of the device ans
     const failed = await chat({ message: '模拟模型授权错误', thinking: true }, ndjson).complete
     assert.equal(failed.status, 502)
     assert.equal(typeof JSON.parse(failed.text).error, 'string')
+})
+
+async function memoryDashboard(t, module) {
+    const root = mkdtempSync(join(tmpdir(), 'household-members-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const env = {
+        HOUSEHOLD_PAGE_PORT: '18765', HOUSEHOLD_STATE_DB: ':memory:',
+        HOUSEHOLD_AGENT_BASE_URL: new URL(provider).origin, HOUSEHOLD_AGENT_API_KEY: 'sk-offline-members',
+        HOUSEHOLD_PLUGINS_DIR: join(root, 'plugins'), HOUSEHOLD_SKILLS_DIR: join(root, 'skills'),
+    }
+    for (const [key, value] of Object.entries(env)) {
+        const previous = process.env[key]
+        process.env[key] = value
+        t.after(() => {
+            if (previous === undefined) delete process.env[key]
+            else process.env[key] = previous
+        })
+    }
+    const ha = { unavailable: false, commands: [], readbacks: 0 }
+    class IdentitySocket extends HomeAssistantSocket {
+        send(text) {
+            const request = JSON.parse(text)
+            if (request.type === 'auth') {
+                this.account = request.access_token
+                return this.queueMessage({ type: 'auth_ok' })
+            }
+            if (request.type !== 'auth/current_user') return super.send(text)
+            const result = ha.unavailable ? null : { id: this.account, is_admin: this.account === 'alpha' }
+            this.queueMessage({ type: 'result', id: request.id, success: true, result })
+        }
+    }
+    t.mock.method(globalThis, 'WebSocket', function socket(url) { return new IdentitySocket(url) })
+    const completions = []
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (url === 'http://127.0.0.1:8123/auth/token') {
+            return Response.json({ access_token: options.body.get('code'), refresh_token: 'mock', expires_in: 3600 })
+        }
+        if (url === 'http://127.0.0.1:8123/auth/revoke') return new Response()
+        if (url === 'http://127.0.0.1:8123/api/services/humidifier/set_humidity') {
+            assert.equal(options.method, 'POST')
+            assert.equal(options.headers.Authorization, 'Bearer beta')
+            ha.commands.push(JSON.parse(options.body))
+            return Response.json([])
+        }
+        if (url === 'http://127.0.0.1:8123/api/states/humidifier.test') {
+            assert.equal(options.headers.Authorization, 'Bearer beta')
+            ha.readbacks++
+            const { entity_id, humidity } = ha.commands.at(-1)
+            return Response.json({ entity_id, state: 'on', attributes: { humidity } })
+        }
+        assert.equal(url, provider)
+        completions.push(JSON.parse(options.body))
+        return providerStream([], [{ content: '收到。' }, 'stop'])
+    })
+    const send = await dashboardRequests(t, module)
+    const login = async account => {
+        const start = await send('/auth/login?view=memory').complete
+        const state = new URL(start.headers.get('location')).searchParams.get('state')
+        const callback = await send('/auth/callback?state=' + state + '&code=' + account,
+            { cookie: start.headers.getSetCookie()[0].split(';')[0] }).complete
+        assert.equal(callback.headers.get('location'), '/#memory')
+        const cookie = callback.headers.getSetCookie().find(item => item.startsWith('household_session=')).split(';')[0]
+        const { sessionStamp } = JSON.parse((await send('/api/session', { cookie }).complete).text)
+        return async (path = '/api/memories', body, status = 200) => {
+            if (body && path !== '/api/devices/control') body = { sessionStamp, ...body }
+            const result = await send(path, { cookie, body }).complete
+            assert.equal(result.status, status, path + ' ' + result.text)
+            return JSON.parse(result.text)
+        }
+    }
+    return { send, login, completions, ha }
+}
+
+test('memory HTTP endpoints and agent isolate HA users across reconnects and identity failures', async t => {
+    const { send, login, completions, ha } = await memoryDashboard(t, './server.mjs?memory')
+    assert.equal((await send('/api/memories').complete).status, 401)
+    for (const name of ['/memory.js', '/memory.css']) assert.equal((await send(name).complete).status, 200)
+    const alice = await login('alpha')
+    const bob = await login('beta')
+    const first = await alice()
+    assert.equal(first.isAdmin, true)
+    await alice('/api/chat', { message: '我平时喜欢喝45度的水。' })
+    const [fact] = (await alice()).memories
+    assert.equal(fact.scope, 'personal')
+    assert.equal(fact.source, 'auto')
+    assert.equal((await bob()).memories.length, 0)
+    assert.deepEqual((await bob('/api/chat/history')).turns, [])
+    await bob('/api/memories', { action: 'delete', id: fact.id }, 404)
+    await bob('/api/memories', { action: 'settings', autoRemember: false, sessionStamp: first.sessionStamp }, 401)
+    const shared = { key: '饮水机位置', value: '饮水机在茶水间', scope: 'household' }
+    await bob('/api/memories', { action: 'create', memory: shared, isAdmin: true }, 403)
+    await alice('/api/memories', { action: 'create', memory: shared })
+    assert.equal((await bob()).memories[0].editable, false)
+    await bob('/api/chat', { message: '我的饮水偏好是什么？' })
+    assert.doesNotMatch(JSON.stringify(completions.at(-1).messages), /45度/)
+    assert.match(completions.at(-1).messages[0].content, /茶水间/)
+    await alice('/api/logout', {})
+    const again = await login('alpha')
+    assert.equal((await again('/api/chat/history')).turns.length, 2)
+    await again('/api/chat', { message: '我喜欢喝几度的水？' })
+    assert.match(completions.at(-1).messages[0].content, /45度/)
+    ha.unavailable = true
+    assert.equal((await again()).memberAvailable, false)
+    assert.deepEqual((await again('/api/chat/history')).turns, [])
+    await again('/api/memories', { action: 'create', memory: shared }, 503)
+    await again('/api/chat', { message: '水温呢？' })
+    assert.doesNotMatch(JSON.stringify(completions.at(-1).messages), /45度|茶水间/)
+    ha.unavailable = false
+    const count = completions.length
+    const forgot = await again('/api/chat', { message: '忘掉我的饮水偏好' })
+    assert.equal(forgot.historyChanged, true)
+    assert.equal(completions.length, count)
+    await again('/api/chat', { message: '水温呢？' })
+    assert.doesNotMatch(JSON.stringify(completions.at(-1).messages), /45度/)
+    assert.equal((await again()).memories.length, 1)
+})
+
+test('three verified weekday dashboard controls teach only their owner after review', async t => {
+    const monday = Date.parse('2026-12-07T22:00:00+08:00')
+    t.mock.timers.enable({ apis: ['Date'], now: monday })
+    const { login, completions, ha } = await memoryDashboard(t, './server.mjs?habits')
+    const habits = async user => (await user()).memories.filter(item => item.category === 'habit')
+    let owner
+    for (let day = 0; day < 3; day++) {
+        t.mock.timers.setTime(monday + day * 86_400_000)
+        owner = await login('beta')
+        const result = await owner('/api/devices/control', {
+            deviceId: 'test-device', entityId: 'humidifier.test', action: 'set_humidity', params: { humidity: 57 },
+        })
+        assert.equal(result.status, 'updated')
+        assert.deepEqual(ha.commands[day], { entity_id: 'humidifier.test', humidity: 57 })
+        assert.equal(ha.readbacks, day + 1)
+        if (day < 2) assert.deepEqual(await habits(owner), [])
+    }
+    const admin = await login('alpha')
+    const candidates = await habits(owner)
+    assert.equal(candidates.length, 1)
+    const [pending] = candidates
+    assert.equal(pending.status, 'pending')
+    assert.equal(pending.scope, 'personal')
+    assert.equal(pending.source, 'habit')
+    assert.equal(pending.evidenceCount, 3)
+    assert.match(pending.value, /57%/)
+    assert.deepEqual(await habits(admin), [])
+    await admin('/api/memories', { action: 'confirm', id: pending.id }, 404)
+
+    const prompt = async user => {
+        await user('/api/chat', { message: '我平时把主卧除湿机的湿度设为多少？' })
+        return completions.at(-1).messages[0].content
+    }
+    assert.doesNotMatch(await prompt(owner), /57%/)
+    await owner('/api/memories', { action: 'confirm', id: pending.id })
+    assert.ok((await prompt(owner)).includes(pending.value))
+    assert.deepEqual(await habits(admin), [])
+    assert.doesNotMatch(await prompt(admin), /57%/)
+})
+
+test('proactive cards are personal, require explicit decisions and recheck the exact live target', async t => {
+    const start = Date.parse('2026-12-09T10:30:00+08:00')
+    t.mock.timers.enable({ apis: ['Date'], now: start })
+    const { send, login, ha, completions } = await memoryDashboard(t, './server.mjs?proactive')
+    const endpoint = '/api/proactive'
+    assert.equal((await send(endpoint).complete).status, 401)
+    assert.equal((await send(endpoint, { body: { action: 'apply' } }).complete).status, 401)
+    const member = await login('beta')
+    const admin = await login('alpha')
+    const memory = { key: '主卧湿度', value: '我喜欢把主卧湿度设为57%', category: 'preference' }
+    await member('/api/memories', { action: 'create', memory })
+    const feed = await member(endpoint)
+    assert.equal(feed.frequency, 'normal')
+    assert.match(feed.reports.daily.summary, /1 台/)
+    assert.ok(feed.reports.weekly.period)
+    assert.equal(feed.suggestions.length, 1)
+    const [item] = feed.suggestions
+    assert.equal(item.kind, 'preference')
+    assert.match(item.applyLabel, /主卧.*除湿机.*57%/)
+    assert.equal(item.notify, true)
+    assert.doesNotMatch(JSON.stringify(item), /humidifier\.test|member:|我喜欢|test-device/)
+    assert.equal((await member(endpoint)).suggestions[0].notify, false)
+    assert.deepEqual((await admin(endpoint)).suggestions, [])
+    const request = { action: 'apply', id: item.id }
+    await admin(endpoint, request, 409)
+    await member(endpoint, { ...request, params: { humidity: 70 } }, 400)
+    await member(endpoint, { ...request, sessionStamp: 'wrong' }, 401)
+    await member(endpoint, { ...request, action: 'schedule', time: '10:35', days: [3] }, 409)
+    const otherLogin = await login('beta')
+    await otherLogin(endpoint)
+    await otherLogin(endpoint, request, 409)
+    assert.deepEqual(ha.commands, [])
+    const [old] = (await member()).memories
+    await member('/api/memories', { action: 'update', id: old.id, memory: { ...memory, value: '主卧湿度设为56%' } })
+    await member(endpoint, request, 409)
+    const changed = (await member(endpoint)).suggestions[0]
+    assert.notEqual(changed.id, item.id)
+    const apply = { action: 'apply', id: changed.id }
+    const other = (await otherLogin(endpoint)).suggestions[0]
+    const result = await member(endpoint, apply)
+    assert.match(result.message, /已回读/)
+    await member(endpoint, apply, 409)
+    await otherLogin(endpoint, { action: 'apply', id: other.id }, 409)
+    assert.deepEqual(ha.commands, [{ entity_id: 'humidifier.test', humidity: 56 }])
+    assert.equal(ha.readbacks, 1)
+    const report = (await admin(endpoint)).reports.daily
+    assert.match(JSON.stringify(report), /1 次看板操作/)
+    assert.doesNotMatch(JSON.stringify(report), /56%|主卧|member:|humidifier/)
+    assert.equal(completions.length, 0)
+    ha.unavailable = true
+    await member(endpoint, undefined, 503)
+})
+
+test('P1 habit to editable schedule requires both creation and a separate due-time approval', async t => {
+    const monday = Date.parse('2026-12-07T10:00:00+08:00')
+    t.mock.timers.enable({ apis: ['Date'], now: monday })
+    const { login, ha } = await memoryDashboard(t, './server.mjs?proactive-schedule')
+    const endpoint = '/api/proactive'
+    let member
+    for (let day = 0; day < 3; day++) {
+        t.mock.timers.setTime(monday + day * 86_400_000)
+        member = await login('beta')
+        await member('/api/devices/control', {
+            deviceId: 'test-device', entityId: 'humidifier.test', action: 'set_humidity', params: { humidity: 57 },
+        })
+    }
+    const [habit] = (await member()).memories
+    assert.deepEqual((await member(endpoint)).suggestions, [])
+    await member('/api/memories', { action: 'confirm', id: habit.id })
+    // Today's action was already read back. Keep the schedule proposal,
+    // and check for a live discrepancy again on the next weekday.
+    assert.deepEqual((await member(endpoint)).suggestions.map(card => card.kind), ['automation'])
+    t.mock.timers.setTime(monday + 3 * 86_400_000)
+    member = await login('beta')
+    const cards = (await member(endpoint)).suggestions
+    const automation = cards.find(item => item.kind === 'automation')
+    assert.ok(cards.some(item => item.kind === 'routine'))
+    assert.deepEqual(automation.schedule, { days: [1, 2, 3, 4, 5], time: '10:00' })
+    const input = { id: automation.id, action: 'schedule', time: '10:05', days: [3, 4] }
+    await member(endpoint, { id: input.id, action: 'apply' }, 409)
+    for (const patch of [{ time: '24:00' }, { days: [] }, { days: [0, 7] }, { days: [2, 2] }, { days: ['1'] }, { time: '* * * * *' }]) {
+        await member(endpoint, { ...input, ...patch }, 400)
+    }
+    assert.deepEqual((await member('/api/schedules')).schedules, [])
+    await member(endpoint, input)
+    await member(endpoint, input, 409)
+    assert.equal((await member(endpoint)).suggestions.some(item => item.kind === 'automation'), false)
+    const [task] = (await member('/api/schedules')).schedules
+    assert.equal(task.taskType, 'action_confirm')
+    assert.equal(task.scheduleExpr, '5 10 * * 3,4')
+    assert.doesNotMatch(JSON.stringify(task), /member:|习惯|操作日|memoryId/)
+    assert.equal(ha.commands.length, 3)
+    assert.deepEqual((await member('/api/actions/pending')).pending, [])
+    await member('/api/schedules/action', { id: task.id, action: 'run_now' })
+    const [pending] = (await member('/api/actions/pending')).pending
+    assert.equal(pending.source, 'schedule')
+    assert.equal(ha.commands.length, 3)
+    await member('/api/actions/decision', { id: pending.id, decision: 'approve' })
+    assert.equal(ha.commands.length, 4)
+    assert.equal(ha.commands[3].humidity, 57)
+    const [audit] = (await member('/api/actions/pending')).recentAudit
+    assert.equal(audit.source, 'schedule_approved')
+    await member('/api/actions/decision', { id: pending.id, decision: 'approve' }, 409)
+    // A separately created task cannot reuse the dashboard path with an
+    // unrelated confirmation message, even if its action is otherwise valid.
+    const alternate = await member('/api/schedules', {
+        title: '另一个任务', taskType: 'action_confirm', scheduleKind: 'once', delayMinutes: 2,
+        payload: { ...task.payload, summary: '与操作不匹配的说明' },
+    })
+    await member('/api/schedules/action', { id: alternate.schedule.id, action: 'run_now' })
+    const [mismatch] = (await member('/api/actions/pending')).pending
+    const rejected = await member('/api/actions/decision', { id: mismatch.id, decision: 'approve' })
+    assert.equal(rejected.action.status, 'failed')
+    assert.equal(ha.commands.length, 4)
 })

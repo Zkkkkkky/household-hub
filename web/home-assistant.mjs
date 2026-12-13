@@ -1,4 +1,6 @@
 import { collectDeviceDiagnostics, summarizeSystemLog } from './diagnostics.mjs'
+import { addControlOptions, isProtectedEntry } from './control-options.mjs'
+import { robotVideoBindings } from './robot-video-binding.mjs'
 
 export const haOrigin = 'http://127.0.0.1:8123'
 
@@ -104,60 +106,124 @@ function readHomeAssistant(accessToken, queries, failureMessage, { signal } = {}
 
 const displayAttributes = [
   'action', 'battery_level', 'brightness', 'color_temp_kelvin', 'current_humidity',
-  'current_temperature', 'device_class', 'fan_mode', 'humidity', 'hvac_action',
-  'max_humidity', 'min_humidity', 'mode', 'percentage', 'preset_mode', 'temperature',
-  'target_temperature_high', 'target_temperature_low', 'volume_level', 'is_volume_muted',
+  'current_position', 'current_temperature', 'device_class', 'fan_mode', 'humidity',
+  'hvac_action', 'max_humidity', 'max_temp', 'min_humidity', 'min_temp', 'mode',
+  'percentage', 'preset_mode', 'temperature', 'target_temperature_high',
+  'target_temperature_low', 'volume_level', 'is_volume_muted', 'effect', 'source',
 ]
 const credentialName = /password|passphrase|access.?token|api.?key|密码|密钥/i
 const deviceReportTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/u
 const philipsDeviceMeasurements = new Set(['preset_temperature', 'preset_volume', 'purified_tds', 'filter_life'])
 
-function normalize([states, deviceRegistry, entityRegistry, areaRegistry], includeDiagnostics) {
+function visibleAttributes(raw) {
+  const attributes = {}
+  for (const key of displayAttributes) {
+    const value = raw?.attributes?.[key]
+    if (['string', 'number', 'boolean'].includes(typeof value)) attributes[key] = value
+  }
+  if (raw?.entity_id?.startsWith('vacuum.') && raw.state === 'docked' && raw.attributes?.charging === true) {
+    attributes.charging = true
+  }
+  return attributes
+}
+
+export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRegistry, config], includeDiagnostics = false) {
+  const compatibleCamera = config?.components?.includes('household_camera') === true
+  const robotVideos = robotVideoBindings([states, deviceRegistry, entityRegistry, areaRegistry])
+  const liveDevices = new Set()
   const statesById = new Map(states.map((state) => [state.entity_id, state]))
+  const registryById = new Map(entityRegistry.map((entry) => [entry.entity_id, entry]))
   const areaNames = new Map(areaRegistry.map((area) => [area.area_id, area.name]))
-  const devices = new Map(deviceRegistry.filter((device) => device.entry_type !== 'service').map((device) => [device.id, {
-    id: device.id,
-    name: device.name_by_user || device.name || device.model || '未命名设备',
-    room: areaNames.get(device.area_id) || null,
-    manufacturer: device.manufacturer || null,
-    model: device.model || null,
-    entities: [],
-    ...(includeDiagnostics ? { diagnostics: { integrations: [], ecovacsEntries: [], vendorErrors: [] } } : {}),
-  }]))
+  const devices = new Map()
+  for (const device of deviceRegistry) {
+    if (device.entry_type === 'service') continue
+    // Open Platform can supply a serial in place of a model. Use it only for pairing.
+    const robot = robotVideos.has(device.id)
+    const serial = robot && (device.serial_number || device.model)
+    const model = device.model === serial ? null : device.model || null
+    const name = device.name_by_user || device.name || model
+    devices.set(device.id, {
+      id: device.id,
+      name: robot && (!name || name === serial) ? '扫地机器人' : name || '未命名设备',
+      room: areaNames.get(device.area_id) || null,
+      manufacturer: device.manufacturer || null,
+      model,
+      entities: [],
+      ...(includeDiagnostics ? { diagnostics: { integrations: [], ecovacsEntries: [], vendorErrors: [] } } : {}),
+    })
+  }
 
   for (const entry of entityRegistry) {
     const device = devices.get(entry.device_id)
-    if (!device || entry.disabled_by) continue
+    if (!device) continue
+    // Live View has its own on-demand session. Keep its buttons and MJPEG camera
+    // out of the generic device controls, agent tools and HLS autoplay.
+    if (entry.platform === 'ecovacs_live') {
+      liveDevices.add(device.id)
+      continue
+    }
+    const domain = entry.entity_id.split('.')[0]
+    // Protect auxiliary switches as well, even if the main camera or lock is disabled.
+    if (isProtectedEntry(entry, statesById.get(entry.entity_id))) device.controlBlocked = true
+    if (entry.disabled_by) continue
     const raw = statesById.get(entry.entity_id)
     const name = entry.name || entry.original_name || raw?.attributes?.friendly_name || entry.entity_id
     if (credentialName.test(`${entry.entity_id} ${name}`)) continue
     if (includeDiagnostics) collectDeviceDiagnostics(device.diagnostics, entry, raw)
     const philipsWater = entry.platform === 'household_philips_water'
     if (philipsWater) device.philipsWater = true
-    const domain = entry.entity_id.split('.')[0]
     const deviceMeasurement = philipsWater && domain === 'sensor' &&
       (raw?.attributes?.device_measurement === true || philipsDeviceMeasurements.has(entry.translation_key))
     const deviceTime = raw?.attributes?.device_reported_at
     const validDeviceTime = typeof deviceTime === 'string' && deviceReportTimestamp.test(deviceTime) && Number.isFinite(Date.parse(deviceTime))
       ? deviceTime : null
     const reportedAt = deviceMeasurement ? validDeviceTime : raw?.last_reported ?? raw?.last_updated ?? raw?.last_changed ?? null
-    const attributes = {}
-    for (const key of displayAttributes) {
-      const value = raw?.attributes?.[key]
-      if (['string', 'number', 'boolean'].includes(typeof value)) attributes[key] = value
-    }
     const room = areaNames.get(entry.area_id) || device.room
     device.entities.push({
       id: entry.entity_id,
       name,
       room,
       domain,
+      ...(compatibleCamera && entry.platform === 'onvif' && domain === 'camera' ? { compatibleVideo: true } : {}),
       state: raw?.state ?? 'unavailable',
       unit: raw?.attributes?.unit_of_measurement ?? null,
       reportedAt,
       ...(deviceMeasurement ? { deviceMeasurement: true } : {}),
-      attributes,
+      attributes: visibleAttributes(raw),
     })
+  }
+
+  for (const id of liveDevices) {
+    if (!devices.get(id).entities.length) devices.delete(id)
+  }
+  for (const device of devices.values()) {
+    const video = robotVideos.get(device.id)
+    if (video && device.entities.some((entity) => entity.id === video.vacuumId)) {
+      device.robotVideo = { vacuumId: video.vacuumId, status: video.status }
+    }
+    addControlOptions(device, registryById, statesById)
+  }
+
+  const scenes = []
+  const scripts = []
+  for (const raw of states) {
+    const entityId = raw?.entity_id
+    if (typeof entityId !== 'string') continue
+    if (entityId.startsWith('scene.')) {
+      scenes.push({
+        id: entityId,
+        name: raw.attributes?.friendly_name || entityId.slice(6),
+        state: raw.state ?? 'unknown',
+        reportedAt: raw.last_updated ?? null,
+      })
+    } else if (entityId.startsWith('script.')) {
+      scripts.push({
+        id: entityId,
+        name: raw.attributes?.friendly_name || entityId.slice(7),
+        state: raw.state ?? 'off',
+        reportedAt: raw.last_updated ?? null,
+      })
+    }
   }
 
   return {
@@ -167,12 +233,28 @@ function normalize([states, deviceRegistry, entityRegistry, areaRegistry], inclu
       room: device.room || device.entities.find((entity) => entity.room)?.room || '未分配房间',
       entities: device.entities.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
     })).sort((a, b) => a.room.localeCompare(b.room, 'zh-CN') || a.name.localeCompare(b.name, 'zh-CN')),
+    scenes: scenes.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+    scripts: scripts.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
   }
 }
 
+export async function readCurrentMember(accessToken) {
+  const [user] = await readHomeAssistant(accessToken, [{ type: 'auth/current_user' }], '无法确认家庭成员身份。')
+  if (typeof user?.id !== 'string' || !user.id.trim() || user.is_active === false) {
+    throw new HomeAssistantError('无法确认家庭成员身份。')
+  }
+  return { id: user.id, isAdmin: user.is_admin === true || user.is_owner === true }
+}
+
 export async function readDevices(accessToken, { includeDiagnostics = false, signal } = {}) {
-  const registries = await readHomeAssistant(accessToken, registryQueries, 'Home Assistant 暂时无法提供完整的设备清单。', { signal })
-  return normalize(registries, includeDiagnostics)
+  const registries = await readHomeAssistant(accessToken, [...registryQueries, { type: 'get_config' }], 'Home Assistant 暂时无法提供完整的设备清单。', { signal })
+  return normalizeDevices(registries, includeDiagnostics)
+}
+
+export async function readRobotVideoBinding(accessToken, vacuumId, signal) {
+  const registries = await readHomeAssistant(accessToken, registryQueries, '无法核对扫地机器人与镜头。', { signal })
+  const matches = [...robotVideoBindings(registries).values()].filter((item) => item.vacuumId === vacuumId)
+  return matches.length === 1 ? matches[0] : null
 }
 
 export async function openCameraStream(accessToken, entityId, { signal } = {}) {
@@ -290,6 +372,79 @@ export async function setWaterDispenserPreset(accessToken, deviceId, { temperatu
   } catch {
     return { status: 'unconfirmed' }
   }
+}
+
+const forbiddenServiceDomains = new Set([
+  'lock', 'alarm_control_panel', 'camera', 'homeassistant', 'hassio',
+  'supervisor', 'system_log', 'recorder', 'persistent_notification',
+])
+
+export async function readEntityState(accessToken, entityId, { signal } = {}) {
+  if (typeof entityId !== 'string' || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(entityId)) return null
+  if (signal?.aborted) return null
+  try {
+    const response = await fetch(`${haOrigin}/api/states/${entityId}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: 'no-store',
+      redirect: 'error',
+      signal: humidityRequestSignal(signal),
+    })
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {})
+      return null
+    }
+    const raw = await response.json()
+    if (raw?.entity_id !== entityId) return null
+    return {
+      entityId,
+      state: raw.state ?? 'unknown',
+      attributes: visibleAttributes(raw),
+      lastUpdated: raw.last_updated ?? null,
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function callHomeAssistantService(accessToken, { domain, service, entityId, data = {}, readbackDelayMs = 300 }, { signal } = {}) {
+  if (typeof domain !== 'string' || !/^[a-z0-9_]+$/.test(domain) ||
+      typeof service !== 'string' || !/^[a-z0-9_]+$/.test(service)) {
+    throw new HomeAssistantError('无效的 Home Assistant 服务调用参数。', 400)
+  }
+  if (forbiddenServiceDomains.has(domain) || service === 'toggle' || service === 'reload') {
+    throw new HomeAssistantError(`安全策略禁止调用 ${domain}.${service}。`, 403)
+  }
+  if (entityId !== undefined && (typeof entityId !== 'string' || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(entityId))) {
+    throw new HomeAssistantError('无效的实体 ID。', 400)
+  }
+  if (signal?.aborted) throw new HomeAssistantError('设备控制请求已取消。', 408)
+
+  const payload = { ...(data && typeof data === 'object' ? data : {}), ...(entityId ? { entity_id: entityId } : {}) }
+  let response
+  try {
+    response = await fetch(`${haOrigin}/api/services/${domain}/${service}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      redirect: 'error',
+      signal: domain === 'vacuum' ? AbortSignal.any([AbortSignal.timeout(45_000), ...(signal ? [signal] : [])]) : humidityRequestSignal(signal),
+    })
+  } catch {
+    throw new HomeAssistantError('未能确认 Home Assistant 是否执行了设备控制。', 504)
+  }
+  response?.body?.cancel().catch(() => {})
+  if (response.status === 401) throw new HomeAssistantError('Home Assistant 授权已失效，请重新连接。', 401)
+  if (response.status === 403) throw new HomeAssistantError('当前 Home Assistant 账号无权执行该操作。', 403)
+  if (!response.ok) throw new HomeAssistantError('Home Assistant 拒绝了这次设备控制。', response.status >= 500 ? 504 : 400)
+
+  if (entityId && readbackDelayMs > 0 && !signal?.aborted) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, readbackDelayMs)
+      timer.unref()
+    })
+  }
+  const observed = entityId ? await readEntityState(accessToken, entityId, { signal }) : null
+  return { ok: true, status: response.status, observed }
 }
 
 export async function readDeviceDiagnostics(accessToken, device, { signal } = {}) {
