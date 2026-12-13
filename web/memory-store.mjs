@@ -2,9 +2,12 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import { createMemoryManager } from './memory-manager.mjs'
+import { createHouseholdReports } from './household-reports.mjs'
+import { createProactiveButler } from './proactive-butler.mjs'
+import { isSensitiveMemory } from './memory-extractor.mjs'
 
 const defaultDbPath = fileURLToPath(new URL('../runtime/butler.sqlite', import.meta.url))
-const allowedMemoryCategories = new Set(['preference', 'device_note', 'schedule', 'incident', 'summary'])
 const allowedSeverities = new Set(['info', 'warning', 'error'])
 const allowedEventKinds = new Set(['patrol', 'reminder', 'action'])
 const allowedTaskTypes = new Set(['reminder', 'patrol', 'action_confirm'])
@@ -15,7 +18,7 @@ function sanitizeText(value, maxLength) {
     return String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').trim().slice(0, maxLength)
 }
 
-export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim() || defaultDbPath) {
+export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim() || defaultDbPath, { habitClock } = {}) {
     if (dbPath !== ':memory:') {
         mkdirSync(dirname(dbPath), { recursive: true })
     }
@@ -34,14 +37,6 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_turns_session ON conversation_turns (session_key, id);
-
-        CREATE TABLE IF NOT EXISTS household_memory (
-            key TEXT PRIMARY KEY,
-            category TEXT NOT NULL,
-            value TEXT NOT NULL,
-            source TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
 
         CREATE TABLE IF NOT EXISTS patrol_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,22 +128,9 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
               LIMIT ?
           )
     `)
-    const upsertMemory = db.prepare(`
-        INSERT INTO household_memory (key, category, value, source, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET
-            category = excluded.category,
-            value = excluded.value,
-            source = excluded.source,
-            updated_at = excluded.updated_at
-    `)
-    const removeMemory = db.prepare('DELETE FROM household_memory WHERE key = ?')
-    const selectMemories = db.prepare(`
-        SELECT key, category, value, source, updated_at
-        FROM household_memory
-        ORDER BY updated_at DESC
-        LIMIT ?
-    `)
+    const manager = createMemoryManager(db, { habitClock })
+    const reports = createHouseholdReports(db)
+    const proactive = createProactiveButler(db)
     const insertPatrol = db.prepare(`
         INSERT INTO patrol_events (source, kind, severity, title, summary, evidence_json, acknowledged, created_at)
         VALUES (?, ?, ?, ?, ?, ?, 0, ?)
@@ -287,13 +269,17 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
 
     return {
         dbPath,
+        manager,
+        reports,
+        proactive,
         appendTurn(sessionKey, { role, content, tools = [] }) {
             if (role !== 'user' && role !== 'assistant') return
+            if (isSensitiveMemory(content)) return
             const text = sanitizeText(content, 4000)
             if (!text) return
             const now = new Date().toISOString()
             const serializedTools = Array.isArray(tools) && tools.length ? JSON.stringify(tools.slice(0, 12)) : null
-            insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now)
+            return insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now).lastInsertRowid
         },
         recentTurns(sessionKey = 'household', limit = 12) {
             const safeLimit = Math.max(1, Math.min(50, Number(limit) || 12))
@@ -312,30 +298,10 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             const safeKeep = Math.max(4, Math.min(100, Number(keep) || 24))
             deleteOldTurns.run(key, key, safeKeep)
         },
-        setMemory(key, { category = 'preference', value, source = 'user' }) {
-            const cleanKey = sanitizeText(key, 64)
-            const cleanValue = sanitizeText(value, 240)
-            if (!cleanKey || !cleanValue) throw new Error('记忆键与内容不能为空。')
-            const safeCategory = allowedMemoryCategories.has(category) ? category : 'preference'
-            const safeSource = sanitizeText(source, 32) || 'user'
-            const now = new Date().toISOString()
-            upsertMemory.run(cleanKey, safeCategory, cleanValue, safeSource, now)
-            return { key: cleanKey, category: safeCategory, value: cleanValue, source: safeSource, updatedAt: now }
-        },
-        deleteMemory(key) {
-            const result = removeMemory.run(sanitizeText(key, 64))
-            return result.changes > 0
-        },
-        listMemories(limit = 30) {
-            const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30))
-            return selectMemories.all(safeLimit).map((row) => ({
-                key: row.key,
-                category: row.category,
-                value: row.value,
-                source: row.source,
-                updatedAt: row.updated_at,
-            }))
-        },
+        // Compatibility for household-only callers (plugins and background patrol).
+        setMemory: manager.setShared,
+        deleteMemory: manager.deleteShared,
+        listMemories: manager.listShared,
         recordPatrolEvent({ source, kind = 'patrol', severity = 'info', title, summary, evidence = null }) {
             const cleanSource = sanitizeText(source, 64) || 'daemon'
             const safeKind = allowedEventKinds.has(kind) ? kind : 'patrol'
@@ -572,12 +538,15 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
                 createdAt: row.created_at,
             }))
         },
-        stats() {
+        stats(owner) {
             this.expirePendingActions()
-            const count = (sql) => Number(db.prepare(sql).get()?.n ?? 0)
+            const count = (sql, ...args) => Number(db.prepare(sql).get(...args)?.n ?? 0)
             return {
-                turnsCount: count('SELECT COUNT(*) AS n FROM conversation_turns'),
-                memoriesCount: count('SELECT COUNT(*) AS n FROM household_memory'),
+                turnsCount: owner ? count('SELECT COUNT(*) AS n FROM conversation_turns WHERE session_key=?', owner)
+                    : count('SELECT COUNT(*) AS n FROM conversation_turns'),
+                memoriesCount: owner ? count(`SELECT COUNT(*) AS n FROM household_memory
+                    WHERE (owner=? OR (owner='household' AND status='confirmed')) AND (expires_at IS NULL OR expires_at>?)`,
+                    owner, new Date().toISOString()) : count('SELECT COUNT(*) AS n FROM household_memory'),
                 unackedEventsCount: count('SELECT COUNT(*) AS n FROM patrol_events WHERE acknowledged = 0'),
                 activeSchedulesCount: count('SELECT COUNT(*) AS n FROM scheduled_tasks WHERE enabled = 1'),
                 pendingActionsCount: count("SELECT COUNT(*) AS n FROM pending_actions WHERE status = 'pending'"),

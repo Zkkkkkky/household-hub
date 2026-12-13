@@ -238,6 +238,14 @@ export function normalizeDevices([states, deviceRegistry, entityRegistry, areaRe
   }
 }
 
+export async function readCurrentMember(accessToken) {
+  const [user] = await readHomeAssistant(accessToken, [{ type: 'auth/current_user' }], '无法确认家庭成员身份。')
+  if (typeof user?.id !== 'string' || !user.id.trim() || user.is_active === false) {
+    throw new HomeAssistantError('无法确认家庭成员身份。')
+  }
+  return { id: user.id, isAdmin: user.is_admin === true || user.is_owner === true }
+}
+
 export async function readDevices(accessToken, { includeDiagnostics = false, signal } = {}) {
   const registries = await readHomeAssistant(accessToken, [...registryQueries, { type: 'get_config' }], 'Home Assistant 暂时无法提供完整的设备清单。', { signal })
   return normalizeDevices(registries, includeDiagnostics)

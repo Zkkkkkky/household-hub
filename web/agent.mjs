@@ -737,6 +737,10 @@ export function createHouseholdTools(runtime) {
                     outcome = { ...result, ...humidityFailure(error) }
                 }
                 const investigated = await diagnoseHumidityOutcome(outcome, target.item, runtime.getDiagnostics, { signal })
+                runtime.recordPresetAudit?.({
+                    source: 'chat', room: result.room, deviceName: result.name, entityId: entity.id,
+                    domain: 'humidifier', service: 'set_humidity', params: { humidity }, outcomeStatus: investigated.status,
+                })
                 const report = humidityRecoveryReport(investigated)
                 return jsonToolResult(investigated, report.length ? { humidityReport: report } : {})
             },
@@ -789,6 +793,10 @@ export function createHouseholdTools(runtime) {
                 runtime.state.waterPresetWriteAttempted = true
                 try {
                     const outcome = await runtime.setWaterDispenserPreset(target.item, preset, { signal })
+                    runtime.recordPresetAudit?.({
+                        source: 'chat', room: result.room, deviceName: result.name, entityId: target.item.id,
+                        domain: 'household_philips_water', service: 'set_preset', params: preset, outcomeStatus: outcome.status,
+                    })
                     return jsonToolResult({
                         ...result,
                         ...Object.fromEntries(Object.entries({
@@ -1005,9 +1013,9 @@ export function createHouseholdTools(runtime) {
     ]
 }
 
-export function historyToAgentMessages(history, model) {
+export function historyToAgentMessages(history, model, limit = 8) {
     const now = Date.now()
-    return history.slice(-8)
+    return history.slice(-limit)
         .filter(({ role, content }) => (role === 'user' || role === 'assistant') && typeof content === 'string')
         .map(({ role, content }, index) => {
             const text = content.slice(0, 4000)

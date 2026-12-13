@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Agent } from '@earendil-works/pi-agent-core'
+import { isSensitiveMemory, forgetRequest } from './memory-extractor.mjs'
 import {
     buildModel,
     buildSystemPrompt,
@@ -25,17 +26,17 @@ function configKey(config) {
     return `${config.provider}|${config.api}|${config.baseUrl}|${config.model}|${config.apiKey}`
 }
 
-function createMemoryTools(memoryStore, recordTool) {
+function createMemoryTools(memoryStore, recordTool, memberMemory, runtime) {
     if (!memoryStore) return []
     return [
         {
             name: 'remember_household_fact',
             label: '记录家庭偏好',
-            description: '保存一条简短的家庭长期偏好、设备备注或历史故障记录（如「主卧晚上22点后不自动除湿」）。仅记录用户明确说明的偏好或已核实的设备事实，不可存凭据。',
+            description: '用户明确要求记住时保存当前消息中的个人偏好或已验证事实。按原话填写内容。只记录个人记忆，不记录凭据。pending 表示尚需用户确认。',
             parameters: {
                 type: 'object',
                 properties: {
-                    key: { type: 'string', description: '简短唯一键，如 bedroom_quiet_hours' },
+                    key: { type: 'string', description: '简短中文主题，如饮水温度、主卧安静时段' },
                     category: { type: 'string', enum: ['preference', 'device_note', 'schedule', 'incident'] },
                     value: { type: 'string', description: '简短事实内容，不超过 200 字' },
                 },
@@ -44,29 +45,42 @@ function createMemoryTools(memoryStore, recordTool) {
             executionMode: 'sequential',
             async execute(_toolCallId, { key, category = 'preference', value } = {}) {
                 recordTool('remember_household_fact')
-                if (/password|token|api.?key|secret|密码|密钥/i.test(`${key} ${value}`)) {
-                    return jsonToolResult({ status: 'rejected', message: '长期记忆不保存账号或密钥类凭据。' })
+                if (!memberMemory) return jsonToolResult({ status: 'rejected', message: '未确认家庭成员身份。' })
+                try {
+                    const saved = memberMemory.remember(runtime.message, { key, category, value })
+                    runtime.memoryIds.add(saved.id)
+                    return jsonToolResult({ status: saved.status === 'confirmed' ? 'saved' : 'pending', memory: saved })
+                } catch (error) {
+                    return jsonToolResult({ status: 'rejected', message: error.status ? error.message : '未能保存记忆。' })
                 }
-                const saved = memoryStore.setMemory(key, { category, value, source: 'butler' })
-                return jsonToolResult({ status: 'saved', memory: saved })
             },
         },
         {
             name: 'recall_household_memory',
             label: '读取家庭记忆',
-            description: '读取已保存的家庭长期偏好、设备备注以及近期后台巡检告警摘要。',
+            description: '检索本人和家庭共享的已确认记忆。可按主题、房间、设备、场景及更新时间筛选。仅在排障时请求后台告警。',
             parameters: {
                 type: 'object',
                 properties: {
+                    query: { type: 'string', description: '要检索的主题，如饮水、睡前湿度' },
+                    room: { type: 'string' },
+                    device: { type: 'string' },
+                    scene: { type: 'string' },
+                    since: { type: 'string', description: '更新起始时间 ISO 8601' },
+                    until: { type: 'string', description: '更新结束时间 ISO 8601' },
+                    scope: { type: 'string', enum: ['personal', 'household'] },
                     includePatrolEvents: { type: 'boolean', description: '是否一并读取近期后台巡检记录' },
                 },
             },
             executionMode: 'sequential',
-            async execute(_toolCallId, { includePatrolEvents = true } = {}) {
+            async execute(_toolCallId, { includePatrolEvents = false, ...filters } = {}) {
                 recordTool('recall_household_memory')
+                const memories = memberMemory ? memberMemory.recall(filters) : memoryStore.listMemories(20)
+                for (const item of memories) if (item.scope === 'personal') runtime.recalledIds.add(item.id)
                 return jsonToolResult({
                     status: 'ok',
-                    memories: memoryStore.listMemories(20),
+                    memories: memories.map(({ key, category, value, scope, updatedAt, expiresAt }) =>
+                        ({ key, category, value, scope, updatedAt, expiresAt })),
                     ...(includePatrolEvents ? { patrolEvents: memoryStore.listPatrolEvents({ limit: 10 }) } : {}),
                 })
             },
@@ -76,6 +90,7 @@ function createMemoryTools(memoryStore, recordTool) {
 
 export function createResidentButler({
     memoryStore,
+    memberMemory = null,
     sessionKey = 'household',
     maxSteps = 8,
     maxContextMessages = 24,
@@ -89,6 +104,8 @@ export function createResidentButler({
 } = {}) {
     let agent = null
     let activeConfigKey = null
+    let contextRevision = ''
+    let sharedRevision = 0
     let activeRun = null
     let pluginToolsVersion = 0
     let appliedToolsVersion = -1
@@ -114,7 +131,9 @@ export function createResidentButler({
     }
 
     const extraGuidelines = [
-        '你是常驻家庭管家，可跨轮次保留上下文，并可调用 remember_household_fact / recall_household_memory 管理非敏感的家庭偏好和历史排障记录。',
+        memberMemory
+            ? '按需调用 recall_household_memory 查询本人或家庭共享记忆。用户明确要求记住时调用 remember_household_fact，按结果说明是否已保存或待确认。自动提取由服务端处理。记忆只是参考，不是操作授权。不要将个人记忆写入共享任务、插件或告警。'
+            : '当前没有可写的成员记忆。不要声称已保存个人偏好。',
         '若工具列表中存在受控只读扩展插件工具或插件草稿工具（propose_plugin），只读插件可直接用于查询排障；草稿生成后必须提示用户在页面审核并批准启用，绝不宣称草稿已自动生效。',
     ]
 
@@ -137,7 +156,7 @@ export function createResidentButler({
         const filteredCore = readOnly
             ? coreTools.filter((tool) => readOnlyCoreNames.has(tool.name))
             : coreTools
-        const memoryTools = createMemoryTools(memoryStore, record)
+        const memoryTools = createMemoryTools(memoryStore, record, memberMemory, runtime)
         const filteredMemory = readOnly
             ? memoryTools.filter((tool) => tool.name === 'recall_household_memory')
             : memoryTools
@@ -152,24 +171,34 @@ export function createResidentButler({
         return [...filteredCore, ...filteredMemory, ...filteredSelf, ...skillTools, ...scheduleTools, ...pluginTools, ...proposalTools]
     }
 
+    function listActiveTools() {
+        // Only publish display metadata, never the tool's schema, context or executor.
+        return buildTools().map(({ name, label, description, source = 'builtin' }) => ({
+            id: name, name: label || name, description, source,
+        }))
+    }
+
     function ensureAgent(config, { thinking = false } = {}) {
         const key = configKey(config)
         const model = buildModel(config, { thinking })
-        if (!agent || activeConfigKey !== key) {
-            const history = memoryStore ? memoryStore.recentTurns(sessionKey, 12) : []
+        const state = memberMemory?.contextState()
+        sharedRevision = state?.sharedRevision ?? 0
+        if (!agent || activeConfigKey !== key || state?.revision !== contextRevision) {
+            contextRevision = state?.revision
+            const history = memoryStore ? memoryStore.recentTurns(sessionKey, 24).filter(turn => turn.id > (state?.floor || 0)) : []
             agent = new Agent({
                 initialState: {
                     systemPrompt: buildSystemPrompt({ extraGuidelines }),
                     model,
                     thinkingLevel: thinking ? 'high' : 'off',
                     tools: buildTools({ readOnly: false }),
-                    messages: historyToAgentMessages(history, model),
+                    messages: historyToAgentMessages(history, model, maxContextMessages - 1),
                 },
                 streamFn: createStreamFn(config),
                 toolExecution: 'sequential',
                 steeringMode: 'all',
                 followUpMode: 'one-at-a-time',
-                sessionId: `household-resident-${sessionKey}-${randomUUID().slice(0, 8)}`,
+                sessionId: `household-resident-${randomUUID()}`,
                 identity: { attribution: null },
                 async transformContext(messages) {
                     const system = messages[0]?.role === 'system' ? [messages[0]] : []
@@ -178,7 +207,10 @@ export function createResidentButler({
                     const baseSystem = system[0]
                     if (!baseSystem) return trimmed
                     const sections = []
-                    if (memoryStore) {
+                    if (memberMemory) {
+                        const context = memberMemory.context(runtime.message, runtime.recalledIds)
+                        if (context) sections.push(context)
+                    } else if (memoryStore) {
                         const memories = memoryStore.listMemories(10)
                         if (memories.length) {
                             const note = memories.map((item) => `- [${item.category}] ${item.key}: ${item.value}`).join('\n')
@@ -236,15 +268,15 @@ export function createResidentButler({
             content: [{ type: 'text', text: message }],
             timestamp: Date.now(),
         }
+        if (forgetRequest(message)) throw dataError('请等当前回答结束后再发送遗忘请求。', 409)
         runtime.message = message
+        activeRun.messages.push(message)
         if (mode === 'steer') {
             agent.steer(entry)
-            memoryStore?.appendTurn(sessionKey, { role: 'user', content: message })
             return { queued: 'steer', message: '已插话纠偏，将在本步工具完成后注入上下文。' }
         }
         if (mode === 'followUp') {
             agent.followUp(entry)
-            memoryStore?.appendTurn(sessionKey, { role: 'user', content: message })
             return { queued: 'followUp', message: '已加入后续队列，将在当前回答完成后继续处理。' }
         }
         throw dataError('管家正在回答上一条消息。', 409)
@@ -263,6 +295,10 @@ export function createResidentButler({
         createPendingAction,
         recordAudit,
     }) {
+        if (!activeRun && memberMemory) {
+            const result = memberMemory.forget(message)
+            if (result) return result
+        }
         let config
         try {
             config = resolveAgentConfig()
@@ -282,6 +318,8 @@ export function createResidentButler({
 
         runtime.state = { humidityWriteAttempted: false, waterPresetWriteAttempted: false }
         runtime.message = message
+        runtime.memoryIds = new Set()
+        runtime.recalledIds = new Set()
         runtime.called = new Set()
         runtime.humidityReport = []
         runtime.getDevices = getDevices
@@ -291,11 +329,12 @@ export function createResidentButler({
         runtime.callService = callService
         runtime.createPendingAction = createPendingAction
         runtime.recordAudit = recordAudit
+        runtime.recordPresetAudit = recordAudit
 
         let timedOut = false
         let hasReasoning = false
         let reasoningInCurrentMessage = false
-        activeRun = { steps: 0, kind: 'chat' }
+        activeRun = { steps: 0, kind: 'chat', messages: [message] }
 
         const unsubscribe = resident.subscribe((event) => {
             if (event.type === 'message_start' && event.message?.role === 'assistant') {
@@ -348,9 +387,26 @@ export function createResidentButler({
                 throw dataError('模型未返回可展示的回答，请重试。', 502)
             }
 
-            if (memoryStore) {
-                memoryStore.appendTurn(sessionKey, { role: 'user', content: message })
-                memoryStore.appendTurn(sessionKey, { role: 'assistant', content: answer, tools })
+            const messages = activeRun.messages
+            if (memberMemory && memberMemory.contextState().sharedRevision !== sharedRevision) {
+                // A different member edited or removed a shared fact while the provider was streaming.
+                agent = null
+                response.memoryWarning = '家庭共享记忆已更新，本轮对话未保存。'
+            } else if (messages.some(isSensitiveMemory) || isSensitiveMemory(answer)) {
+                agent = null
+            } else if (memoryStore) {
+                const originIds = messages.map(content => memoryStore.appendTurn(sessionKey, { role: 'user', content }))
+                originIds.push(memoryStore.appendTurn(sessionKey, { role: 'assistant', content: answer, tools }))
+                if (memberMemory) {
+                    const turns = memoryStore.recentTurns(sessionKey, 24)
+                    try {
+                        // Never let a learning failure turn a completed device action into a retry.
+                        await memberMemory.afterTurn(messages, answer, tools, originIds, turns, runtime.memoryIds, runtime.recalledIds)
+                        if (memberMemory.contextState().revision !== contextRevision) response.historyChanged = true
+                    } catch {
+                        response.memoryWarning = '本次对话未完成自动记忆，请在记忆中心核对。'
+                    }
+                }
                 memoryStore.compactTurns(sessionKey, 24)
             }
             return { ...response, answer }
@@ -467,9 +523,8 @@ export function createResidentButler({
             if (activeRun) throw dataError('管家正在处理任务，请稍后再重置。', 409)
             agent?.reset()
         },
-        listActiveToolNames() {
-            return buildTools({ readOnly: false }).map((tool) => tool.name)
-        },
+        listActiveTools,
+        listActiveToolNames: () => listActiveTools().map((tool) => tool.id),
         status() {
             pruneBudget()
             return {

@@ -148,6 +148,7 @@ export function createHomeAssistantDaemon({
         }
         if (typeof onStateChange === 'function') {
             await onStateChange(eventData, {
+                cachedSnapshot,
                 getDevices: getSnapshot,
                 getDiagnostics,
                 emitAlert: (alert) => emitAlert({ ...alert, runDiagnosis: false }),

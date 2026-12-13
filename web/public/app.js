@@ -58,6 +58,14 @@ const reminderToastTitle = byId('reminder-toast-title')
 const reminderToastBody = byId('reminder-toast-body')
 const reminderToastClose = byId('reminder-toast-close')
 const workspace = document.querySelector('.workspace')
+const workbench = document.querySelector('.workbench')
+const capabilityPanel = byId('capabilities')
+let capabilities
+const memoryPanel = byId('memory')
+let memoryCenter
+let proactive
+let historyRevision = 0
+const accountEvents = typeof BroadcastChannel === 'function' ? new BroadcastChannel('household-login') : null
 const singlePanelLayout = window.matchMedia('(max-width: 900px)')
 const deviceBoard = byId('devices')
 const deviceTools = document.querySelector('.device-tools')
@@ -127,12 +135,12 @@ const deviceIcons = {
     home: 'M3 10 12 3l9 7v10h-6v-6H9v6H3Z',
 }
 
-function deviceIcon(kind) {
+function lineIcon(pathData) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
     svg.setAttribute('class', 'line-icon')
     svg.setAttribute('viewBox', '0 0 24 24')
     const path = document.createElementNS(svg.namespaceURI, 'path')
-    path.setAttribute('d', deviceIcons[kind] || deviceIcons.home)
+    path.setAttribute('d', pathData)
     svg.append(path)
     return svg
 }
@@ -207,7 +215,7 @@ async function requestChat(message, thinking, onReasoning) {
     const response = await request('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: thinking ? 'application/x-ndjson' : 'application/json' },
-        body: JSON.stringify({ message, thinking }),
+        body: JSON.stringify({ message, thinking, sessionStamp: state.session?.sessionStamp }),
     })
     if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/x-ndjson')) {
         return jsonResponse(response)
@@ -274,7 +282,7 @@ function renderSession() {
             notice = '在本机服务配置 Agent 模型后即可对话。配置方法见项目 README。'
         } else {
             agentStatus = state.session.agentModel || 'Agent 已就绪'
-            notice = '排障时，设备状态、相关日志摘要和厂商错误码会发送给已配置的模型。'
+            notice = '对话和相关记忆会发送给已配置的模型。排障时还会发送设备状态、日志摘要和厂商错误码。'
         }
     } else if (state.sessionError) {
         agentStatus = '服务不可用'
@@ -290,6 +298,8 @@ function renderSession() {
     omni?.render({
         enabled: authenticated && !state.signingOut && !state.sending && !voice.busy,
         configured: state.session?.omniConfigured,
+        voiceMemory: state.session?.voiceMemory,
+        sessionStamp: state.session?.sessionStamp,
     })
     const canChooseMode = authenticated && configured && !state.signingOut && !omni?.active
     thinkingMode.disabled = !canChooseMode
@@ -391,7 +401,7 @@ function createCard(device) {
     const glyph = element('span', 'device-glyph', device.philipsWater ? '水' : deviceTypes.get(primary?.domain)?.label || '家')
     glyph.setAttribute('aria-hidden', 'true')
     glyph.dataset.kind = device.philipsWater ? 'water' : primary?.domain ?? ''
-    glyph.append(deviceIcon(glyph.dataset.kind))
+    glyph.append(lineIcon(deviceIcons[glyph.dataset.kind] || deviceIcons.home))
     const header = element('span', 'card-header')
     const arrow = element('span', 'card-arrow')
     arrow.setAttribute('aria-hidden', 'true')
@@ -1065,6 +1075,9 @@ function clearConnection(error = '') {
     pendingActions = []
     scheduleRecords = []
     skillRecords = []
+    capabilities?.reset(error)
+    memoryCenter?.reset(error)
+    proactive?.reset()
     toolsToggle.setAttribute('aria-expanded', 'false')
     reminderToast.hidden = true
     renderPatrol()
@@ -1180,9 +1193,10 @@ function showReasoning(item) {
     return { summary, text }
 }
 
-function completeMessage(item, { answer, tools, humidityReport }) {
+function completeMessage(item, { answer, tools, humidityReport, memoryWarning }) {
     const bubble = item.querySelector('.chat-content')
     bubble.querySelector('.chat-answer').textContent = answer
+    if (memoryWarning) bubble.append(element('p', 'notice notice-error', memoryWarning))
     const checks = Array.isArray(humidityReport)
         ? humidityReport.filter((line) => typeof line === 'string' && line.trim())
         : []
@@ -1485,6 +1499,75 @@ function renderSchedules() {
     }))
 }
 
+async function refreshProactive() {
+    if (!state.session?.authenticated || state.signingOut || document.hidden) return
+    if (!proactive) {
+        try {
+            const { createProactive } = await import('./proactive.js')
+            proactive ??= createProactive({
+                byId, element, jsonRequest,
+                sessionStamp: () => !state.signingOut && state.session?.sessionStamp,
+                onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
+                onApplied: refreshAfterControl,
+            })
+        } catch {
+            showNotice(agentNotice, '管家建议加载失败，请刷新页面。')
+            return
+        }
+    }
+    await proactive.load()
+}
+
+function setVoiceMemory(enabled) {
+    if (!state.session?.authenticated || state.session.voiceMemory === enabled) return
+    state.session.voiceMemory = enabled
+    renderSession()
+}
+
+async function showMemory() {
+    if (memoryPanel.hidden) return
+    if (!memoryCenter) {
+        try {
+            const { createMemoryCenter } = await import('./memory.js')
+            memoryCenter ??= createMemoryCenter({
+                byId, element, jsonRequest,
+                formatTime: value => formatTime(value, calendar),
+                sessionStamp: () => state.session?.sessionStamp,
+                onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
+                onChanged: () => void refreshHistory(),
+                onVoiceMemory: setVoiceMemory,
+            })
+        } catch {
+            byId('memory-status').textContent = '无法加载记忆中心，请刷新页面。'
+            return
+        }
+    }
+    if (state.session?.authenticated) await memoryCenter.load()
+    else memoryCenter.reset(state.sessionError || (state.session ? '' : '正在检查连接…'))
+}
+
+async function showCapabilities() {
+    if (capabilityPanel.hidden) return
+    if (!capabilities) {
+        try {
+            const { createCapabilities } = await import('./capabilities.js')
+            capabilities ??= createCapabilities({
+                byId, element, lineIcon, jsonRequest, formatTime,
+                agentConfigured: state.session?.agentConfigured,
+                onExpired: () => clearConnection('授权已失效，请重新连接。'),
+            })
+        } catch {
+            byId('capability-status').textContent = '无法加载能力清单，请刷新页面。'
+            return
+        }
+    }
+    if (state.session?.authenticated) {
+        await capabilities.load()
+    } else {
+        capabilities.reset(state.sessionError || (state.session ? '' : '正在检查连接…'))
+    }
+}
+
 function renderSkills() {
     skillBox.hidden = skillRecords.length === 0
     if (skillBox.hidden) return
@@ -1501,9 +1584,48 @@ function renderSkills() {
     }))
 }
 
+function renderHistory(history, reply) {
+    if (history && history.sessionStamp !== state.session?.sessionStamp) {
+        clearConnection('登录状态已变化，请重新连接。')
+        return
+    }
+    if (history) setVoiceMemory(history.voiceMemory === true)
+    if (!thread.contains(agentWelcome)) return
+    const turns = Array.isArray(history?.turns) ? history.turns : []
+    for (const turn of turns) {
+        const item = appendMessage(turn.role, turn.content)
+        if (turn.role === 'assistant') voice.addReply(item, turn.content)
+        if (turn.role === 'assistant' && turn.tools?.length) {
+            completeMessage(item, { answer: turn.content, tools: turn.tools })
+        }
+    }
+    if (reply && turns.at(-1)?.content !== reply.answer) {
+        const item = appendMessage('assistant', reply.answer)
+        completeMessage(item, reply)
+        voice.addReply(item, reply.answer, true)
+    }
+}
+
+async function refreshHistory(reply) {
+    const generation = state.generation
+    const revision = ++historyRevision
+    thread.replaceChildren(agentWelcome)
+    callMessages.clear()
+    try {
+        const history = await jsonRequest('/api/chat/history')
+        if (generation === state.generation && revision === historyRevision) renderHistory(history, reply)
+    } catch (error) {
+        if (generation !== state.generation || revision !== historyRevision) return
+        if (error.status === 401) return clearConnection('登录状态已变化，请重新连接。')
+        renderHistory(null, reply)
+        showNotice(agentNotice, '对话记录刷新失败，请稍后重新加载页面。')
+    }
+}
+
 async function loadResidentState() {
     if (!state.session?.authenticated) return
     const generation = state.generation
+    const revision = historyRevision
     try {
         const [historyData, patrolData, pluginData, pendingData, scheduleData, skillData] = await Promise.all([
             jsonRequest('/api/chat/history').catch(() => null),
@@ -1514,15 +1636,8 @@ async function loadResidentState() {
             jsonRequest('/api/skills').catch(() => null),
         ])
         if (generation !== state.generation) return
-        if (Array.isArray(historyData?.turns) && historyData.turns.length && thread.contains(agentWelcome)) {
-            for (const turn of historyData.turns) {
-                const item = appendMessage(turn.role, turn.content)
-                if (turn.role === 'assistant') voice.addReply(item, turn.content)
-                if (turn.role === 'assistant' && Array.isArray(turn.tools) && turn.tools.length) {
-                    completeMessage(item, { answer: turn.content, tools: turn.tools })
-                }
-            }
-        }
+        if (revision === historyRevision) renderHistory(historyData)
+        if (generation !== state.generation) return
         if (Array.isArray(patrolData?.events)) {
             patrolEvents = patrolData.events
             renderPatrol()
@@ -1577,6 +1692,7 @@ async function loadResidentState() {
                 }
             })
             eventSource.addEventListener('plugins', async () => {
+                if (state.session?.authenticated) void capabilities?.load()
                 const latest = await jsonRequest('/api/plugins').catch(() => null)
                 if (Array.isArray(latest?.plugins)) {
                     pluginRecords = latest.plugins
@@ -1601,10 +1717,12 @@ async function sendMessage() {
             await jsonRequest('/api/chat', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message, mode: 'steer' }),
+                body: JSON.stringify({ message, mode: 'steer', sessionStamp: state.session?.sessionStamp }),
             })
         } catch (error) {
-            if (generation === state.generation) showNotice(agentNotice, error.message)
+            if (generation !== state.generation) return
+            if (error.status === 401) return clearConnection('登录状态已变化，请重新连接。')
+            showNotice(agentNotice, error.message)
         }
         return
     }
@@ -1626,6 +1744,10 @@ async function sendMessage() {
         })
         if (generation !== state.generation) return
         if (typeof reply?.answer !== 'string' || !reply.answer.trim()) throw new Error('家庭管家没有返回可展示的回答。')
+        if (reply.historyChanged || !thread.contains(pending)) {
+            await refreshHistory(reply)
+            return
+        }
         updateThread(() => {
             if (reasoning) reasoning.summary.textContent = '思考过程'
             completeMessage(pending, reply)
@@ -1664,7 +1786,22 @@ async function sendMessage() {
         if (generation === state.generation) {
             state.sending = false
             renderSession()
+            if (!memoryPanel.hidden) void memoryCenter?.load()
         }
+    }
+}
+
+// A different tab can replace the shared login cookie while this page is still open.
+async function verifySession() {
+    const stamp = state.session?.sessionStamp
+    if (!stamp || state.signingOut) return
+    try {
+        const current = await jsonRequest('/api/session')
+        if (stamp !== state.session?.sessionStamp || stamp === current?.sessionStamp) return
+        clearConnection('登录状态已变化，请重新连接。')
+        if (current?.authenticated) location.reload()
+    } catch {
+        // A temporary network error does not prove a login change.
     }
 }
 
@@ -1676,11 +1813,15 @@ async function start() {
     try {
         state.session = await jsonRequest('/api/session')
         if (!state.session) throw new Error('服务返回的连接状态无法识别。')
+        accountEvents?.postMessage('check')
     } catch (error) {
         state.sessionError = error.message
     }
     renderSession()
     renderDevices()
+    void showCapabilities()
+    void showMemory()
+    void refreshProactive()
     if (state.session?.authenticated && 'omniConfigured' in state.session) {
         try {
             const { createOmni } = await import('./omni.js')
@@ -1693,7 +1834,7 @@ async function start() {
                 })
             }
             omni = createOmni({
-                byId, picker,
+                byId, picker, jsonRequest,
                 beforeStart() {
                     voice.stop()
                     callMessages.clear()
@@ -1708,7 +1849,7 @@ async function start() {
             showNotice(agentNotice, '实时通话组件加载失败，请刷新页面。')
         }
     }
-    await Promise.all([loadDevices(), loadResidentState()])
+    await Promise.all([!workbench.hidden && loadDevices(), loadResidentState()])
 }
 
 async function disconnect() {
@@ -1724,19 +1865,24 @@ async function disconnect() {
         clearConnection()
     } catch (error) {
         if (error.status === 401) clearConnection()
+        else if (error.status === 502) clearConnection('无法确认 Home Assistant 是否已撤销授权，请重新连接。')
         else {
             state.deviceError = error.message
             renderDevices()
         }
     } finally {
         state.signingOut = false
+        if (!state.session?.authenticated) accountEvents?.postMessage('check')
         renderSession()
     }
 }
 
 function markNavigation() {
-    const page = location.hash === '#agent' ? 'agent' : 'devices'
+    const route = location.hash.slice(1)
+    const page = ['agent', 'capabilities', 'memory'].includes(route) ? route : 'devices'
+    const standalone = page === 'capabilities' || page === 'memory'
     const previous = workspace.dataset.page
+    const leavingStandalone = previous === 'capabilities' || previous === 'memory'
     const singlePanel = singlePanelLayout.matches
     if (singlePanel && snapshotTime.parentElement !== byId('device-overview')) {
         byId('device-overview').prepend(snapshotTime)
@@ -1744,17 +1890,31 @@ function markNavigation() {
         roomFilters.before(snapshotTime)
     }
     workspace.dataset.page = page
-    if (singlePanel && page !== 'agent') {
+    signIn.href = standalone ? '/auth/login?view=' + page : '/auth/login'
+    workbench.hidden = standalone
+    capabilityPanel.hidden = page !== 'capabilities'
+    memoryPanel.hidden = page !== 'memory'
+    if (standalone || (singlePanel && page !== 'agent')) {
+        proactive?.close()
         omni?.stop()
         voice.stop()
+    } else if (previous !== page) {
+        void refreshProactive()
     }
-    byId('workspace-title').textContent = singlePanel && page === 'agent' ? '管家对话' : '全屋设备'
+    byId('workspace-title').textContent = page === 'memory' ? '记忆中心' : page === 'capabilities' ? '管家能力'
+        : singlePanel && page === 'agent' ? '管家对话' : '全屋设备'
     for (const link of document.querySelectorAll('.nav-link')) {
-        if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel ? 'page' : 'location')
+        if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel || standalone ? 'page' : 'location')
         else link.removeAttribute('aria-current')
     }
-    if (singlePanel && previous !== page) window.scrollTo(0, 0)
-    if (singlePanel && page === 'agent' && cameraFeed?.view === homeCamera) {
+    if (previous !== page) {
+        if (singlePanel || standalone || leavingStandalone) window.scrollTo(0, 0)
+        if (previous === 'memory') memoryCenter?.reset()
+        if (page === 'memory' && (state.session || state.sessionError)) void showMemory()
+        if (page === 'capabilities' && (state.session || state.sessionError)) void showCapabilities()
+        if (leavingStandalone && !standalone) void loadDevices()
+    }
+    if ((standalone || (singlePanel && page === 'agent')) && cameraFeed?.view === homeCamera) {
         homeCameraAutoplay = true
         stopCamera(homeCamera)
     }
@@ -1836,7 +1996,11 @@ window.addEventListener('pagehide', () => {
     stopCamera(cameraFeed?.view)
 })
 window.addEventListener('pageshow', (event) => {
-    if (event.persisted) autoplayHomeCamera()
+    if (event.persisted) void verifySession().then(autoplayHomeCamera)
+})
+accountEvents?.addEventListener('message', verifySession)
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) void verifySession().then(refreshProactive)
 })
 for (const prompt of prompts) {
     prompt.addEventListener('click', () => {
@@ -1865,9 +2029,15 @@ messageInput.addEventListener('keydown', (event) => {
 })
 window.addEventListener('hashchange', markNavigation)
 singlePanelLayout.addEventListener('change', markNavigation)
+window.setInterval(refreshProactive, 60_000)
 window.setInterval(() => {
     if (pendingActions.some((item) => Date.parse(item.expiresAt) <= Date.now())) renderPendingActions()
-    if (!document.hidden && !detailEntities.contains(document.activeElement)) void loadDevices()
+    if (document.hidden) return
+    if (!capabilityPanel.hidden) {
+        if (state.session?.authenticated && !state.signingOut) void capabilities?.load()
+    } else if (!memoryPanel.hidden) {
+        if (state.session?.authenticated && !state.signingOut && !memoryPanel.contains(document.activeElement)) void memoryCenter?.load()
+    } else if (!detailEntities.contains(document.activeElement)) void loadDevices()
 }, 30_000)
 markNavigation()
 void start()

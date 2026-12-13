@@ -10,7 +10,7 @@ class Button extends EventTarget {
     click() { this.dispatchEvent(new Event('click')) }
 }
 
-function fixture(t, { configured = true, start = async () => true, picker } = {}) {
+function fixture(t, { configured = true, start = async () => true, picker, voiceMemory = false, jsonRequest } = {}) {
     const sockets = []
     const devices = []
     class Socket {
@@ -20,8 +20,9 @@ function fixture(t, { configured = true, start = async () => true, picker } = {}
         bufferedAmount = 0
         send = t.mock.fn()
         close = t.mock.fn()
-        constructor(url) {
+        constructor(url, protocol) {
             this.url = url
+            this.protocol = protocol
             sockets.push(this)
         }
         event(type, data) { this.onmessage({ data: JSON.stringify({ type, ...data }) }) }
@@ -34,14 +35,14 @@ function fixture(t, { configured = true, start = async () => true, picker } = {}
         if (!nodes.has(id)) nodes.set(id, new Button())
         return nodes.get(id)
     }
-    const options = { enabled: true, configured }
+    const options = { enabled: true, configured, voiceMemory, sessionStamp: 'demo-session' }
     const beforeStart = t.mock.fn()
     const onTranscript = t.mock.fn()
     const onControlResult = t.mock.fn()
     const onExpired = t.mock.fn()
     const onChange = t.mock.fn(() => omni.render(options))
     const omni = createOmni({
-        byId, beforeStart, onTranscript, onControlResult, onExpired, onChange, picker,
+        byId, beforeStart, onTranscript, onControlResult, onExpired, onChange, picker, jsonRequest,
         createAudio(callbacks) {
             const device = { ...callbacks, start: t.mock.fn(start), play: t.mock.fn(), interrupt: t.mock.fn(), stop: t.mock.fn() }
             devices.push(device)
@@ -52,6 +53,7 @@ function fixture(t, { configured = true, start = async () => true, picker } = {}
     t.after(() => omni.stop())
     return {
         omni, sockets, devices, beforeStart, onTranscript, onControlResult, onExpired, onChange,
+        memory: byId('omni-memory'), personal: byId('omni-personal'), options,
         toggle: byId('omni-toggle'), label: byId('omni-label'), mute: byId('omni-mute'), status: byId('omni-status'),
     }
 }
@@ -67,6 +69,82 @@ test('unconfigured and insecure calls never request microphone access', t => {
     assert.equal(ui.devices.length, 0)
     assert.equal(ui.sockets.length, 0)
     assert.equal(ui.beforeStart.mock.callCount(), 0)
+})
+
+test('personal memory needs account opt-in, per-call consent, microphone access and a fresh one-time grant', async t => {
+    const permission = Promise.withResolvers()
+    const grant = Promise.withResolvers()
+    const jsonRequest = t.mock.fn(() => grant.promise)
+    const ui = fixture(t, {
+        picker: { voice: 'Sunny', stop() {} }, start: () => permission.promise, jsonRequest,
+    })
+    assert.equal(ui.memory.hidden, true)
+    assert.equal(ui.personal.disabled, true)
+    ui.options.voiceMemory = true
+    ui.omni.render(ui.options)
+    assert.equal(ui.memory.hidden, false)
+    assert.equal(ui.personal.checked, false)
+    assert.match(ui.status.textContent, /共享记忆/)
+    ui.personal.checked = true
+    ui.personal.dispatchEvent(new Event('change'))
+    assert.match(ui.status.textContent, /近期话题/)
+    ui.toggle.click()
+    assert.equal(ui.memory.hidden, true)
+    assert.equal(ui.personal.checked, false)
+    assert.equal(jsonRequest.mock.callCount(), 0)
+    permission.resolve(true)
+    await setImmediate()
+    const [url, options] = jsonRequest.mock.calls[0].arguments
+    assert.equal(url, '/api/voice/memory-access')
+    assert.equal(options.method, 'POST')
+    assert.deepEqual(JSON.parse(options.body), { sessionStamp: 'demo-session' })
+    assert.equal(ui.sockets.length, 0)
+    const protocol = 'household-memory.' + 'q'.repeat(43)
+    grant.resolve({ ok: true, protocol })
+    await setImmediate()
+    assert.equal(ui.sockets[0].url, 'wss://example.test:8443/api/voice/realtime?voice=Sunny&personal=1')
+    assert.equal(ui.sockets[0].protocol, protocol)
+    ui.sockets[0].event('ready')
+    assert.match(ui.status.textContent, /个人记忆已启用/)
+    ui.omni.stop()
+    assert.equal(ui.personal.checked, false)
+    assert.match(ui.status.textContent, /共享记忆/)
+    ui.toggle.click()
+    await setImmediate()
+    assert.equal(ui.sockets[1].url, 'wss://example.test:8443/api/voice/realtime?voice=Sunny')
+    assert.equal(ui.sockets[1].protocol, undefined)
+    assert.equal(jsonRequest.mock.callCount(), 1)
+})
+
+test('failed, expired, cancelled and stale personal access cannot open a call or retain consent', async t => {
+    const pending = Promise.withResolvers()
+    const grants = [{ ok: false }, Object.assign(new Error('expired'), { status: 401 }), pending.promise]
+    const jsonRequest = t.mock.fn(async () => {
+        const value = grants.shift()
+        if (value instanceof Error) throw value
+        return value
+    })
+    const ui = fixture(t, { voiceMemory: true, jsonRequest })
+    for (let index = 0; index < 3; index++) {
+        ui.personal.checked = true
+        ui.toggle.click()
+        await setImmediate()
+        if (index === 2) {
+            ui.options.sessionStamp = 'other'
+            ui.omni.render(ui.options)
+            assert.equal(jsonRequest.mock.calls[2].arguments[1].signal.aborted, true)
+            pending.resolve({ ok: true })
+            await setImmediate()
+        }
+        assert.equal(ui.omni.active, false)
+        assert.equal(ui.devices[index].stop.mock.callCount(), 1)
+        assert.equal(ui.personal.checked, false)
+        assert.equal(ui.sockets.length, 0)
+    }
+    assert.equal(ui.onExpired.mock.callCount(), 1)
+    ui.personal.checked = true
+    ui.omni.stop()
+    assert.equal(ui.personal.checked, false)
 })
 
 test('a call stops the preview before microphone access and only sends a selected voice', async t => {

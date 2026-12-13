@@ -6,7 +6,7 @@ import https from 'node:https'
 import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import { join } from 'node:path'
-import { Duplex } from 'node:stream'
+import { Duplex, Readable } from 'node:stream'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { modelDir } from './voice-model.mjs'
@@ -78,10 +78,11 @@ async function dashboard(t, defaultVoice) {
         if (site === secure) headers['x-forwarded-proto'] = 'https'
         const remoteAddress = site === lan ? '192.168.50.12' : local.hostname
 
-        function send(url, cookie, method = 'GET', extraHeaders = {}) {
+        function send(url, cookie, method = 'GET', extraHeaders = {}, body) {
             return new Promise(resolve => {
-                const request = new http.IncomingMessage({ remoteAddress })
-                Object.assign(request, { url, method, headers: { ...headers, cookie, ...extraHeaders } })
+                const request = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : [])
+                Object.assign(request, { url, method, socket: { remoteAddress }, headers: { ...headers, cookie, ...extraHeaders } })
+                if (body) request.headers['content-type'] = 'application/json'
                 const response = new http.ServerResponse(request)
                 response.end = data => resolve({ status: response.statusCode, headers: response.getHeaders(), data })
                 server.emit('request', request, response)
@@ -95,7 +96,7 @@ async function dashboard(t, defaultVoice) {
             return callback.headers['set-cookie'].find(value => value.startsWith('household_session=')).split(';')[0]
         }
 
-        function upgrade(cookie, origin = site.origin, url = path) {
+        function upgrade(cookie, origin = site.origin, url = path, protocol) {
             const writes = []
             const socket = new Duplex({
                 read() {},
@@ -113,6 +114,7 @@ async function dashboard(t, defaultVoice) {
                 ...headers, cookie, origin, connection: 'Upgrade', upgrade: 'websocket',
                 'sec-websocket-version': '13', 'sec-websocket-key': Buffer.alloc(16).toString('base64'),
             }
+            if (protocol) request.headers['sec-websocket-protocol'] = protocol
             const handled = server.emit('upgrade', request, socket, Buffer.alloc(0))
             return { handled, socket, writes, status: Number(writes[0]?.toString().split(' ')[1]) }
         }
@@ -174,6 +176,84 @@ test('Omni upgrades are origin-bound and stop on logout', { timeout: 10000 }, as
     assert.equal(mobile.upgrade(phoneCookie, secure.origin, path + '?voice=Liora+Mira').status, 409)
     assert.equal((await mobile.send('/api/logout', phoneCookie, 'POST')).status, 200)
     assert.equal(abort.mock.callCount(), 2)
+})
+
+test('personal voice needs a fresh session-specific grant and honors revocation across logins', { timeout: 10000 }, async t => {
+    class IdentitySocket extends EventTarget {
+        constructor() {
+            super()
+            this.queue({ type: 'auth_required' })
+        }
+        queue(message) {
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })))
+        }
+        send(json) {
+            const { id, type } = JSON.parse(json)
+            if (type === 'auth') return this.queue({ type: 'auth_ok' })
+            assert.equal(type, 'auth/current_user')
+            this.queue({ type: 'result', id, success: true, result: { id: 'alpha', is_admin: true } })
+        }
+        close() {}
+    }
+    t.mock.method(globalThis, 'WebSocket', function () { return new IdentitySocket() })
+    const { send, upgrade, login, upstream, abort } = (await dashboard(t, 'Tina'))(local)
+    const access = '/api/voice/memory-access'
+    const personal = path + '?voice=Sunny&personal=1'
+    const first = await login()
+    const second = await login()
+    const stamp = async cookie => JSON.parse((await send('/api/session', cookie)).data).sessionStamp
+    const sessionStamp = await stamp(first)
+    const grant = () => send(access, first, 'POST', {}, { sessionStamp })
+    const authorize = async () => {
+        const response = await grant()
+        assert.equal(response.status, 200)
+        const { protocol } = JSON.parse(response.data)
+        assert.match(protocol, /^household-memory\.[a-zA-Z0-9_-]{43}$/)
+        return protocol
+    }
+    const connect = protocol => upgrade(first, local.origin, personal, protocol)
+    const allow = async voiceMemory => send('/api/memories', second, 'POST', {}, {
+        action: 'settings', sessionStamp: await stamp(second), voiceMemory,
+    })
+    assert.equal((await send(access, undefined, 'POST')).status, 401)
+    assert.equal((await send(access, second, 'POST', {}, { sessionStamp })).status, 401)
+    assert.equal((await grant()).status, 403)
+    assert.equal(upgrade(first, local.origin, personal).status, 403)
+    for (const suffix of ['?personal=0', '?personal=1&personal=1', '?personal=1&other=1']) {
+        assert.equal(upgrade(first, local.origin, path + suffix).status, 404)
+    }
+    assert.equal((await allow(true)).status, 200)
+    assert.equal(JSON.parse((await send('/api/chat/history', first)).data).voiceMemory, true)
+    const expired = await authorize()
+    const otherTab = await send(access, second, 'POST', {}, { sessionStamp: await stamp(second) })
+    assert.equal(otherTab.status, 200)
+    assert.equal(upgrade(second, local.origin, personal, expired).status, 403)
+    assert.equal(connect(JSON.parse(otherTab.data).protocol).status, 403)
+    const later = Date.now() + 31000
+    const clock = t.mock.method(Date, 'now', () => later)
+    assert.equal(connect(expired).status, 403)
+    clock.mock.restore()
+    const revoked = await authorize()
+    assert.equal((await allow(false)).status, 200)
+    assert.equal((await allow(true)).status, 200)
+    assert.equal(connect(revoked).status, 403)
+    assert.equal(upstream.mock.callCount(), 0)
+    const stale = await authorize()
+    const fresh = await authorize()
+    assert.equal(connect(stale).status, 403)
+    assert.equal(connect().status, 403)
+    const active = connect(fresh)
+    assert.equal(active.status, 101)
+    assert.ok(active.writes[0].toString().includes('Sec-WebSocket-Protocol: ' + fresh))
+    assert.equal((await grant()).status, 409)
+    assert.equal((await allow(false)).status, 200)
+    await setImmediate()
+    assert.ok(active.socket.destroyed || active.writes.some(chunk => chunk[0] === 0x88))
+    assert.equal(abort.mock.callCount(), 1)
+    assert.equal((await allow(true)).status, 200)
+    assert.equal(connect(fresh).status, 403)
+    assert.equal(upgrade(first).status, 101)
+    assert.equal((await send('/api/logout', first, 'POST')).status, 200)
 })
 
 test('Omni previews serve the official audio and support browser range requests', async t => {

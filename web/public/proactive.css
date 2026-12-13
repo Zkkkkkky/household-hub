@@ -1,0 +1,184 @@
+#proactive-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+}
+#nav-count:not([hidden]) + #proactive-dot { display: none; }
+#proactive-open {
+    display: flex;
+    min-width: 0;
+    min-height: 40px;
+    align-items: center;
+    gap: 7px;
+    padding: 0;
+    border: 0;
+    color: var(--ink);
+    background: var(--surface);
+    font-size: .86rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+#proactive-open .line-icon { display: block; flex: none; width: 18px; height: 18px; color: var(--accent); }
+#proactive-count {
+    min-width: 20px;
+    border-radius: 12px;
+    padding-inline: 5px;
+    line-height: 20px;
+    font-size: .78rem;
+    color: var(--accent-hover);
+    background: var(--accent-soft);
+}
+#proactive-preview {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-weight: 400;
+    font-size: .8rem;
+    color: var(--muted);
+    margin-left: auto;
+}
+#proactive-open::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    flex: none;
+    margin-right: 3px;
+    border: solid var(--muted);
+    border-width: 1.5px 1.5px 0 0;
+    transform: rotate(45deg);
+}
+#proactive-open[data-new="true"] #proactive-count { background: var(--accent); color: var(--on-accent, white); }
+#proactive-open[data-new="true"] #proactive-preview,
+#proactive-open:hover { color: var(--accent-hover); }
+#proactive-dialog {
+    --pad: 20px;
+    width: min(515px, calc(100vw - 24px));
+    height: min(670px, 88dvh);
+    max-height: 96dvh;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    color: var(--ink);
+    background: var(--surface);
+    font-size: .9rem;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+}
+#proactive-dialog[open] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+}
+#proactive-dialog::backdrop { background: #07161582; }
+#proactive-dialog :is(h2, h3, p) { margin: 0; }
+#proactive-dialog :is(header, footer) { display: flex; align-items: center; gap: 8px; padding: 9px var(--pad); }
+#proactive-dialog h2 { flex: 1; font-size: 1.15rem; }
+#proactive-dialog button:not(.button) {
+    min-height: 40px;
+    border: 0;
+    padding-inline: 8px;
+    border-radius: 8px;
+    color: var(--muted);
+    background: transparent;
+}
+#proactive-dialog button:not(.button):enabled:hover,
+#proactive-dialog button[aria-pressed="true"] {
+    background: var(--accent-soft);
+    color: var(--accent-hover);
+    font-weight: 650;
+}
+#proactive-dialog #proactive-close { margin-right: -9px; width: 42px; font-size: 1.5rem; }
+#proactive-dialog .button { white-space: normal; height: auto; min-height: 42px; }
+.proactive-tabs { display: grid; grid-template-columns: repeat(3, 1fr); padding: 0 var(--pad) 12px; gap: 4px; }
+#proactive-content, #proactive-notices { overflow-y: auto; overscroll-behavior: contain; }
+#proactive-notices { padding-inline: var(--pad); max-height: 15dvh; }
+#proactive-notices p { padding-bottom: 8px; color: var(--accent-hover); }
+#proactive-notices #proactive-error { color: var(--danger, #923a21); }
+#proactive-content { background: var(--canvas); padding: 14px var(--pad); border-block: 1px solid var(--line); }
+#proactive-hint { padding-bottom: 10px; color: var(--muted); }
+#proactive-list { display: grid; gap: 12px; }
+.proactive-card, #proactive-report {
+    min-width: 0;
+    border: 1px solid var(--line);
+    padding: 14px;
+    border-radius: 14px;
+    background: var(--surface);
+}
+.proactive-card { padding-bottom: 4px; }
+.proactive-kind { font-size: .79rem; font-weight: 600; color: var(--accent); }
+#proactive-content h3 { font-size: 1rem; margin: 4px 0 6px; }
+#proactive-content p { color: var(--muted); }
+.proactive-card > .button, .proactive-editor { margin-top: 12px; }
+.proactive-feedback { display: flex; flex-wrap: wrap; gap: 4px; border-top: 1px solid var(--line); margin: 12px -6px 0; padding-top: 4px; }
+.proactive-feedback button:last-child { margin-left: auto; }
+.proactive-editor summary { cursor: pointer; padding: 10px; border-radius: 8px; color: var(--accent-hover); background: var(--accent-soft); }
+.proactive-editor strong { display: block; margin-top: 12px; }
+.proactive-time { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; }
+.proactive-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; margin: 10px 0; }
+#proactive-dialog .proactive-days button { padding-inline: 0; font-size: .84rem; border: 1px solid var(--line); }
+#proactive-dialog .proactive-days button[aria-pressed="true"] { border-color: var(--accent); }
+.proactive-editor .button { width: 100%; margin-top: 12px; }
+#proactive-report ul { margin-bottom: 0; padding-left: 1.3em; }
+#proactive-report li + li { margin-top: 8px; }
+#proactive-dialog footer { justify-content: space-between; }
+#proactive-dialog :is(select, input) {
+    min-height: 42px;
+    min-width: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    color: var(--ink);
+    background: var(--surface);
+}
+@media (max-width: 900px) {
+    #proactive-dot { position: absolute; right: 12%; top: 5px; }
+    #proactive-open { min-height: 44px; font-size: var(--body); }
+    .agent-extras:has(#proactive-open:not([hidden])):has(.agent-tools > :not([hidden])) {
+        grid-template-columns: auto minmax(0, 1fr);
+        column-gap: 12px;
+    }
+    .agent-extras :is(.pending-alert, .reminder-toast, .agent-tools) { grid-column: 1 / -1; }
+    .agent-extras:has(.agent-tools > :not([hidden])) #proactive-preview,
+    .agent-extras:has(.agent-tools > :not([hidden])) #proactive-open::after { display: none; }
+    .agent-extras:has(#proactive-open:not([hidden])) .tools-toggle { min-width: 0; gap: 6px; white-space: nowrap; }
+    .agent-extras #tools-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .agent-extras .tools-toggle::after { flex: none; }
+    #proactive-dialog {
+        --pad: 14px;
+        position: fixed;
+        inset: auto 0 0;
+        margin: 0 auto;
+        height: min(90dvh, 730px);
+        width: min(100%, 570px);
+        max-width: 100%;
+        border-radius: 20px 20px 0 0;
+    }
+    #proactive-dialog :is(button, input, select), #proactive-dialog button:not(.button) { min-height: 44px; }
+    #proactive-dialog :is(input, select) { font-size: 1rem; }
+    #proactive-dialog footer { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 374px) {
+    #proactive-dialog { --pad: 10px; }
+    #proactive-dialog .proactive-days { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    #proactive-dialog .proactive-feedback button { padding-inline: 6px; }
+}
+@media (max-height: 490px) {
+    #proactive-dialog { height: 96dvh; }
+    #proactive-dialog :is(header, footer) { padding-block: 2px; }
+    .proactive-tabs { padding-bottom: 4px; }
+}
+@container (max-height: 530px) {
+    /* Leave at least one usable row for both shortcuts even with the keyboard open. */
+    .agent-panel:has(#proactive-open:not([hidden])) {
+        grid-template-rows: auto minmax(44px, auto) minmax(68px, 1fr) auto;
+        overflow-y: auto;
+    }
+}
+@media (min-width: 550px) and (max-width: 900px) and (max-height: 490px) {
+    .agent-panel .omni-bar[data-active="false"]:has(#omni-memory:not([hidden])):has(.omni-choice:not([hidden])) {
+        grid-template-columns: auto minmax(130px, 1fr) minmax(180px, 1.35fr);
+    }
+    .agent-panel .omni-bar[data-active="false"]:has(#omni-memory:not([hidden])) #omni-toggle { grid-column: 1; }
+    .agent-panel .omni-bar[data-active="false"] #omni-memory { grid-column: -2; }
+}

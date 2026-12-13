@@ -165,3 +165,73 @@ test('resident butler persists conversation, supports mid-flight steer, and enfo
     })
     assert.equal(throttled.skipped, 'budget_exceeded')
 })
+
+test('a late reply about a deleted shared fact cannot reintroduce it into personal chat history', async t => {
+    withAgentEnv(t)
+    const store = createMemoryStore(':memory:')
+    t.after(() => store.close())
+    const owner = 'member:someone'
+    const memberMemory = store.manager.forMember(owner)
+    const admin = store.manager.forMember('member:admin', true)
+    admin.manage({ action: 'create', memory: { key: '台灯名称', value: '台灯叫晴天', scope: 'household' } })
+    const [light] = admin.list().memories
+    const butler = createResidentButler({ memoryStore: store, sessionKey: owner, memberMemory })
+    let requests = 0
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const { messages } = JSON.parse(options.body)
+        if (++requests === 1) {
+            assert.match(messages[0].content, /晴天/)
+            admin.manage({ action: 'delete', id: light.id })
+            return streamCompletion({ content: '台灯叫晴天。' })
+        }
+        assert.doesNotMatch(JSON.stringify(messages), /晴天/)
+        return streamCompletion({ content: '未找到。' })
+    })
+    const late = await butler.send({ message: '台灯叫什么？' })
+    assert.match(late.memoryWarning, /未保存/)
+    assert.deepEqual(butler.history(), [])
+    assert.equal((await butler.send({ message: '名字呢？' })).answer, '未找到。')
+})
+
+test('explicit memory tools use the same personal scope, do not persist credentials, and forget without a provider', async t => {
+    withAgentEnv(t)
+    const store = createMemoryStore(':memory:')
+    t.after(() => store.close())
+    const owner = 'member:one'
+    const memberMemory = store.manager.forMember(owner)
+    const butler = createResidentButler({ memoryStore: store, sessionKey: owner, memberMemory })
+    const requests = []
+    const toolCall = (name, args) => streamCompletion({ tool_calls: [{
+        index: 0, id: 'call_' + requests.length, type: 'function',
+        function: { name, arguments: JSON.stringify(args) },
+    }] }, 'tool_calls')
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        const { messages } = JSON.parse(options.body)
+        requests.push(messages)
+        switch (requests.length) {
+            case 1: return toolCall('remember_household_fact', { key: 'water', value: '喜欢喝45度的水' })
+            case 2:
+                assert.equal(JSON.parse(messages.at(-1).content).status, 'saved')
+                return streamCompletion({ content: '已记录。' })
+            case 3: return toolCall('recall_household_memory', { query: '饮水' })
+            case 4:
+                assert.match(messages.at(-1).content, /45度/)
+                return streamCompletion({ content: '你平时喜欢喝45度的水。' })
+            default: return streamCompletion({ content: '知道了。' })
+        }
+    })
+    await butler.send({ message: '请记住，我喜欢喝45度的水' })
+    assert.equal(memberMemory.list().memories.length, 1)
+    assert.equal(memberMemory.list().memories[0].source, 'chat')
+    assert.equal(store.listMemories().length, 0)
+    await butler.send({ message: '我的饮水偏好呢？' })
+    assert.equal((await butler.send({ message: '忘掉我的饮水偏好' })).historyChanged, true)
+    assert.equal(requests.length, 4)
+    assert.equal(memberMemory.list().memories.length, 0)
+    assert.doesNotMatch(JSON.stringify(butler.history()), /45度/)
+    await butler.send({ message: '密码是测试字符，请记住' })
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /45度/)
+    assert.doesNotMatch(JSON.stringify(butler.history()), /测试字符/)
+    await butler.send({ message: '你好' })
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /测试字符|45度/)
+})

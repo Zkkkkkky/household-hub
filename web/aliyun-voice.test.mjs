@@ -52,7 +52,7 @@ class Socket extends EventEmitter {
     ping() {}
 }
 
-function fixture(t, { config = env, read = async () => snapshot, expiresAt = Date.now() + 60_000 } = {}) {
+function fixture(t, { config = env, read = async () => snapshot, expiresAt = Date.now() + 60_000, memory } = {}) {
     const upstream = new Socket()
     const client = new Socket()
     const connect = t.mock.fn(() => upstream)
@@ -70,7 +70,7 @@ function fixture(t, { config = env, read = async () => snapshot, expiresAt = Dat
         })),
     }
     const omni = createOmniRealtime({ env: config, connect })
-    const stop = omni.start(client, { getDevices, controls, onClose, expiresAt })
+    const stop = omni.start(client, { getDevices, controls, onClose, expiresAt, memory })
     t.after(() => stop())
     function ready(automatic = false) {
         upstream.receive('session.created')
@@ -599,5 +599,253 @@ test('dashboard session expiry stops an active call with the login-expired close
     // Earlier errors cause the browser to hang up before it can see the expiry code.
     assert.deepEqual(client.sent, [{ type: 'ready' }])
     assert.equal(closed.mock.calls[0].arguments[0], 4001)
+    assert.equal(onClose.mock.callCount(), 1)
+})
+
+const preference = { key: '饮水温度', value: '我喜欢喝温水' }
+const spoken = '请记住，我喜欢喝温水。'
+const remember = command(preference, 'remember_household_fact', 'save')
+const recall = command({ query: '饮水', owner: 'member:spoof', includePending: true }, 'recall_household_memory', 'read')
+
+function memoryFixture(t) {
+    return {
+        context: '从文字对话接续。已确认的偏好为温水。',
+        recall: t.mock.fn(() => ({ status: 'ok', memories: [preference] })),
+        remember: t.mock.fn(() => ({ status: 'pending' })),
+        capture: t.mock.fn(),
+        finish: t.mock.fn(),
+    }
+}
+
+test('the call receives only configured memory tools and treats context as data', async t => {
+    const memory = memoryFixture(t)
+    const { upstream, ready, speak, begin, finish, outputs, controls } = fixture(t, {
+        memory: { context: memory.context, recall: memory.recall },
+    })
+    ready()
+    const { tools, instructions } = upstream.sent[0].session
+    assert.ok(instructions.includes(memory.context))
+    assert.match(instructions, /只供参考/)
+    assert.match(instructions, /只读/)
+    assert.equal(tools.length, 6)
+    assert.ok(tools.some(tool => tool.function.name === recall.name))
+    assert.ok(!tools.some(tool => tool.function.name === remember.name))
+    speak('我喜欢喝什么水？')
+    begin()
+    finish([recall, remember])
+    await setImmediate()
+    assert.deepEqual(memory.recall.mock.calls[0].arguments, [{ query: '饮水' }])
+    assert.deepEqual(JSON.parse(outputs()[0].output).memories, [preference])
+    assert.equal(JSON.parse(outputs()[1].output).status, 'unsupported')
+    assertNoAction(controls, 'recall')
+})
+
+test('a memory write requires matching final ASR and can occur only once per utterance', async t => {
+    const memory = memoryFixture(t)
+    const { ready, upstream, speak, begin, finish, transcript, outputs, controls } = fixture(t, { memory })
+    ready()
+    assert.equal(upstream.sent[0].session.tools.length, 7)
+    speak()
+    begin()
+    finish([remember])
+    transcript(spoken, 'stale')
+    upstream.receive('conversation.item.input_audio_transcription.delta', { item_id: 'u1', text: spoken })
+    await setImmediate()
+    assert.equal(memory.remember.mock.callCount(), 0)
+    transcript(spoken)
+    await setImmediate()
+    assert.deepEqual(memory.remember.mock.calls[0].arguments, [spoken, { ...preference, category: 'preference' }])
+    assert.equal(JSON.parse(outputs()[0].output).status, 'pending')
+    begin('r2')
+    finish([remember, { ...remember, call_id: 'retry' }], 'r2')
+    await setImmediate()
+    assert.equal(memory.remember.mock.callCount(), 1)
+    assert.ok(outputs().slice(1).every(item => JSON.parse(item.output).status === 'already_requested'))
+    assertNoAction(controls, 'memory write')
+})
+
+test('memory tools reject guesses, questions, negations, credentials and invented values', async t => {
+    for (const [text, args] of [
+        ['我喜欢喝温水。'], ['不要记住我喜欢喝温水。'], ['他说请记住我喜欢喝温水。'],
+        ['请记住我喜欢喝温水吗？'], ['请记住我的密码是123，我喜欢喝温水。'],
+        ['请记住我喜欢喝温水还是凉水'], ['记住了我喜欢喝温水'], ['请记住我的偏好', { ...preference, value: '我的偏好' }],
+        ['请记住我喜欢喝温水。算了。'], ['请记住，我喜欢喝冰水。'],
+        [spoken, { ...preference, key: 'token' }], [spoken, { ...preference, value: '' }],
+        [spoken, { ...preference, category: 'untrusted' }],
+    ]) {
+        const memory = memoryFixture(t)
+        const { ready, speak, begin, finish, outputs } = fixture(t, { memory })
+        ready()
+        speak(text)
+        begin()
+        finish([args ? command(args, remember.name) : remember])
+        await setImmediate()
+        assert.equal(memory.remember.mock.callCount(), 0, text)
+        assert.equal(JSON.parse(outputs()[0].output).status, 'not_requested')
+    }
+})
+
+test('remembering a setpoint cannot also authorize a device operation', async t => {
+    const memory = memoryFixture(t)
+    const { ready, speak, begin, finish, controls } = fixture(t, { memory, read: async () => home })
+    ready()
+    speak('请记住把主卧除湿机调到55%。')
+    begin()
+    finish([humidity])
+    await setImmediate()
+    assertNoAction(controls, 'stored setpoint')
+    speak('把主卧除湿机调到55%。', 'u2')
+    begin('r2')
+    finish([remember, { ...humidity, call_id: 'command_2' }], 'r2')
+    await setImmediate()
+    assertNoAction(controls, 'mixed request')
+    assert.equal(memory.remember.mock.callCount(), 0)
+})
+
+test('capture emits only completed final transcripts in speaker order even with late or repeated ASR', t => {
+    for (const delayed of [false, true]) {
+        const memory = memoryFixture(t)
+        const { ready, speak, begin, finish, upstream, transcript, stop, onClose } = fixture(t, { memory })
+        ready()
+        speak(delayed ? '' : spoken)
+        begin()
+        upstream.receive('response.audio_transcript.delta', { response_id: 'r1', delta: '收到' })
+        upstream.receive('response.audio_transcript.done', { response_id: 'r1', transcript: '收到。' })
+        assert.equal(memory.capture.mock.callCount(), 0)
+        finish()
+        transcript(spoken)
+        transcript('重复字幕')
+        finish()
+        assert.deepEqual(memory.capture.mock.calls.map(call => call.arguments[0]), [
+            { role: 'user', id: 'u1', text: spoken },
+            { role: 'assistant', id: 'r1', text: '收到。' },
+        ])
+        stop()
+        stop()
+        assert.equal(memory.finish.mock.callCount(), 1)
+        assert.equal(onClose.mock.callCount(), 1)
+    }
+})
+
+test('aborted, invalid, sensitive or unfinished turns leave no memory captures or writes', async t => {
+    for (const state of ['interrupted', 'cancelled', 'incomplete', 'no-turn', 'hangup', 'failed-asr', 'secret']) {
+        const memory = memoryFixture(t)
+        const { ready, speak, begin, finish, upstream, transcript, stop } = fixture(t, { memory })
+        ready()
+        if (state !== 'no-turn') speak()
+        begin()
+        upstream.receive('response.audio_transcript.done', { response_id: 'r1', transcript: '收到。' })
+        if (state === 'interrupted') upstream.receive('input_audio_buffer.speech_started', { item_id: 'u2' })
+        if (state === 'failed-asr') upstream.receive('conversation.item.input_audio_transcription.failed', { item_id: 'u1' })
+        if (state === 'cancelled' || state === 'incomplete') {
+            upstream.receive('response.done', { response: { id: 'r1', status: state, output: [remember] } })
+        } else finish(state === 'hangup' ? [remember] : [])
+        if (state === 'hangup') stop()
+        transcript(state === 'secret' ? '记住我的密码' : spoken)
+        await setImmediate()
+        assert.equal(memory.capture.mock.callCount(), 0, state)
+        assert.equal(memory.remember.mock.callCount(), 0, state)
+    }
+})
+
+test('interrupted or expired calls cannot write memory after their final ASR arrives', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
+    for (const state of ['interrupted', 'expired', 'unrecognized']) {
+        const memory = memoryFixture(t)
+        const { ready, speak, begin, finish, upstream, transcript } = fixture(t, {
+            memory, expiresAt: Date.now() + 5000,
+        })
+        ready()
+        speak()
+        begin()
+        finish([remember])
+        if (state === 'interrupted') upstream.receive('input_audio_buffer.speech_started', { item_id: 'u2' })
+        else t.mock.timers.tick(state === 'expired' ? 5000 : 3500)
+        transcript(spoken)
+        await setImmediate()
+        assert.equal(memory.remember.mock.callCount(), 0, state)
+    }
+})
+
+test('invalid memory stops the call before either endpoint can receive another frame', t => {
+    for (const stage of ['handshake', 'audio', 'subtitle', 'microphone', 'verifier-error']) {
+        let valid = true
+        const memory = memoryFixture(t)
+        memory.valid = () => {
+            if (!valid && stage === 'verifier-error') throw new Error('private-data')
+            return valid
+        }
+        const { ready, speak, begin, client, upstream, onClose, stop } = fixture(t, { memory })
+        if (stage !== 'handshake') {
+            ready()
+            speak('我的饮水偏好是什么？')
+            begin()
+        }
+        const sent = upstream.sent.length
+        const received = client.sent.length
+        valid = false
+        if (stage === 'handshake') ready()
+        else if (stage === 'microphone') client.emit('message', Buffer.alloc(2560), true)
+        else if (stage === 'subtitle') {
+            upstream.receive('response.audio_transcript.done', { response_id: 'r1', transcript: 'private-data' })
+        } else upstream.receive('response.audio.delta', { response_id: 'r1', delta: 'AAAAAA==' })
+        assert.equal(upstream.sent.length, sent, stage)
+        assert.deepEqual(client.sent.slice(received).map(event => event.type), ['error'], stage)
+        assert.doesNotMatch(client.sent.at(-1).message, /private-data/)
+        assert.equal(upstream.readyState, WebSocket.CLOSED, stage)
+        assert.equal(client.readyState, WebSocket.CLOSED, stage)
+        stop()
+        assert.equal(memory.capture.mock.callCount(), 0, stage)
+        assert.equal(memory.finish.mock.callCount(), 1, stage)
+        assert.equal(onClose.mock.callCount(), 1, stage)
+    }
+})
+
+test('authorization lost during ASR, recall or a device read prevents delayed effects and tool results', async t => {
+    for (const stage of ['transcript', 'recall', 'control']) {
+        let valid = true
+        const pending = Promise.withResolvers()
+        const memory = memoryFixture(t)
+        memory.valid = () => valid
+        memory.recall.mock.mockImplementation(() => pending.promise)
+        const { ready, speak, begin, finish, transcript, controls, upstream, onClose, getDevices } = fixture(t, {
+            memory, read: () => pending.promise,
+        })
+        ready()
+        speak(stage === 'transcript' ? '' : stage === 'recall' ? '我的饮水偏好是什么？' : '打开客厅主灯。')
+        begin()
+        finish([stage === 'transcript' ? remember : stage === 'recall' ? recall : lamp])
+        await setImmediate()
+        if (stage === 'recall') assert.equal(memory.recall.mock.callCount(), 1)
+        if (stage === 'control') assert.equal(getDevices.mock.callCount(), 1)
+        const sent = upstream.sent.length
+        valid = false
+        if (stage === 'transcript') transcript(spoken)
+        else pending.resolve(stage === 'recall' ? { memories: [preference] } : home)
+        await setImmediate()
+        assert.equal(upstream.sent.length, sent, stage)
+        assert.equal(memory.remember.mock.callCount(), 0, stage)
+        assert.equal(memory.capture.mock.callCount(), 0, stage)
+        assert.equal(onClose.mock.callCount(), 1, stage)
+        assertNoAction(controls, stage)
+    }
+})
+
+test('storage failures stay isolated from call playback and cleanup, without disclosing diagnostics', async t => {
+    const fail = () => { throw new Error('private-data') }
+    const memory = { recall: fail, remember: fail, capture: fail, finish: fail }
+    const { ready, speak, begin, finish, upstream, client, outputs, onClose, stop } = fixture(t, { memory })
+    ready()
+    speak(spoken)
+    begin()
+    finish([remember, recall])
+    await setImmediate()
+    assert.deepEqual(outputs().map(entry => JSON.parse(entry.output).status), ['unavailable', 'unavailable'])
+    begin('r2')
+    finish([], 'r2')
+    assert.equal(client.sent.at(-1).type, 'done')
+    assert.equal(client.readyState, WebSocket.OPEN)
+    assert.doesNotMatch(JSON.stringify([...upstream.sent, ...client.sent]), /private-data/)
+    stop()
     assert.equal(onClose.mock.callCount(), 1)
 })

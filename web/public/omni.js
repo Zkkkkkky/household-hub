@@ -1,13 +1,16 @@
 import { createOmniAudio } from './omni-audio.js'
 
-export function createOmni({ byId, beforeStart, onTranscript, onControlResult, onChange, onExpired, picker, createAudio = createOmniAudio }) {
+export function createOmni({ byId, beforeStart, onTranscript, onControlResult, onChange, onExpired, picker, jsonRequest, createAudio = createOmniAudio }) {
     const bar = byId('omni-bar')
     const toggle = byId('omni-toggle')
     const label = byId('omni-label')
     const status = byId('omni-status')
     const mute = byId('omni-mute')
+    const memory = byId('omni-memory')
+    const personal = byId('omni-personal')
     let enabled = false
     let configured = false
+    let memoryStamp = null
     let call = null
     let message = ''
 
@@ -18,16 +21,27 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         toggle.setAttribute('aria-pressed', String(Boolean(call)))
         label.textContent = call ? '挂断' : '实时通话'
         mute.hidden = !call
+        memory.hidden = Boolean(call) || !memoryStamp
+        personal.disabled = memory.hidden
+        if (memory.hidden) personal.checked = false
         mute.setAttribute('aria-pressed', String(Boolean(call?.muted)))
         mute.textContent = call?.muted ? '取消静音' : '静音'
-        const text = call?.muted ? '麦克风已静音' : picker?.notice || message || '通话可直接控制设备，语音将发送至阿里云百炼。'
+        const disclosure = personal.checked
+            ? '通话可直接控制设备，语音、相关记忆和近期话题会发送至阿里云百炼。'
+            : '通话可直接控制设备，语音和相关共享记忆会发送至阿里云百炼。'
+        const statusText = call?.muted ? '麦克风已静音' : picker?.notice || message || disclosure
+        const text = call?.personal && call.ready ? '个人记忆已启用 · ' + statusText : statusText
         if (status.textContent !== text) status.textContent = text
     }
 
     function render(options) {
         enabled = Boolean(options.enabled)
         configured = Boolean(options.configured)
+        const stamp = enabled && configured && options.voiceMemory && options.sessionStamp || null
+        if (stamp !== memoryStamp) personal.checked = false
+        memoryStamp = stamp
         if (call && (!enabled || !configured)) return stop()
+        if (call?.personal && call.personal !== memoryStamp) return stop('个人记忆授权已变化，通话已断开。')
         if (!enabled) {
             picker?.stop()
             message = ''
@@ -37,10 +51,12 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
 
     function stop(reason = '') {
         picker?.stop()
-        if (!call) return
-        const { audio, socket, timer } = call
+        personal.checked = false
+        if (!call) return display()
+        const { audio, socket, timer, access } = call
         call = null
         clearTimeout(timer)
+        access?.abort()
         audio.stop()
         if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000)
         message = reason
@@ -118,7 +134,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
             return display()
         }
         beforeStart()
-        const job = { ready: false, muted: false, playing: false, voice: picker?.voice }
+        const job = { ready: false, muted: false, playing: false, voice: picker?.voice, personal: personal.checked ? memoryStamp : null }
         job.audio = createAudio({
             onFrame: frame => send(job, frame),
             onError: error => { if (call === job) stop(error.message) },
@@ -136,7 +152,34 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
             const url = new URL('/api/voice/realtime', window.location.href)
             url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
             if (job.voice) url.searchParams.set('voice', job.voice)
-            const socket = new WebSocket(url.href)
+            let protocol
+            if (job.personal) {
+                message = '正在确认本次个人记忆授权…'
+                display()
+                job.access = new AbortController()
+                job.timer = setTimeout(() => {
+                    if (call === job) stop('个人记忆授权超时，请重试。')
+                }, 12_000)
+                try {
+                    const result = await jsonRequest('/api/voice/memory-access', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ sessionStamp: job.personal }), signal: job.access.signal,
+                    })
+                    if (call !== job) return
+                    clearTimeout(job.timer)
+                    if (result?.ok !== true || !/^household-memory\.[a-zA-Z0-9_-]{43}$/.test(result.protocol)) {
+                        return stop('未取得个人记忆授权，请检查记忆中心的设置。')
+                    }
+                    protocol = result.protocol
+                } catch (error) {
+                    if (call !== job) return
+                    stop(error.message || '未取得个人记忆授权，请检查记忆中心的设置。')
+                    if (error.status === 401) onExpired()
+                    return
+                }
+                url.searchParams.set('personal', '1')
+            }
+            const socket = new WebSocket(url.href, protocol)
             job.socket = socket
             socket.binaryType = 'arraybuffer'
             message = '正在连接阿里云百炼…'
@@ -166,6 +209,10 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
     }
 
     toggle.addEventListener('click', () => call ? stop() : void start())
+    personal.addEventListener('change', () => {
+        if (!call) message = ''
+        display()
+    })
     mute.addEventListener('click', () => {
         if (!call) return
         call.muted = !call.muted

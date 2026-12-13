@@ -415,6 +415,7 @@ export function createPluginHost({
             tools.push({
                 name: manifest.toolName,
                 label: manifest.name,
+                source: 'plugin',
                 description: `[只读扩展插件] ${manifest.description}`,
                 parameters: manifest.parameters ?? { type: 'object', properties: {} },
                 executionMode: 'sequential',
