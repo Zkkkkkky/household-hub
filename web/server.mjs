@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream/promises'
 import { agentStatus, classifyControlTargets, resolveAgentConfig, sanitizeControlParams } from './agent.mjs'
 import { WebSocketServer } from 'ws'
 import { createOmniRealtime } from './aliyun-voice.mjs'
+import { createOmniVision } from './aliyun-vision.mjs'
 import { knownVoice, omniVoices, selectedVoice, serveVoicePreview } from './omni-voices.mjs'
 import { executeDeviceControl, matchesReadback } from './dashboard-control.mjs'
 import { createHomeAssistantDaemon } from './ha-daemon.mjs'
@@ -13,10 +14,13 @@ import { confirmationText, reviewControl } from './proactive-butler.mjs'
 import { callHomeAssistantService, haForm, haOrigin, HomeAssistantError, openCameraStream, readCurrentMember, readDeviceDiagnostics, readDevices, setTargetHumidity, setWaterDispenserPreset } from './home-assistant.mjs'
 import { startLanAccess } from './lan-access.mjs'
 import { createMemoryStore } from './memory-store.mjs'
+import { createPersonaStore } from './persona.mjs'
 import { createPluginHost } from './plugin-host.mjs'
 import { createResidentButler } from './resident-butler.mjs'
 import { streamRobotVideo } from './robot-video.mjs'
 import { streamCompatibleCamera } from './camera-playback.mjs'
+import { cameraFrames } from './camera-frames.mjs'
+import { cameraRequest, cameraTool, inspectCamera } from './camera-inspection.mjs'
 import { createScheduler } from './scheduler.mjs'
 import { createSelfInspectTools } from './self-inspect.mjs'
 import { createSkillRegistry } from './skill-loader.mjs'
@@ -54,9 +58,12 @@ const assets = new Map([
   ['/capabilities.js', ['capabilities.js', 'text/javascript; charset=utf-8']],
   ['/memory.js', ['memory.js', 'text/javascript; charset=utf-8']],
   ['/memory.css', ['memory.css', 'text/css; charset=utf-8']],
+  ['/persona.js', ['persona.js', 'text/javascript; charset=utf-8']],
+  ['/persona.css', ['persona.css', 'text/css; charset=utf-8']],
   ['/proactive.js', ['proactive.js', 'text/javascript; charset=utf-8']],
   ['/proactive.css', ['proactive.css', 'text/css; charset=utf-8']],
   ['/omni.js', ['omni.js', 'text/javascript; charset=utf-8']],
+  ['/vision.js', ['vision.js', 'text/javascript; charset=utf-8']],
   ['/omni-picker.js', ['omni-picker.js', 'text/javascript; charset=utf-8']],
   ['/omni-audio.js', ['omni-audio.js', 'text/javascript; charset=utf-8']],
   ['/omni-capture.js', ['omni-capture.js', 'text/javascript; charset=utf-8']],
@@ -67,10 +74,12 @@ const assets = new Map([
 ])
 
 const memoryStore = createMemoryStore()
+const personas = createPersonaStore(process.env.HOUSEHOLD_PERSONA_DIR?.trim() || (memoryStore.dbPath === ':memory:' ? null : undefined))
 const habits = createHabitEvents(memoryStore.manager)
 const memberAgents = new Map()
 const voiceInput = createVoiceInput()
-const omni = createOmniRealtime()
+const omni = createOmniRealtime({ getPersona: personas.current })
+const vision = createOmniVision({ getPersona: personas.current })
 let lastActiveSession = null
 
 function broadcastEvent(eventName, payload) {
@@ -153,6 +162,7 @@ async function buildRuntimeSummary(current, sessionKey) {
     checkedAt: new Date().toISOString(),
     nodeVersion: process.version,
     agent: agentInfo,
+    vision: { configured: vision.configured, model: omni.model, modes: ['对话中按需查看单帧', '通话中手动持续共享'] },
     voice: {
       configured: voiceInput.configured(), recognition: 'SenseVoice INT8 (local)', playback: 'browser local Chinese voice',
       realtime: { configured: omni.configured, model: omni.model },
@@ -175,6 +185,8 @@ async function buildRuntimeSummary(current, sessionKey) {
 
 function makeButler(sessionKey, memberMemory = null, store = memoryStore) {
   const current = createResidentButler({
+    getPersona: personas.current,
+    cameraConfigured: vision.configured,
     memoryStore: store,
     sessionKey,
     memberMemory,
@@ -218,7 +230,7 @@ async function memberContext(session) {
   session.ephemeral = null
   const memory = memoryStore.manager.forMember(owner, identity.isAdmin)
   if (!memberAgents.has(owner)) memberAgents.set(owner, makeButler(owner, memory))
-  return { chat: memberAgents.get(owner), memory }
+  return { chat: memberAgents.get(owner), memory, isAdmin: identity.isAdmin }
 }
 
 daemon = createHomeAssistantDaemon({
@@ -349,6 +361,63 @@ async function withHomeAssistant(session, operation) {
 
 function getDevices(session, options) {
   return withHomeAssistant(session, (token) => readDevices(token, options))
+}
+
+// Re-read this member's registry on each explicit start, never the daemon cache.
+async function* visionFrames(session, entityId, signal, snapshot) {
+  signal.throwIfAborted()
+  snapshot ??= await getDevices(session, { signal })
+  const token = await accessToken(session, 6 * 60_000)
+  signal.throwIfAborted()
+  yield* cameraFrames(token, snapshot, entityId, signal)
+}
+
+async function viewOnce(session, context, question, interrupted) {
+  if (session.looking) throw new HomeAssistantError('管家正在看图，请稍后再试。', 409)
+  if (session.ended) throw new HomeAssistantError('登录已结束，请重新连接。', 401)
+  session.cameraPlayback ??= new AbortController()
+  const signal = AbortSignal.any([
+    interrupted, session.cameraPlayback.signal,
+    AbortSignal.timeout(Math.max(0, session.mustEndAt - Date.now())),
+  ])
+  session.looking = true
+  try {
+    signal.throwIfAborted()
+    const snapshot = await getDevices(session, { signal })
+    return await inspectCamera(context, question, {
+      snapshot, signal, ask: vision.ask,
+      frames: entityId => visionFrames(session, entityId, signal, snapshot),
+    })
+  } catch (error) {
+    if (signal.aborted && !interrupted.aborted) throw new HomeAssistantError('登录已结束，请重新连接。', 401)
+    throw error
+  } finally {
+    session.looking = false
+  }
+}
+
+async function viewFromChat(response, session, question) {
+  const disconnected = new AbortController()
+  response.once('close', () => disconnected.abort())
+  if (response.destroyed) disconnected.abort()
+  const { answer, label } = await viewOnce(session, session, question, disconnected.signal)
+  return { answer, tools: [cameraTool.name], ...(label && { cameraLabel: label }) }
+}
+
+async function respondWithVision(request, response, session) {
+  const input = await body(request)
+  if (response.destroyed) return
+  if (input?.sessionStamp !== session.sessionStamp || session.ended) {
+    return send(response, 401, { error: '登录已切换，请刷新页面。' })
+  }
+  const { entityId } = input
+  const message = typeof input.message === 'string' ? input.message.trim() : ''
+  if (!message || message.length > 1000 || typeof entityId !== 'string' || !/^camera\.[a-z0-9_]{1,248}$/.test(entityId) ||
+      Object.keys(input).some(key => !['message', 'entityId', 'sessionStamp'].includes(key))) {
+    return send(response, 400, { error: '请选择摄像头并提供不超过 1,000 字的问题。' })
+  }
+  const { answer } = await viewFromChat(response, session, { message, entityId })
+  if (!response.destroyed) send(response, 200, { answer })
 }
 
 async function openDashboardCamera(session, entityId, signal) {
@@ -586,7 +655,7 @@ async function body(request, maxBytes = 8192) {
   }
 }
 
-async function respondToChat(request, response, session) {
+async function respondToChat(request, response, session, site, url) {
   const input = await body(request)
   if (input?.sessionStamp !== undefined && input.sessionStamp !== session.sessionStamp) {
     return send(response, 401, { error: '登录已切换，请刷新页面。' })
@@ -599,6 +668,20 @@ async function respondToChat(request, response, session) {
   const mode = input.mode
   if (mode !== undefined && mode !== 'steer' && mode !== 'followUp') {
     return send(response, 400, { error: '无效的消息插入模式。' })
+  }
+  const question = !mode && cameraRequest(session, message)
+  const secure = site.secure || site.origin === origin
+  const samePage = !url.search && (!request.headers['sec-fetch-site'] || request.headers['sec-fetch-site'] === 'same-origin')
+  const canInspect = secure && samePage && vision.configured && input.sessionStamp === session.sessionStamp
+  // Clear requests can go straight to Qwen, even with no text model. For
+  // ambiguous wording the resident can elect the same zero-argument tool.
+  if (question?.intent === 'direct') {
+    if (!secure || !samePage) return send(response, 403, { error: '请通过 HTTPS 或本机回环地址的家庭管家对话页看图。' })
+    if (!vision.configured) return send(response, 503, { error: '请先配置阿里云百炼。' })
+    if (!canInspect) return send(response, 401, { error: '登录已切换，请刷新页面。' })
+    const result = await viewFromChat(response, session, question)
+    if (!response.destroyed) send(response, 200, result)
+    return
   }
   const thinking = input.thinking === true
   const stream = !mode && thinking && request.headers.accept?.split(',').some((part) => part.trim() === 'application/x-ndjson')
@@ -617,6 +700,7 @@ async function respondToChat(request, response, session) {
       message,
       thinking,
       mode,
+      inspectCamera: canInspect && question ? () => viewFromChat(response, session, question) : undefined,
       onReasoning: stream ? (text) => writeEvent({ type: 'reasoning', text }) : undefined,
       getDevices: () => (snapshot ??= getDevices(session, { includeDiagnostics: true })),
       getDiagnostics: (device, options) => withHomeAssistant(session, (token) => readDeviceDiagnostics(token, device, options)),
@@ -648,7 +732,7 @@ async function respondToChat(request, response, session) {
     if (result.queued) {
       return send(response, 202, result)
     }
-    if (!memory) result.memoryWarning = '暂时无法确认家庭成员身份，本次仅使用临时对话，未读取或写入记忆。'
+    if (!memory && !result.tools?.includes(cameraTool.name)) result.memoryWarning = '暂时无法确认家庭成员身份，本次仅使用临时对话，未读取或写入记忆。'
     if (stream) writeEvent({ type: 'result', ...result })
     else if (!response.destroyed) send(response, 200, result)
   } catch (error) {
@@ -887,6 +971,19 @@ async function route(request, response, site) {
   const browserCookies = cookies(request, site)
   const id = browserCookies.get(sessionCookie)
   const session = sessionFor(id, site)
+  if (url.pathname === '/api/persona' && (method === 'GET' || method === 'POST')) {
+    if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
+    const editing = method === 'POST'
+    const input = editing ? await body(request, 12 * 1024) : null
+    if (editing && input?.sessionStamp !== session.sessionStamp) {
+      return send(response, 401, { error: '登录已切换，请刷新页面。' })
+    }
+    const { memory, isAdmin } = await memberContext(session)
+    if (!memory) return send(response, 503, { error: '暂时无法确认家庭成员身份。' })
+    if (editing && !isAdmin) return send(response, 403, { error: '只有家庭管理员可以修改全家共用的人格。' })
+    const profile = editing ? personas.update(input) : personas.view()
+    return send(response, 200, { ...profile, sessionStamp: session.sessionStamp, isAdmin })
+  }
   if (url.pathname === '/api/voice/preview' && (method === 'GET' || method === 'HEAD')) {
     if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
     const voice = selectedVoice(url.searchParams)
@@ -903,12 +1000,15 @@ async function route(request, response, site) {
     if (url.pathname === '/auth/callback') return finishLogin(response, url.searchParams, browserCookies, site)
     if (url.pathname === '/api/session') {
       if (!session) return send(response, 200, { authenticated: false })
+      const { name, greeting } = personas.current()
       return send(response, 200, {
         authenticated: true,
+        persona: { name, greeting },
         sessionStamp: session.sessionStamp,
         ...agentStatus(),
         voiceConfigured: voiceInput.configured(),
         omniConfigured: omni.configured && (site.secure || site.origin === origin),
+        visionConfigured: vision.configured && (site.secure || site.origin === origin),
         omniVoices,
         omniDefaultVoice: knownVoice(omni.defaultVoice) ? omni.defaultVoice : null,
         butler: (memberAgents.get(session.owner) || session.ephemeral || butler).status(),
@@ -995,7 +1095,16 @@ async function route(request, response, site) {
   }
   if (method === 'POST' && url.pathname === '/api/devices/control' && session) return handleDeviceControl(request, response, session)
   if (method === 'POST' && url.pathname === '/api/proactive' && session) return handleProactive(request, response, session)
-  if (method === 'POST' && url.pathname === '/api/chat' && session) return respondToChat(request, response, session)
+  if (method === 'POST' && url.pathname === '/api/chat' && session) return respondToChat(request, response, session, site, url)
+  if (method === 'POST' && url.pathname === '/api/vision') {
+    if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
+    if (!site.secure && site.origin !== origin) return send(response, 403, { error: '请通过 HTTPS 或本机回环地址看图。' })
+    if (url.search || (request.headers['sec-fetch-site'] && request.headers['sec-fetch-site'] !== 'same-origin')) {
+      return send(response, 403, { error: '请从家庭管家对话页查看画面。' })
+    }
+    if (!vision.configured) return send(response, 503, { error: '请先配置阿里云百炼。' })
+    return respondWithVision(request, response, session)
+  }
   if (method === 'POST' && url.pathname === '/api/memories' && session) {
     const input = await body(request, 4 * 1024 * 1024)
     if (input?.sessionStamp !== session.sessionStamp) return send(response, 401, { error: '登录已切换，请刷新页面。' })
@@ -1134,6 +1243,11 @@ function handleUpgrade(request, socket, head, site) {
     call.stop = omni.start(client, {
       voice,
       memory,
+      cameraFrames: (entityId, signal) => visionFrames(session, entityId, signal),
+      inspectCamera: vision.configured ? (transcript, signal) => {
+        const question = cameraRequest(call, transcript)
+        return question ? viewOnce(session, call, question, signal) : null
+      } : undefined,
       getDevices: options => getDevices(session, options),
       controls: {
         callService: controls.callService,

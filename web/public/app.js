@@ -1,5 +1,7 @@
 import { createRobotVideo, jpegFrames } from './robot-video.js'
+import { createVision } from './vision.js'
 import { createVoice } from './voice.js'
+import { createPersona } from './persona.js'
 
 const byId = (id) => document.getElementById(id)
 const deviceGroups = byId('device-groups')
@@ -29,11 +31,15 @@ const agentWelcome = byId('agent-welcome')
 const agentNotice = byId('agent-notice')
 const thinkingMode = byId('thinking-mode')
 const messageInput = byId('message')
+const chatDock = byId('chat-dock')
+const chatSettings = byId('chat-settings')
+const callOpen = byId('call-open')
 const voice = createVoice({
-    byId, jsonRequest, renderSession,
+    byId, jsonRequest, renderSession, lineIcon,
     onExpired: () => clearConnection('授权已失效，请重新连接。'),
 })
 let omni
+const vision = createVision({ byId, isAvailable, cameraProfileLabel, onChange: renderSession })
 const callMessages = new Map()
 const sendButton = byId('send-message')
 const prompts = agentWelcome.querySelectorAll('.prompt')
@@ -83,6 +89,15 @@ const state = {
     room: '',
     generation: 0,
 }
+const persona = createPersona({
+    byId, jsonRequest,
+    sessionStamp: () => !state.signingOut && state.session?.sessionStamp,
+    onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
+    onSaved(profile) {
+        state.session.persona = profile
+        accountEvents?.postMessage('check')
+    },
+})
 let cameraFeed = null
 let homeCameraAutoplay = true
 let eventSource = null
@@ -251,6 +266,28 @@ async function requestChat(message, thinking, onReasoning) {
     throw new Error(interrupted)
 }
 
+function renderComposer(canChat) {
+    const live = Boolean(omni?.active)
+    const dock = chatDock.dataset
+    const available = state.session?.authenticated && !state.signingOut
+    if (!available || (dock.mode === 'call' && !omni)) dock.mode = 'text'
+    if (dock.mode === 'live' && !live) dock.mode = omni?.notice ? 'call' : 'text'
+    if (live) dock.mode = 'live'
+    const canCompose = canChat && dock.mode === 'text'
+    callOpen.hidden = !available || !omni || !state.session.omniConfigured
+    callOpen.disabled = state.sending || voice.busy
+    callOpen.setAttribute('aria-expanded', String(dock.mode === 'call'))
+    voice.render(canCompose, state.session?.voiceConfigured)
+    for (const prompt of prompts) prompt.disabled = !canChat || state.sending || voice.busy || dock.mode !== 'text'
+    messageInput.disabled = !canCompose
+    sendButton.disabled = !canChat || voice.busy || dock.mode !== 'text'
+    sendButton.title = state.sending ? '插话' : '发送'
+    sendButton.setAttribute('aria-label', sendButton.title)
+    sendButton.querySelector('svg').toggleAttribute('hidden', state.sending)
+    sendButton.querySelector('span').hidden = !state.sending
+    messageInput.placeholder = state.sending ? '继续补充…' : '发消息…'
+}
+
 function renderSession() {
     const authenticated = Boolean(state.session?.authenticated)
     connectionLabel.classList.toggle('connected', authenticated)
@@ -264,6 +301,9 @@ function renderSession() {
     signIn.hidden = authenticated || !state.session
     signOut.hidden = !authenticated
     signOut.disabled = state.signingOut
+    byId('chat-sign-out').hidden = !authenticated
+    byId('chat-settings-open').hidden = !authenticated
+    byId('agent').classList.toggle('connected', authenticated)
     byId('device-toolbar').hidden = !authenticated
     refreshButton.disabled = !authenticated || state.refreshing
     detailRefresh.disabled = refreshButton.disabled
@@ -271,6 +311,11 @@ function renderSession() {
     deviceSearch.disabled = !authenticated || !state.snapshot
 
     const configured = state.session?.agentConfigured
+    const canInspect = authenticated && !state.signingOut && state.session.visionConfigured
+    vision.render({
+        sessionStamp: canInspect && state.session.sessionStamp,
+        devices: state.snapshot?.devices, omni,
+    })
     let agentStatus = '正在连接管家'
     let notice = ''
     if (state.session) {
@@ -282,17 +327,19 @@ function renderSession() {
             notice = '在本机服务配置 Agent 模型后即可对话。配置方法见项目 README。'
         } else {
             agentStatus = state.session.agentModel || 'Agent 已就绪'
-            notice = '对话和相关记忆会发送给已配置的模型。排障时还会发送设备状态、日志摘要和厂商错误码。'
         }
     } else if (state.sessionError) {
         agentStatus = '服务不可用'
     }
     if (omni?.active) agentStatus = 'Qwen Omni Realtime'
-    else if (authenticated && !configured && state.session.omniConfigured) {
+    else if (canInspect && !configured) {
+        agentStatus = '千问看图已就绪'
+        notice = '普通对话未配置，可以直接说“帮我看看摄像头”。'
+    } else if (authenticated && !configured && state.session.omniConfigured) {
         agentStatus = '实时通话已就绪'
         notice = '实时通话可直接控制设备。文字对话需要配置 Agent 模型。'
     }
-    byId('agent-status').textContent = agentStatus
+    byId('agent-status').textContent = agentStatus + (configured && thinkingMode.checked && !omni?.active ? ' · 思考' : '')
     showNotice(agentNotice, notice)
 
     omni?.render({
@@ -303,13 +350,7 @@ function renderSession() {
     })
     const canChooseMode = authenticated && configured && !state.signingOut && !omni?.active
     thinkingMode.disabled = !canChooseMode
-    const canChat = canChooseMode
-    voice.render(canChat, state.session?.voiceConfigured)
-    for (const prompt of prompts) prompt.disabled = !canChat || state.sending || voice.busy
-    messageInput.disabled = !canChat
-    sendButton.disabled = !canChat || voice.busy
-    sendButton.textContent = state.sending ? '插话' : '发送'
-    messageInput.placeholder = state.sending ? '管家正在处理，可直接输入插话纠偏…' : '问问家里的设备状态…'
+    renderComposer(canChooseMode || (canInspect && !omni?.active))
 }
 
 function emptyDevices(title, message) {
@@ -1078,6 +1119,9 @@ function clearConnection(error = '') {
     capabilities?.reset(error)
     memoryCenter?.reset(error)
     proactive?.reset()
+    persona.reset()
+    chatSettings.close()
+    byId('agent-tools').hidden = true
     toolsToggle.setAttribute('aria-expanded', 'false')
     reminderToast.hidden = true
     renderPatrol()
@@ -1135,7 +1179,7 @@ async function loadDevices() {
     }
 }
 
-function appendMessage(role, content, author = role === 'user' ? '你' : '家庭管家') {
+function appendMessage(role, content, author = role === 'user' ? '你' : state.session?.persona?.name || '家庭管家') {
     agentWelcome.remove()
     const item = element('article', `chat-message ${role}`)
     item.append(element('p', 'chat-role', author))
@@ -1193,7 +1237,7 @@ function showReasoning(item) {
     return { summary, text }
 }
 
-function completeMessage(item, { answer, tools, humidityReport, memoryWarning }) {
+function completeMessage(item, { answer, tools, cameraLabel, humidityReport, memoryWarning }) {
     const bubble = item.querySelector('.chat-content')
     bubble.querySelector('.chat-answer').textContent = answer
     if (memoryWarning) bubble.append(element('p', 'notice notice-error', memoryWarning))
@@ -1209,6 +1253,14 @@ function completeMessage(item, { answer, tools, humidityReport, memoryWarning })
         details.append(evidence)
         bubble.append(details)
     }
+    if (tools?.includes('inspect_camera')) {
+        if (cameraLabel) {
+            item.classList.add('camera-answer')
+            const role = item.querySelector('.chat-role')
+            role.replaceChildren(lineIcon(deviceIcons.camera), document.createTextNode(cameraLabel))
+        }
+        return
+    }
     if (Array.isArray(tools) && tools.length) {
         const labels = tools.map((tool) => ({
             list_home_overview: '全屋总览',
@@ -1218,6 +1270,9 @@ function completeMessage(item, { answer, tools, humidityReport, memoryWarning })
             set_water_dispenser_preset: '设置饮水机预设',
             control_home_device: '全屋设备控制',
             run_home_scene_or_script: '执行场景/脚本',
+            get_weather: '天气查询',
+            get_current_time: '日期与时间',
+            calculate: '四则运算',
             remember_household_fact: '记录家庭偏好',
             recall_household_memory: '读取家庭记忆',
             inspect_butler_runtime: '运行时自检',
@@ -1794,10 +1849,18 @@ async function sendMessage() {
 // A different tab can replace the shared login cookie while this page is still open.
 async function verifySession() {
     const stamp = state.session?.sessionStamp
+    const previous = state.session?.persona
     if (!stamp || state.signingOut) return
     try {
         const current = await jsonRequest('/api/session')
-        if (stamp !== state.session?.sessionStamp || stamp === current?.sessionStamp) return
+        if (stamp !== state.session?.sessionStamp) return
+        if (stamp === current?.sessionStamp) {
+            if (previous === state.session.persona) {
+                state.session.persona = current.persona
+                persona.render(current.persona)
+            }
+            return
+        }
         clearConnection('登录状态已变化，请重新连接。')
         if (current?.authenticated) location.reload()
     } catch {
@@ -1819,6 +1882,7 @@ async function start() {
     }
     renderSession()
     renderDevices()
+    persona.render(state.session?.persona)
     void showCapabilities()
     void showMemory()
     void refreshProactive()
@@ -1908,6 +1972,9 @@ function markNavigation() {
         else link.removeAttribute('aria-current')
     }
     if (previous !== page) {
+        closeComposerPanel()
+        chatSettings.close()
+        vision.cancel()
         if (singlePanel || standalone || leavingStandalone) window.scrollTo(0, 0)
         if (previous === 'memory') memoryCenter?.reset()
         if (page === 'memory' && (state.session || state.sessionError)) void showMemory()
@@ -1980,6 +2047,7 @@ for (const view of [homeCamera, detailCamera]) {
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         omni?.stop()
+        vision.cancel()
         voice.stop()
     }
     if (document.hidden && singlePanelLayout.matches && cameraFeed?.view === homeCamera) {
@@ -1991,6 +2059,7 @@ document.addEventListener('visibilitychange', () => {
 })
 window.addEventListener('pagehide', () => {
     omni?.stop()
+    vision.cancel()
     voice.stop()
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
@@ -2008,8 +2077,35 @@ for (const prompt of prompts) {
         messageInput.focus()
     })
 }
+function closeComposerPanel() {
+    if (chatDock.dataset.mode === 'live' || chatDock.dataset.mode === 'text') return
+    if (chatDock.dataset.mode === 'call') omni?.stop()
+    chatDock.dataset.mode = 'text'
+    renderSession()
+}
+callOpen.addEventListener('click', () => {
+    chatDock.dataset.mode = 'call'
+    renderSession()
+    byId('call-close').focus({ preventScroll: true })
+})
+byId('call-close').addEventListener('click', () => {
+    closeComposerPanel()
+    callOpen.focus({ preventScroll: true })
+})
+chatDock.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.isComposing) closeComposerPanel()
+})
+byId('chat-settings-open').addEventListener('click', () => chatSettings.showModal())
+byId('chat-settings-close').addEventListener('click', () => chatSettings.close())
+byId('chat-sign-out').addEventListener('click', () => {
+    chatSettings.close()
+    void disconnect()
+})
+thinkingMode.addEventListener('change', renderSession)
 toolsToggle.addEventListener('click', () => {
-    toolsToggle.setAttribute('aria-expanded', String(toolsToggle.getAttribute('aria-expanded') !== 'true'))
+    const tools = byId('agent-tools')
+    tools.hidden = !tools.hidden
+    toolsToggle.setAttribute('aria-expanded', String(!tools.hidden))
 })
 reminderToastClose.addEventListener('click', () => {
     reminderToast.hidden = true

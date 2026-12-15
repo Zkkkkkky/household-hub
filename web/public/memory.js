@@ -227,7 +227,9 @@ export function createMemoryCenter({ byId, element, jsonRequest, formatTime, ses
         if (!data) return
         const all = data.memories
         const groups = { all, pending: all.filter(item => item.status === 'pending'), pinned: all.filter(item => item.pinned) }
+        if (filter === 'pending' && !groups.pending.length) filter = 'all'
         for (const tab of tabs) {
+            tab.hidden = tab.dataset.filter === 'pending' && !groups.pending.length
             tab.setAttribute('aria-pressed', String(tab.dataset.filter === filter))
             tab.querySelector('span').textContent = groups[tab.dataset.filter].length
         }
@@ -239,14 +241,16 @@ export function createMemoryCenter({ byId, element, jsonRequest, formatTime, ses
         list.replaceChildren(...items.map(card))
         empty.hidden = true
         if (!items.length) {
-            if (!all.length) showEmpty('还没有记忆', '点「添加记忆」记录一条偏好，或在管家对话中说「请记住我喜欢喝温水」。')
+            if (!all.length) showEmpty('还没有记忆', auto.checked
+                ? '聊天时说一句「我平时喜欢喝温水」，管家就会记住，不用逐条确认。'
+                : '可以开启自动记忆，或点「添加记忆」手动记录偏好。')
             else if (q || scope || category) showEmpty('没有匹配的记忆', '换个关键词或调整筛选条件。')
-            else if (filter === 'pending') showEmpty('没有待确认的记忆', '需要你核实的内容会显示在这里。')
             else showEmpty('还没有固定记忆', '在记忆卡片上点「固定」，方便以后查找。')
         }
         const hint = filter === 'pending' ? '确认后管家才会使用这些记忆。'
             : !auto.checked ? '已关闭自动记忆，仍可手动添加或说「请记住」。'
-                : settings.voiceMemory.checked ? '管家会从文字对话和已授权的个人通话中提取记忆。' : '管家会从文字对话中提取记忆。'
+                : settings.voiceMemory.checked ? '文字聊天中的偏好会自动保存。已授权的本人通话中提到的偏好，挂断后保存。'
+                    : '管家会自动记住你在文字聊天中明确说出的偏好。'
         status.textContent = message || '共 ' + items.length + ' 条 · ' + hint
     }
 

@@ -1,7 +1,7 @@
 import { pipeline } from 'node:stream/promises'
 import { haOrigin, HomeAssistantError } from './home-assistant.mjs'
 
-export async function streamCompatibleCamera(token, snapshot, entityId, response, signal) {
+export async function openCompatibleCamera(token, snapshot, entityId, signal) {
     const allowed = /^camera\.[a-z0-9_]+$/.test(entityId) && snapshot.devices.some(device =>
         device.entities.some(entity => entity.id === entityId && entity.domain === 'camera' &&
             entity.compatibleVideo === true && !['off', 'unknown', 'unavailable'].includes(entity.state)))
@@ -22,11 +22,16 @@ export async function streamCompatibleCamera(token, snapshot, entityId, response
         await upstream.body?.cancel()
         throw new HomeAssistantError(error, [401, 403, 404].includes(upstream.status) ? upstream.status : 502)
     }
+    return upstream.body
+}
+
+export async function streamCompatibleCamera(token, snapshot, entityId, response, signal) {
+    const body = await openCompatibleCamera(token, snapshot, entityId, signal)
     response.writeHead(200, {
         'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
         'Cross-Origin-Resource-Policy': 'same-origin',
         'Cache-Control': 'no-store',
         'X-Accel-Buffering': 'no',
     })
-    await pipeline(upstream.body, response, { signal })
+    await pipeline(body, response, { signal })
 }

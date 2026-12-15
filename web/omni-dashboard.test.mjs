@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { Duplex, Readable } from 'node:stream'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
+import sharp from 'sharp'
 import { modelDir } from './voice-model.mjs'
 
 const local = new URL('http://127.0.0.1:18765')
@@ -121,6 +122,105 @@ async function dashboard(t, defaultVoice) {
         return { login, send, upgrade, samples, upstream, abort, fetch }
     }
 }
+
+test('snapshot consent requires a current login, exact origin, secure transport and explicit camera', async t => {
+    const forSite = await dashboard(t, 'vision-auth')
+    const wifi = forSite(lan)
+    const wifiCookie = await wifi.login()
+    const wifiSession = JSON.parse((await wifi.send('/api/session', wifiCookie)).data)
+    assert.equal(wifiSession.visionConfigured, false)
+    const message = '请看看摄像头'
+    assert.equal((await wifi.send('/api/chat', wifiCookie, 'POST', {}, {
+        message, sessionStamp: wifiSession.sessionStamp,
+    })).status, 403)
+    assert.equal((await wifi.send('/api/vision', wifiCookie, 'POST')).status, 403)
+    const { login, send, upstream, fetch } = forSite(secure)
+    const cookie = await login()
+    const { sessionStamp, visionConfigured } = JSON.parse((await send('/api/session', cookie)).data)
+    assert.equal(visionConfigured, true)
+    assert.equal((await send('/vision.js')).status, 200)
+    const input = { message: '窗边有猫吗？', entityId: 'camera.onvif', sessionStamp }
+    const request = (data, headers) => send('/api/vision', cookie, 'POST', headers, data)
+    const count = fetch.mock.callCount()
+    const chat = (headers, stamp = sessionStamp) => send('/api/chat', cookie, 'POST', headers, { message, sessionStamp: stamp })
+    assert.equal((await chat({ 'sec-fetch-site': 'cross-site' })).status, 403)
+    assert.equal((await chat({ origin: local.origin })).status, 403)
+    assert.equal((await chat({}, 'stale')).status, 401)
+    assert.equal((await chat({}, null)).status, 401)
+    assert.equal((await send('/api/vision', undefined, 'POST', {}, input)).status, 401)
+    assert.equal((await request(input, { origin: local.origin })).status, 403)
+    assert.equal((await request(input, { 'sec-fetch-site': 'cross-site' })).status, 403)
+    assert.equal((await request({ ...input, sessionStamp: 'stale' })).status, 401)
+    for (const patch of [{ entityId: '../x' }, { image: 'upload' }, { entityId: 'vacuum.test' },
+        { message: '' }, { message: 'x'.repeat(1001) }, { entityId: 'camera.onvif?url=x' }]) {
+        assert.equal((await request({ ...input, ...patch })).status, 400)
+    }
+    assert.equal(fetch.mock.callCount(), count)
+    assert.equal(upstream.mock.callCount(), 0)
+})
+
+test('the dashboard rechecks the HA registry, releases its single frame and aborts a pending model request on logout',
+    { timeout: 8000 }, async t => {
+        const camera = { entity_id: 'camera.onvif', device_id: 'device', platform: 'onvif' }
+        const registry = {
+            get_states: [{ entity_id: camera.entity_id, state: 'idle' }],
+            'config/device_registry/list': [{ id: 'device' }],
+            'config/entity_registry/list': [camera],
+            'config/area_registry/list': [],
+            get_config: { components: [] },
+        }
+        class RegistrySocket extends EventTarget {
+            constructor() {
+                super()
+                this.queue({ type: 'auth_required' })
+            }
+            queue(value) {
+                queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(value) })))
+            }
+            send(data) {
+                const { id, type, access_token } = JSON.parse(data)
+                if (type === 'auth') {
+                    assert.equal(access_token, 'mock-access')
+                    return this.queue({ type: 'auth_ok' })
+                }
+                this.queue({ id, type: 'result', success: true, result: registry[type] })
+            }
+            close() {}
+        }
+        t.mock.property(globalThis, 'WebSocket', RegistrySocket)
+        const { login, send, fetch, upstream, abort } = (await dashboard(t, 'vision-frame'))(local)
+        const cookie = await login()
+        const { sessionStamp } = JSON.parse((await send('/api/session', cookie)).data)
+        const ask = entityId => send('/api/vision', cookie, 'POST', {}, { entityId, sessionStamp, message: '测试' })
+        assert.equal((await ask('camera.unrelated')).status, 404)
+        assert.equal(upstream.mock.callCount(), 0)
+        const jpeg = await sharp({ create: { width: 64, height: 48, channels: 3, background: 'blue' } }).jpeg().toBuffer()
+        const started = Promise.withResolvers()
+        upstream.mock.mockImplementation(() => {
+            started.resolve()
+            return Object.assign(new EventEmitter(), { end() {}, setHeader() {}, abort })
+        })
+        let frameSignal
+        fetch.mock.mockImplementationOnce((url, options) => {
+            assert.equal(url, 'http://127.0.0.1:8123/api/camera_proxy/camera.onvif')
+            assert.equal(options.headers.Authorization, 'Bearer mock-access')
+            frameSignal = options.signal
+            return new Response(jpeg, { headers: { 'content-type': 'image/jpeg' } })
+        })
+        // A normal message goes straight to the authorized camera, even in
+        // thinking mode. Never accept a camera ID selected by the model/client.
+        const pending = send('/api/chat', cookie, 'POST', { accept: 'application/x-ndjson' }, {
+            sessionStamp, message: '请帮我看看摄像头，猫在哪？', thinking: true, entityId: 'camera.unrelated',
+        })
+        await started.promise
+        assert.ok(frameSignal.aborted)
+        assert.equal((await ask(camera.entity_id)).status, 409)
+        assert.equal((await send('/api/logout', cookie, 'POST')).status, 200)
+        const interrupted = await pending
+        assert.equal(interrupted.status, 401)
+        assert.doesNotMatch(interrupted.data, /mock-access|mock-voice-secret|mock-workspace|base64/)
+        assert.equal(abort.mock.callCount(), 1)
+    })
 
 test('Omni upgrades are origin-bound and stop on logout', { timeout: 10000 }, async t => {
     const forSite = await dashboard(t)

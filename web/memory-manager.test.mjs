@@ -99,21 +99,41 @@ test('auto learning reconciles repeated and corrected facts including steering, 
     assert.equal(admin.list().memories.length, 2)
 })
 
-test('manual conflicts become pending, can be ignored or confirmed, and deletion cleans sources, context and summaries', t => {
+test('tentative statements and conflicts with curated records do not create review items', t => {
+    const { admin, chat } = fixture(t)
+    chat('我可能更喜欢喝温水')
+    assert.deepEqual(admin.list().memories, [])
+    admin.manage({ action: 'create', memory: water })
+    admin.manage({ action: 'import', memories: [{ key: '主卧湿度', value: '主卧湿度保持60%' }] })
+    chat('我以后改喝50度的水了', '我喜欢把主卧湿度调到55%', '我喜欢客厅灯光亮一些')
+    const { memories } = admin.list()
+    assert.equal(memories.length, 3)
+    assert.ok(memories.every(item => item.status === 'confirmed'))
+    assert.match(admin.context('饮水温度'), /45/)
+    assert.match(admin.context('主卧湿度'), /60%/)
+    assert.match(admin.context('客厅灯光'), /亮一些/)
+    assert.throws(() => admin.remember('请记住，我以后改喝60度的水了', water), /保留原有记忆/)
+})
+
+test('old review items can still be ignored or confirmed, and deletion cleans sources, context and summaries', t => {
     const { admin, chat, store, owner } = fixture(t)
-    admin.manage({ action: 'create', memory: { ...water, pinned: true } })
-    chat('我以后改喝50度的水了')
-    const candidate = admin.list().memories.find(item => item.status === 'pending')
-    assert.ok(candidate)
-    assert.doesNotMatch(admin.context('喝水'), /50度/)
+    admin.manage({ action: 'import', memories: [
+        { ...water, pinned: true },
+        { ...water, value: '我以后改喝60度的水了', status: 'pending' },
+        { key: '饮水量', value: '每次喝200毫升的水', status: 'pending' },
+    ] })
+    const candidate = admin.list().memories.find(item => item.key === '饮水量')
+    assert.doesNotMatch(admin.context('喝水'), /60度|200毫升/)
     admin.manage({ action: 'ignore', id: candidate.id })
-    assert.equal(admin.list().memories.length, 1)
-    chat('我以后改喝60度的水了')
-    const id = admin.list().memories.find(item => item.status === 'pending').id
-    admin.manage({ action: 'confirm', id })
+    chat('我以后改喝50度的水了')
+    assert.equal(admin.list().memories.length, 2)
+    assert.match(admin.context('喝水'), /45/)
+    const replacement = admin.list().memories.find(item => item.status === 'pending')
+    admin.manage({ action: 'confirm', id: replacement.id })
     assert.equal(admin.list().memories.length, 1)
     assert.equal(admin.list().memories[0].pinned, true)
     assert.match(admin.context('喝水'), /60度/)
+    chat('我以后改喝60度的水了')
     for (let i = 0; i < 6; i++) chat('饮水机有多少水？')
     assert.equal(admin.list({ category: 'summary' }).memories.length, 1)
     assert.equal(admin.forget('请忘记所有记忆'), null)

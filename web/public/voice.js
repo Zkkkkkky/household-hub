@@ -29,7 +29,7 @@ function releaseMic(job) {
     job.context = null
 }
 
-export function createVoice({ byId, jsonRequest, renderSession, onExpired }) {
+export function createVoice({ byId, jsonRequest, renderSession, onExpired, lineIcon }) {
     const mic = byId('voice-mic')
     const auto = byId('voice-auto')
     const input = byId('message')
@@ -163,11 +163,19 @@ export function createVoice({ byId, jsonRequest, renderSession, onExpired }) {
     // Some browsers start loading their voice list only after this first call.
     synth?.getVoices()
 
+    function setReading(button, playing) {
+        button.title = playing ? '停止朗读' : '朗读'
+        button.setAttribute('aria-label', button.title)
+        button.setAttribute('aria-pressed', String(playing))
+        button.textContent = ''
+        button.append(lineIcon(playing ? 'M6 6h12v12H6z' : 'M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6m3-9q6 6 0 12'))
+    }
+
     function stopReading() {
         if (!reading) return
         const last = reading
         reading = null
-        last.button.textContent = '朗读'
+        setReading(last.button, false)
         synth.cancel()
     }
 
@@ -180,11 +188,11 @@ export function createVoice({ byId, jsonRequest, renderSession, onExpired }) {
         if (!voice) return notice('未找到本地中文语音，请先在系统设置中安装。')
         const playback = { button }
         reading = playback
-        button.textContent = '停止朗读'
+        setReading(button, true)
         function end(event) {
             if (reading !== playback) return
             reading = null
-            button.textContent = '朗读'
+            setReading(button, false)
             if (event.type === 'error') notice('朗读未完成，请点回复旁的「朗读」重试。')
         }
         try {
@@ -210,7 +218,7 @@ export function createVoice({ byId, jsonRequest, renderSession, onExpired }) {
         const button = document.createElement('button')
         button.type = 'button'
         button.className = 'voice-action'
-        button.textContent = '朗读'
+        setReading(button, false)
         button.addEventListener('click', () => play(button, answer))
         item.querySelector('.chat-role').append(button)
         if (fresh && auto.getAttribute('aria-pressed') === 'true') play(button, answer)

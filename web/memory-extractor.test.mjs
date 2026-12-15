@@ -27,7 +27,7 @@ test('a single message can describe multiple room-specific preferences, rules an
     assert.equal(extractMemories('我喜欢吃草莓')[0].category, 'preference')
 })
 
-test('inferred and qualified preferences need confirmation', () => {
+test('inferred and qualified preferences are flagged so automatic learning can skip them', () => {
     for (const message of ['我觉得卧室湿度55%比较舒服', '我可能更喜欢喝温水']) {
         const [candidate] = extractMemories(message)
         assert.equal(candidate.status, 'pending')

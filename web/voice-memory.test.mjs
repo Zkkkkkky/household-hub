@@ -96,8 +96,8 @@ test('explicit voice requests are saved once, corrected within a call and never 
     assert.deepEqual(bridge.recall().memories, [])
 })
 
-test('hangup retains only a reviewable candidate and brief topics, with no transcript, device reading or assistant claim', t => {
-    const { member, configure, call, store } = fixture(t)
+test('hangup saves a recallable preference and brief topics, with no transcript, device reading or assistant claim', t => {
+    const { member, other, configure, call, store } = fixture(t)
     configure({ voiceMemory: true })
     const bridge = call()
     const text = preference + '今天的会议代号是蓝紫色。'
@@ -110,10 +110,13 @@ test('hangup retains only a reviewable candidate and brief topics, with no trans
     bridge.finish()
     const { memories } = member.list()
     assert.equal(memories.length, 2)
-    const candidate = memories.find(row => row.status === 'pending')
-    assert.equal(candidate.source, 'voice')
-    assert.match(candidate.value, /55%/)
-    assert.ok(candidate.confidence <= 0.8)
+    assert.ok(memories.every(row => row.status === 'confirmed'))
+    const saved = memories.find(row => row.category === 'preference')
+    assert.equal(saved.source, 'voice')
+    assert.match(saved.value, /55%/)
+    assert.ok(saved.confidence <= 0.8)
+    assert.deepEqual(other.list().memories, [])
+    assert.deepEqual(store.listMemories(), [])
     assert.doesNotMatch(JSON.stringify(memories), /蓝紫色|90度|87度|口令|是不是开着/)
     assert.equal(store.stats().turnsCount, 0)
     const summary = memories.find(row => row.category === 'summary')
@@ -124,11 +127,34 @@ test('hangup retains only a reviewable candidate and brief topics, with no trans
     assert.ok(Date.parse(summary.expiresAt) - Date.parse(summary.createdAt) <= 86_400_000)
     const next = member.context('接着聊刚才的通话')
     assert.match(next, /主卧湿度/)
-    assert.doesNotMatch(next, /55%|蓝紫色/)
-    member.manage({ action: 'confirm', id: candidate.id })
+    assert.doesNotMatch(next, /蓝紫色/)
     assert.match(member.context('主卧的湿度偏好'), /55%/)
-    member.manage({ action: 'delete', id: candidate.id })
+    const followup = call()
+    assert.match(followup.recall({ query: '主卧湿度', category: 'preference' }).memories[0].value, /55%/)
+    member.manage({ action: 'delete', id: saved.id })
+    assert.equal(followup.valid(), false)
     assert.deepEqual(member.list().memories, [])
+})
+
+test('a clear voice correction replaces an automatic fact once and a guess never overwrites it or needs review', t => {
+    const { member, configure, call } = fixture(t)
+    configure({ voiceMemory: true })
+    member.afterTurn([water.value], '好的', [], [], [])
+    const [original] = member.list().memories
+    const bridge = call()
+    bridge.capture({ role: 'user', text: '我以后改喝48度的水了' })
+    bridge.capture({ role: 'user', text: '我以后改喝50度的水了' })
+    bridge.finish()
+    const later = call()
+    later.capture({ role: 'user', text: '我可能更喜欢喝冰水' })
+    later.capture({ role: 'user', text: '我觉得卧室湿度55%比较舒服' })
+    later.finish()
+    const { memories } = member.list({ category: 'preference' })
+    assert.equal(memories.length, 1)
+    assert.equal(memories[0].id, original.id)
+    assert.equal(memories[0].status, 'confirmed')
+    assert.match(memories[0].value, /50度/)
+    assert.doesNotMatch(member.context('饮水温度'), /冰水|45度|48度/)
 })
 
 test('automatic memory opt-out still allows deliberate personal saves and omits the call summary', t => {
@@ -186,21 +212,21 @@ test('an inactive call cannot preload personal or family context during the open
     }
 })
 
-test('spoken conflicts stay pending until reviewed, and ignoring clears associated topic summaries', t => {
+test('spoken conflicts preserve pinned facts without queuing a review or claiming success', t => {
     const { member, call, configure } = fixture(t)
     configure({ voiceMemory: true })
     member.manage({ action: 'create', memory: { key: '主卧湿度', value: '主卧湿度保持60%', pinned: true } })
     const bridge = call()
     const response = bridge.remember('请记住，' + preference, { key: '主卧湿度', value: preference })
-    assert.equal(response.status, 'pending')
+    assert.equal(response.status, 'rejected')
+    assert.match(response.message, /保留原有记忆/)
     bridge.capture({ role: 'user', text: preference })
     bridge.finish()
     const { memories } = member.list()
-    assert.equal(memories.filter(row => row.status === 'pending').length, 1)
+    assert.ok(memories.every(row => row.status === 'confirmed'))
     assert.match(member.context('主卧湿度'), /60%/)
     assert.doesNotMatch(member.context('主卧湿度'), /55%/)
-    member.manage({ action: 'ignore', id: memories.find(row => row.status === 'pending').id })
-    assert.deepEqual(member.list().memories.map(row => row.value), ['主卧湿度保持60%'])
+    assert.deepEqual(member.list({ category: 'preference' }).memories.map(row => row.value), ['主卧湿度保持60%'])
 })
 
 test('voice topics expire within a day while confirmed personal preferences survive', t => {

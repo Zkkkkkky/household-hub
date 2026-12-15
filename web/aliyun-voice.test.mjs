@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { WebSocket } from 'ws'
 import { createOmniRealtime } from './aliyun-voice.mjs'
+import { createMemoryStore } from './memory-store.mjs'
+import { createVoiceMemory } from './voice-memory.mjs'
+import { defaultPersona } from './persona.mjs'
 
 const env = { DASHSCOPE_WORKSPACE_ID: 'ws-test', DASHSCOPE_API_KEY: 'offline-key' }
 const snapshot = { devices: [{
@@ -52,7 +56,7 @@ class Socket extends EventEmitter {
     ping() {}
 }
 
-function fixture(t, { config = env, read = async () => snapshot, expiresAt = Date.now() + 60_000, memory } = {}) {
+function fixture(t, { config = env, read = async () => snapshot, expiresAt = Date.now() + 60_000, memory, cameraFrames, inspectCamera } = {}) {
     const upstream = new Socket()
     const client = new Socket()
     const connect = t.mock.fn(() => upstream)
@@ -70,7 +74,7 @@ function fixture(t, { config = env, read = async () => snapshot, expiresAt = Dat
         })),
     }
     const omni = createOmniRealtime({ env: config, connect })
-    const stop = omni.start(client, { getDevices, controls, onClose, expiresAt, memory })
+    const stop = omni.start(client, { getDevices, controls, onClose, expiresAt, memory, cameraFrames, inspectCamera })
     t.after(() => stop())
     function ready(automatic = false) {
         upstream.receive('session.created')
@@ -94,7 +98,7 @@ function fixture(t, { config = env, read = async () => snapshot, expiresAt = Dat
     return { client, upstream, connect, onClose, getDevices, controls, omni, stop, ready, begin, finish, speak, transcript, outputs }
 }
 
-test('Omni authenticates on the server, waits for session.updated and exposes five household tools', t => {
+test('Omni authenticates on the server, waits for session.updated and exposes only permitted tools', t => {
     const config = { ...env, DASHSCOPE_REGION: 'ap-southeast-1' }
     const { client, upstream, connect, omni } = fixture(t, { config })
     assert.equal(omni.configured, true)
@@ -108,6 +112,10 @@ test('Omni authenticates on the server, waits for session.updated and exposes fi
     const [update] = upstream.sent
     assert.equal(update.type, 'session.update')
     const { audio, tools, turn_detection, input_audio_transcription } = update.session
+    assert.match(update.session.instructions, /小满/)
+    assert.match(update.session.instructions, /俏皮/)
+    assert.match(update.session.instructions, /优先回答用户最新的问题/)
+    assert.match(update.session.instructions, /查询状态和执行指令时简短回答，闲聊时可以顺着话题多聊几句/)
     assert.equal(audio.input.format.sample_rate, 16000)
     assert.equal(audio.input.format.sample_format, 's16le')
     assert.equal(audio.input.format.channels, 1)
@@ -116,7 +124,7 @@ test('Omni authenticates on the server, waits for session.updated and exposes fi
     assert.equal(turn_detection.type, 'semantic_vad_ec')
     assert.ok(input_audio_transcription.model)
     assert.deepEqual(tools.map(tool => tool.function.name).sort(), [
-        'control_home_device', 'list_home_overview', 'read_home_device',
+        'calculate', 'control_home_device', 'get_current_time', 'get_weather', 'list_home_overview', 'read_home_device',
         'set_home_target_humidity', 'set_water_dispenser_preset',
     ])
     const control = tools.find(tool => tool.function.name === 'control_home_device')
@@ -124,6 +132,37 @@ test('Omni authenticates on the server, waits for session.updated and exposes fi
     upstream.receive('session.updated')
     assert.deepEqual(client.sent, [{ type: 'ready' }])
     assert.doesNotMatch(JSON.stringify(update), /offline-key/)
+})
+
+test('voice persona is fixed per call, including delayed handshakes, without changing memory or camera permissions', t => {
+    let persona = defaultPersona
+    const getPersona = t.mock.fn(() => persona)
+    const connect = t.mock.fn(() => new Socket())
+    const omni = createOmniRealtime({ env, connect, getPersona })
+    const options = { getDevices: async () => snapshot, expiresAt: Date.now() + 60_000, onClose() {} }
+    const first = omni.start(new Socket(), options)
+    t.after(() => first())
+    persona = {
+        ...defaultPersona, name: '团子', soul: '用温暖自然的语气。',
+        greeting: '网页欢迎语', address: '私人称呼', privateNote: 'private-data',
+    }
+    const second = omni.start(new Socket(), options)
+    t.after(() => second())
+    const [before, after] = connect.mock.calls.map(({ result: upstream }) => {
+        upstream.receive('session.created')
+        return upstream.sent[0].session
+    })
+    assert.equal(getPersona.mock.callCount(), 2)
+    assert.match(before.instructions, /小满/)
+    assert.doesNotMatch(before.instructions, /团子/)
+    assert.match(after.instructions, /团子/)
+    assert.match(after.instructions, /用温暖自然的语气/)
+    assert.match(after.instructions, /具体语气和长短听用户的/)
+    assert.doesNotMatch(after.instructions, /网页欢迎语|私人称呼|private-data|offline-key/)
+    assert.ok(after.instructions.indexOf('团子') < after.instructions.indexOf('本轮收到图片时只根据可见内容回答，不调用工具'))
+    assert.match(after.instructions, /不能据此操作设备或写入记忆/)
+    assert.deepEqual(after.tools, before.tools)
+    assert.deepEqual(after.audio, before.audio)
 })
 
 test('overlapping calls select voices independently and fall back to the configured voice', t => {
@@ -221,6 +260,54 @@ test('tool calls are deduplicated across events, use HA projections and refuse s
     assert.equal(denied.status, 'unsupported')
     assert.equal(invalid.status, 'invalid_params')
     assert.deepEqual(upstream.sent.at(-1), { type: 'response.create' })
+})
+
+test('voice weather validates the city against final ASR and runs with local tools without touching devices', async t => {
+    const { ready, speak, begin, finish, transcript, outputs, controls, getDevices, client } = fixture(t)
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ results: [] }))
+    t.mock.property(process, 'env', { ...process.env, HOUSEHOLD_WEATHER_CITY: '杭州' })
+    ready()
+    speak()
+    begin()
+    finish([
+        command({ city: '苏州' }, 'get_weather', 'wrong'),
+        command({ city: '上海' }, 'get_weather', 'requested'),
+        command({ timezone: 'UTC' }, 'get_current_time', 'clock'),
+        command({ expression: '(1.2+3.8)*4' }, 'calculate', 'calc'),
+    ])
+    await setImmediate()
+    assert.equal(fetch.mock.callCount(), 0)
+    transcript('查一下上海的天气，告诉我世界时，再帮我算个数')
+    await setImmediate()
+    assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0].searchParams.get('name')), ['上海', '上海市'])
+    const [wrong, requested, clock, calc] = outputs().map(item => JSON.parse(item.output))
+    assert.equal(wrong.status, 'not_requested')
+    assert.equal(requested.status, 'not_found')
+    assert.equal(clock.timezone, 'UTC')
+    assert.equal(calc.result, '20')
+    assert.ok(client.sent.some(event => event.type === 'lookup' && event.tool === 'get_weather'))
+    assert.equal(getDevices.mock.callCount(), 0)
+    assertNoAction(controls, 'daily tools')
+})
+
+test('interrupting the default-city forecast cancels the external request and discards late results', async t => {
+    const { ready, speak, begin, finish, outputs } = fixture(t)
+    t.mock.property(process, 'env', { ...process.env, HOUSEHOLD_WEATHER_CITY: '杭州' })
+    const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+        signal.throwIfAborted()
+    })
+    ready()
+    speak('明天出门要带伞吗')
+    begin()
+    finish([command({}, 'get_weather')])
+    await setImmediate()
+    const [url, { signal }] = fetch.mock.calls[0].arguments
+    assert.equal(url.searchParams.get('name'), '杭州')
+    speak('等一下', 'u2')
+    await setImmediate()
+    assert.ok(signal.aborted)
+    assert.deepEqual(outputs(), [])
 })
 
 test('incomplete responses never trigger lookups even if function arguments arrived', t => {
@@ -572,6 +659,306 @@ test('the client cannot relay text commands, early packets, malformed frames or 
     }
 })
 
+function visionFixture(t, options = {}) {
+    // No hardware, image decoder or external socket. Keep the fake source writable
+    // after cancellation to exercise late frames and provider responses.
+    const cameraFrames = t.mock.fn(() => new PassThrough({ objectMode: true }))
+    const session = fixture(t, { cameraFrames, ...options })
+    const { client, upstream } = session
+    t.after(() => {
+        for (const source of cameraFrames.mock.calls) source.result.end()
+    })
+    session.ready()
+    const audio = () => client.emit('message', Buffer.alloc(2560), true)
+    const images = () => upstream.sent.filter(item => item.type === 'input_image_buffer.append')
+    const select = (entityId = 'camera.entry') => {
+        client.receive('vision', { entityId })
+        return cameraFrames.mock.calls.at(-1)?.result
+    }
+    return { ...session, cameraFrames, audio, images, select }
+}
+
+const jpeg = Buffer.from([255, 216, 1, 255, 217])
+
+const inspect = command({}, 'inspect_camera', 'look')
+const cameraQuestion = '帮我看看客厅摄像头，猫在沙发上吗？'
+
+test('one spoken inspection waits for matching final ASR, leaves streaming off and isolates its answer', async t => {
+    const memory = memoryFixture(t)
+    const inspectCamera = t.mock.fn(async () => ({ answer: '沙发上有只猫。', label: '客厅', extra: 'private-data' }))
+    const { upstream, speak, begin, finish, transcript, outputs, controls, cameraFrames, images } =
+        visionFixture(t, { inspectCamera, memory, read: async () => home })
+    const { instructions, tools } = upstream.sent[0].session
+    assert.match(instructions, /inspect_camera/)
+    const tool = tools.find(item => item.function.name === inspect.name)
+    assert.deepEqual(tool.function.parameters.properties, {})
+    speak()
+    begin()
+    upstream.receive('conversation.item.input_audio_transcription.delta', { item_id: 'u1', text: cameraQuestion })
+    finish([inspect])
+    transcript(cameraQuestion, 'other')
+    await setImmediate()
+    assert.equal(inspectCamera.mock.callCount(), 0)
+    transcript(cameraQuestion)
+    await setImmediate()
+    assert.equal(inspectCamera.mock.calls[0].arguments[0], cameraQuestion)
+    assert.deepEqual(JSON.parse(outputs()[0].output), { status: 'ok', answer: '沙发上有只猫。', label: '客厅' })
+    assert.equal(upstream.sent.at(-1).type, 'response.create')
+    assert.equal(cameraFrames.mock.callCount(), 0)
+    assert.deepEqual(images(), [])
+    for (const [index, request] of [lamp, recall, { ...inspect, call_id: 'retry' }].entries()) {
+        const id = 'retry' + index
+        begin(id)
+        finish([request], id)
+        await setImmediate()
+        assert.equal(JSON.parse(outputs().at(-1).output).status, 'forbidden')
+    }
+    assert.equal(inspectCamera.mock.callCount(), 1)
+    assertNoAction(controls, 'inspect')
+    assert.equal(memory.recall.mock.callCount(), 0)
+    speak('好的', 'u2')
+    begin('r2')
+    upstream.receive('response.audio_transcript.done', { response_id: 'r2', transcript: '好的' })
+    finish([], 'r2')
+    assert.equal(memory.capture.mock.callCount(), 0)
+})
+
+test('inspections reject mixed calls, provider arguments, missing final ASR and concurrent sharing', async t => {
+    const inspectCamera = t.mock.fn(async () => null)
+    const memory = memoryFixture(t)
+    const { speak, begin, finish, upstream, outputs, controls, getDevices, select } =
+        visionFixture(t, { inspectCamera, memory, read: async () => home })
+    for (const [id, calls, text] of [
+        ['control', [lamp, inspect], '打开客厅主灯。'],
+        ['memory', [inspect, recall]],
+        ['lookup', [call, inspect]],
+        ['forged', [command({ entityId: 'camera.fake' }, inspect.name)]],
+        ['sharing', [inspect]],
+    ]) {
+        speak(text ?? cameraQuestion, id)
+        if (id === 'sharing') select()
+        begin(id)
+        finish(calls.map(item => ({ ...item, call_id: item.call_id + id })), id)
+        await setImmediate()
+    }
+    assert.equal(JSON.parse(outputs().at(-1).output).status, 'sharing')
+    select(null)
+    speak(null, 'failed')
+    begin('failed')
+    finish([inspect], 'failed')
+    upstream.receive('conversation.item.input_audio_transcription.failed', { item_id: 'failed' })
+    await setImmediate()
+    assert.equal(inspectCamera.mock.callCount(), 0)
+    assert.equal(getDevices.mock.callCount(), 0)
+    assert.equal(memory.recall.mock.callCount(), 0)
+    assertNoAction(controls, 'mixed calls')
+    speak('别看摄像头。', 'negation')
+    begin('deny')
+    finish([{ ...inspect, call_id: 'deny' }], 'deny')
+    await setImmediate()
+    assert.equal(inspectCamera.mock.calls[0].arguments[0], '别看摄像头。')
+    assert.equal(JSON.parse(outputs().at(-1).output).status, 'not_requested')
+})
+
+test('speech interruption and hangup abort inspections, and camera failures are redacted', async t => {
+    for (const action of ['interrupt', 'hangup', 'error']) {
+        const pending = Promise.withResolvers()
+        const inspectCamera = t.mock.fn(() => pending.promise)
+        const { speak, begin, finish, stop, outputs, client } = visionFixture(t, { inspectCamera })
+        speak(cameraQuestion)
+        begin()
+        finish([inspect])
+        await setImmediate()
+        const [, signal] = inspectCamera.mock.calls[0].arguments
+        assert.equal(signal.aborted, false)
+        if (action === 'error') {
+            pending.reject(new Error('private-data'))
+            await setImmediate()
+            assert.equal(JSON.parse(outputs()[0].output).status, 'unavailable')
+            assert.doesNotMatch(outputs()[0].output, /private-data/)
+            assert.equal(client.readyState, WebSocket.OPEN)
+        } else {
+            if (action === 'hangup') stop()
+            else speak('先等等', 'u2')
+            assert.equal(signal.aborted, true)
+            pending.resolve({ answer: '迟到的画面' })
+            await setImmediate()
+            assert.deepEqual(outputs(), [])
+        }
+    }
+})
+
+test('only speech gets fresh HA frames after microphone audio and at most once a second', async t => {
+    t.mock.timers.enable({ apis: ['Date'] })
+    const { client, upstream, cameraFrames, audio, images, select } = visionFixture(t)
+    assert.equal(cameraFrames.mock.callCount(), 0)
+    const stream = select()
+    const [id, signal] = cameraFrames.mock.calls[0].arguments
+    assert.equal(id, 'camera.entry')
+    assert.equal(client.sent.at(-1).state, 'starting')
+    stream.write(jpeg)
+    await setImmediate()
+    assert.deepEqual(client.sent.at(-1), { type: 'vision', state: 'active' })
+    upstream.receive('input_audio_buffer.speech_started', { item_id: 'u1' })
+    assert.deepEqual(images(), [])
+    audio()
+    assert.equal(upstream.sent.at(-2).type, 'input_audio_buffer.append')
+    assert.deepEqual(images(), [{ type: 'input_image_buffer.append', image: jpeg.toString('base64') }])
+    stream.write(jpeg)
+    const next = Buffer.from([255, 216, 2, 255, 217])
+    stream.write(next)
+    await setImmediate()
+    t.mock.timers.tick(999)
+    audio()
+    assert.equal(images().length, 1)
+    t.mock.timers.tick(1)
+    audio()
+    assert.equal(images().length, 2)
+    assert.equal(images()[1].image, next.toString('base64'))
+    upstream.receive('input_audio_buffer.speech_stopped', { item_id: 'u1' })
+    t.mock.timers.tick(1000)
+    audio()
+    stream.write(jpeg)
+    await setImmediate()
+    assert.equal(images().length, 2)
+    upstream.receive('input_audio_buffer.speech_started', { item_id: 'u2' })
+    assert.equal(images().length, 3)
+    select(null)
+    assert.equal(signal.aborted, true)
+    assert.deepEqual(client.sent.at(-1), { type: 'vision', state: 'off' })
+    t.mock.timers.tick(1000)
+    stream.write(jpeg)
+    audio()
+    await setImmediate()
+    assert.equal(images().length, 3)
+    assert.equal(client.readyState, WebSocket.OPEN)
+    assert.doesNotMatch(JSON.stringify(upstream.sent), /camera\.entry/)
+})
+
+test('vision drops stale, congested and silent frames and ignores a replaced feed', async t => {
+    t.mock.timers.enable({ apis: ['Date'] })
+    const { upstream, cameraFrames, audio, images, select } = visionFixture(t)
+    const first = select()
+    const second = select('camera.other')
+    assert.equal(cameraFrames.mock.calls[0].arguments[1].aborted, true)
+    second.write(jpeg)
+    await setImmediate()
+    t.mock.timers.tick(2200)
+    audio()
+    upstream.receive('input_audio_buffer.speech_started', { item_id: 'u1' })
+    first.write(jpeg)
+    await setImmediate()
+    assert.deepEqual(images(), [])
+    t.mock.timers.tick(1000)
+    second.write(jpeg)
+    await setImmediate()
+    assert.deepEqual(images(), [])
+    upstream.bufferedAmount = 200 * 1024
+    audio()
+    assert.deepEqual(images(), [])
+    upstream.bufferedAmount = 0
+    audio()
+    assert.equal(images().length, 1)
+    upstream.receive('input_audio_buffer.committed', { item_id: 'u1' })
+    t.mock.timers.tick(1000)
+    audio()
+    second.write(jpeg)
+    await setImmediate()
+    assert.equal(images().length, 1)
+})
+
+test('malformed, premature and forged vision requests never open the camera or reach the provider', t => {
+    for (const request of [
+        { early: true, entityId: 'camera.entry' }, { entityId: 'camera../entry' }, { entityId: ['camera.entry'] },
+        { entityId: 'light.entry' }, {}, { entityId: 'camera.entry', image: 'arbitrary' },
+        { type: 'input_image_buffer.append', image: 'arbitrary' },
+    ]) {
+        const { early, ...data } = request
+        const cameraFrames = t.mock.fn()
+        const { ready, client, upstream, onClose } = fixture(t, { cameraFrames })
+        if (!early) ready()
+        client.receive('vision', data)
+        assert.equal(onClose.mock.callCount(), 1)
+        assert.equal(cameraFrames.mock.callCount(), 0)
+        assert.ok(upstream.sent.every(event => event.type === 'session.update'))
+    }
+})
+
+test('failed, oversized or ended feeds are redacted and leave audio connected', async t => {
+    for (const cause of ['failed', 'oversized', 'ended']) {
+        const { cameraFrames, client, upstream, audio, images, select } = visionFixture(t)
+        const stream = select()
+        if (cause === 'failed') stream.destroy(new Error('private-data'))
+        if (cause === 'oversized') stream.write(Buffer.alloc(192 * 1024 + 1))
+        if (cause === 'ended') stream.end()
+        await setImmediate()
+        assert.equal(cameraFrames.mock.calls[0].arguments[1].aborted, true)
+        assert.equal(client.sent.at(-1).state, 'error')
+        assert.doesNotMatch(JSON.stringify(client.sent), /private-data/)
+        audio()
+        assert.equal(upstream.sent.at(-1).type, 'input_audio_buffer.append')
+        assert.deepEqual(images(), [])
+    }
+})
+
+test('vision expires independently and is cancelled by logout, invalid permission, hangup or provider failure', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] })
+    for (const cause of ['limit', 'expiry', 'invalid', 'hangup', 'provider']) {
+        let authorized = true
+        const { client, upstream, cameraFrames, select, images, stop } = visionFixture(t, {
+            memory: { valid: () => authorized },
+            expiresAt: Date.now() + (cause === 'expiry' ? 500 : 600_000),
+        })
+        const stream = select()
+        if (cause === 'limit') {
+            for (let i = 0; i < 10; i++) {
+                client.emit('pong')
+                t.mock.timers.tick(30_000)
+            }
+            assert.equal(client.sent.at(-1).state, 'off')
+        } else if (cause === 'expiry') t.mock.timers.tick(500)
+        else if (cause === 'invalid') authorized = false
+        else if (cause === 'hangup') client.close(1000)
+        else upstream.close()
+        stream.write(jpeg)
+        await setImmediate()
+        assert.ok(cameraFrames.mock.calls[0].arguments[1].aborted, cause)
+        assert.deepEqual(images(), [])
+        assert.equal(client.readyState === WebSocket.OPEN, cause === 'limit', cause)
+        stop()
+    }
+})
+
+test('visual turns cannot call tools, and the rest of that call is excluded from automatic memory', async t => {
+    const memory = memoryFixture(t)
+    const { audio, select, speak, begin, finish, controls, outputs, getDevices, upstream } = visionFixture(t, {
+        memory, read: async () => home,
+    })
+    select().write(jpeg)
+    await setImmediate()
+    audio()
+    speak('打开客厅主灯。')
+    select(null)
+    begin()
+    finish([lamp, recall, call])
+    await setImmediate()
+    assertNoAction(controls, 'image')
+    assert.equal(memory.recall.mock.callCount(), 0)
+    assert.equal(getDevices.mock.callCount(), 0)
+    assert.deepEqual(outputs().map(item => JSON.parse(item.output).status), ['forbidden', 'forbidden', 'forbidden'])
+    begin('r2')
+    finish([], 'r2')
+    speak('打开客厅主灯。', 'u2')
+    begin('r3')
+    finish([{ ...lamp, call_id: 'new' }], 'r3')
+    await setImmediate()
+    assert.equal(controls.callService.mock.callCount(), 1)
+    begin('r4')
+    upstream.receive('response.audio_transcript.done', { response_id: 'r4', transcript: '收到。' })
+    finish([], 'r4')
+    assert.equal(memory.capture.mock.callCount(), 0)
+})
+
 test('provider errors close both sockets once without exposing details', t => {
     for (const failure of ['transport', 'model', 'malformed']) {
         const { client, upstream, ready, stop, onClose } = fixture(t)
@@ -611,7 +998,7 @@ function memoryFixture(t) {
     return {
         context: '从文字对话接续。已确认的偏好为温水。',
         recall: t.mock.fn(() => ({ status: 'ok', memories: [preference] })),
-        remember: t.mock.fn(() => ({ status: 'pending' })),
+        remember: t.mock.fn(() => ({ status: 'saved' })),
         capture: t.mock.fn(),
         finish: t.mock.fn(),
     }
@@ -627,7 +1014,7 @@ test('the call receives only configured memory tools and treats context as data'
     assert.ok(instructions.includes(memory.context))
     assert.match(instructions, /只供参考/)
     assert.match(instructions, /只读/)
-    assert.equal(tools.length, 6)
+    assert.equal(tools.length, 9)
     assert.ok(tools.some(tool => tool.function.name === recall.name))
     assert.ok(!tools.some(tool => tool.function.name === remember.name))
     speak('我喜欢喝什么水？')
@@ -644,7 +1031,7 @@ test('a memory write requires matching final ASR and can occur only once per utt
     const memory = memoryFixture(t)
     const { ready, upstream, speak, begin, finish, transcript, outputs, controls } = fixture(t, { memory })
     ready()
-    assert.equal(upstream.sent[0].session.tools.length, 7)
+    assert.equal(upstream.sent[0].session.tools.length, 10)
     speak()
     begin()
     finish([remember])
@@ -655,7 +1042,7 @@ test('a memory write requires matching final ASR and can occur only once per utt
     transcript(spoken)
     await setImmediate()
     assert.deepEqual(memory.remember.mock.calls[0].arguments, [spoken, { ...preference, category: 'preference' }])
-    assert.equal(JSON.parse(outputs()[0].output).status, 'pending')
+    assert.equal(JSON.parse(outputs()[0].output).status, 'saved')
     begin('r2')
     finish([remember, { ...remember, call_id: 'retry' }], 'r2')
     await setImmediate()
@@ -700,6 +1087,27 @@ test('remembering a setpoint cannot also authorize a device operation', async t 
     await setImmediate()
     assertNoAction(controls, 'mixed request')
     assert.equal(memory.remember.mock.callCount(), 0)
+})
+
+test('a completed personal call saves natural preferences at hangup without a tool call or review', t => {
+    const store = createMemoryStore(':memory:')
+    t.after(() => store.close())
+    const { manager } = store
+    const member = manager.forMember('member:alice')
+    member.manage({ action: 'settings', voiceMemory: true })
+    const memory = createVoiceMemory({ manager, member })
+    const { ready, speak, begin, finish, upstream, stop, controls } = fixture(t, { memory })
+    ready()
+    speak('我平时喜欢喝45度的水。')
+    begin()
+    upstream.receive('response.audio_transcript.done', { response_id: 'r1', transcript: '温度刚刚好。' })
+    finish()
+    assert.deepEqual(member.list().memories, [])
+    stop()
+    assert.match(member.context('我喜欢喝几度的水'), /45度/)
+    assert.ok(member.list().memories.every(item => item.status === 'confirmed'))
+    assert.deepEqual(createVoiceMemory({ manager }).recall({ query: '饮水' }).memories, [])
+    assertNoAction(controls, 'automatic preference')
 })
 
 test('capture emits only completed final transcripts in speaker order even with late or repeated ASR', t => {

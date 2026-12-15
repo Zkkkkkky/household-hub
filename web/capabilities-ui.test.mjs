@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { createCapabilities } from './public/capabilities.js'
 
@@ -93,6 +94,30 @@ test('capability counts and scoped search use the current registry, including ne
     await cli.load()
     assert.equal(cli.list.children.length, 1)
     assert.equal(cli.empty.hidden, true)
+})
+
+test('daily tools are grouped together and searchable by what they can do', async () => {
+    const tools = ['get_weather', 'get_current_time', 'calculate'].map(id => ({
+        id, name: id, description: id, source: 'builtin',
+    }))
+    const ui = fixture(async () => ({ ...data, tools: [...data.tools, ...tools] }))
+    await ui.load()
+    ui.search('日常工具')
+    assert.equal(ui.list.children.length, 1)
+    assert.equal(ui.list.findByClass('group-body').children.length, 3)
+    for (const [index, term] of ['降水概率', '时区', '加减乘除'].entries()) {
+        ui.search(term)
+        assert.equal(ui.list.findByClass('group-body').children.length, 1)
+        assert.equal(ui.list.findByClass('capability-detail').children[0].textContent, tools[index].id)
+    }
+})
+
+test('chat offers a city weather prompt and discloses the external weather provider', () => {
+    const html = readFileSync(new URL('./public/index.html', import.meta.url), 'utf8')
+    const settings = html.match(/<dialog id="chat-settings"[^>]*>([\s\S]*?)<\/dialog>/)[1]
+    assert.match(html, /<button class="prompt"[^>]*>明天上海会下雨吗？<\/button>/)
+    assert.match(settings, /href="https:\/\/open-meteo\.com\/"[^>]*>Open-Meteo<\/a>.*默认城市.*城市坐标/)
+    assert.doesNotMatch(settings, /天气来自 Home Assistant/)
 })
 
 test('refresh failure keeps the previous list, while session expiry clears it and invalidates late responses', async () => {

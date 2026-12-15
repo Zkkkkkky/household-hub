@@ -10,9 +10,19 @@
     <link rel="stylesheet" href="/styles.css">
     <link rel="stylesheet" href="/memory.css">
     <link rel="stylesheet" href="/proactive.css">
+    <link rel="stylesheet" href="/persona.css">
     <script src="/app.js" type="module"></script>
 </head>
 <body>
+    <svg class="visually-hidden" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+        <symbol id="persona-mark" viewBox="0 0 48 48">
+            <g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 22 20 10a5 5 0 0 1 6.5 0L41 22m-31-1v13a6 6 0 0 0 6 6h15a6 6 0 0 0 6-6V21"/>
+                <path d="M17 25v2m10-1 2-1 2 1m-12 6q4 4 9 0"/>
+                <path d="M38 4v8m-4-4h8" stroke-width="2.2"/>
+            </g>
+        </symbol>
+    </svg>
     <div class="layout">
         <header class="masthead">
             <div class="masthead-inner">
@@ -83,7 +93,7 @@
                                     <span class="thinking-switch-track" aria-hidden="true"></span>通话使用个人记忆
                                 </label>
                                 <p id="memory-voice-description">开启后，每次通话前仍需单独勾选。管家按登录账号识别成员，无法辨别说话人。只有本人通话时才勾选。</p>
-                                <p>默认仅使用家庭共享记忆。勾选后会把相关个人记忆和近期话题发给百炼，可说「请记住」保存偏好。开启自动记忆后，挂断时还会提取待确认的记忆和话题摘要。不保存通话音频。</p>
+                                <p>默认仅使用家庭共享记忆。勾选后会把相关个人记忆和近期话题发给百炼。开启自动记忆后，挂断时会直接保存你明确说过的偏好和话题摘要，无需逐条确认。不保存通话音频。</p>
                             </div>
                             <div>
                                 <label class="thinking-switch">
@@ -237,19 +247,28 @@
 
                 <section class="agent-panel" id="agent" aria-labelledby="agent-title">
                     <header class="agent-header">
-                        <span class="agent-avatar" aria-hidden="true">✦</span>
+                        <span class="agent-avatar" aria-hidden="true"><svg><use href="#persona-mark"/></svg></span>
                         <div class="agent-identity">
-                            <h2 id="agent-title">管家对话</h2>
+                            <div class="persona-heading">
+                                <h2 id="agent-title">管家对话</h2>
+                                <button type="button" id="persona-open" aria-haspopup="dialog" aria-controls="persona-dialog" title="人格中心" hidden><span class="visually-hidden">人格中心</span></button>
+                            </div>
                             <p id="agent-status" class="agent-status">正在连接管家</p>
                         </div>
-                        <button class="voice-auto" type="button" id="voice-auto" title="自动朗读新回复" aria-label="自动朗读新回复" aria-pressed="false" disabled>
-                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="voice-on" d="M16 9q3 3 0 6m3-9q6 6 0 12"/><path class="voice-off" d="m16 10 5 5m0-5-5 5"/></svg>
+                        <button type="button" id="proactive-open" class="chat-icon" aria-haspopup="dialog" aria-controls="proactive-dialog" title="管家建议" hidden>
+                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9H9Zm0 3h6m-4 2h2M9 9l3 3 3-3m-3 3v5"/></svg>
+                            <span class="visually-hidden">管家建议</span>
+                            <span id="proactive-count" hidden></span>
+                            <span class="visually-hidden" id="proactive-preview" role="status"></span>
                         </button>
-                        <label class="thinking-switch" title="切换后用于下一条发送的消息">
-                            <input class="visually-hidden" id="thinking-mode" type="checkbox" role="switch" autocomplete="off" disabled>
-                            <span class="thinking-switch-track" aria-hidden="true"></span>
-                            <span>思考模式</span>
-                        </label>
+                        <button class="chat-icon" type="button" id="tools-toggle" aria-expanded="false" aria-controls="agent-tools" title="提醒与工具">
+                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0c0 5 2 5 2 7H4c0-2 2-2 2-7Zm4 10a3 3 0 0 0 4 0M12 2v2"/></svg>
+                            <span class="visually-hidden">提醒与工具</span>
+                            <span id="tools-status" class="visually-hidden"></span>
+                        </button>
+                        <button class="chat-icon" type="button" id="chat-settings-open" aria-label="对话设置" title="对话设置" aria-haspopup="dialog" aria-controls="chat-settings">
+                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>
+                        </button>
                     </header>
                     <div class="agent-extras">
                         <div class="reminder-toast" id="reminder-toast" role="status" hidden>
@@ -263,18 +282,8 @@
                             <summary id="pending-summary">待确认操作</summary>
                             <div class="resident-list" id="pending-list"></div>
                         </details>
-                        <button type="button" id="proactive-open" aria-haspopup="dialog" aria-controls="proactive-dialog" hidden>
-                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9H9Zm0 3h6m-4 2h2M9 9l3 3 3-3m-3 3v5"/></svg>
-                            管家建议
-                            <span id="proactive-count" hidden></span>
-                            <span id="proactive-preview" role="status"></span>
-                        </button>
-                        <button class="tools-toggle" type="button" id="tools-toggle" aria-expanded="false" aria-controls="agent-tools">
-                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0c0 5 2 5 2 7H4c0-2 2-2 2-7Zm4 10a3 3 0 0 0 4 0M12 2v2"/></svg>
-                            提醒与工具
-                            <span id="tools-status"></span>
-                        </button>
-                        <div class="agent-tools" id="agent-tools">
+                        <div class="agent-tools" id="agent-tools" hidden>
+                            <h3>提醒与工具</h3>
                             <details class="resident-drawer" id="patrol-box" hidden>
                                 <summary id="patrol-summary">巡检与主动提醒</summary>
                                 <div class="resident-list" id="patrol-list"></div>
@@ -295,14 +304,21 @@
                     </div>
                     <div class="agent-body" id="thread" role="log" aria-label="对话消息" aria-live="polite">
                         <div class="agent-welcome" id="agent-welcome">
-                            <span class="welcome-mark" aria-hidden="true">✦</span>
-                            <p class="agent-intro">想了解家里的什么？</p>
+                            <svg class="welcome-mark" viewBox="0 0 48 48" aria-hidden="true"><use href="#persona-mark"/></svg>
+                            <p class="agent-intro" id="agent-intro">想了解家里的什么？</p>
                             <button class="prompt" id="sample-prompt" type="button" disabled>主卧现在湿度多少，除湿机开着吗？</button>
                             <button class="prompt" type="button" disabled>哪些设备当前不可用？</button>
+                            <button class="prompt" type="button" disabled>明天上海会下雨吗？</button>
                         </div>
                     </div>
-                    <div class="agent-bottom">
+                    <div class="agent-bottom" id="chat-dock" data-mode="text">
                         <div class="omni-bar" id="omni-bar" hidden>
+                            <div class="call-heading">
+                                <strong>语音通话</strong>
+                                <button type="button" id="call-close" class="chat-icon" aria-label="收起通话设置">
+                                    <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                                </button>
+                            </div>
                             <button type="button" id="omni-toggle" aria-pressed="false" disabled>
                                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/></svg>
                                 <span id="omni-label">实时通话</span>
@@ -317,7 +333,7 @@
                             </div>
                             <label id="omni-memory" hidden>
                                 <input type="checkbox" id="omni-personal" autocomplete="off">
-                                <span>本次仅本人通话，允许百炼使用个人记忆和近期话题</span>
+                                <span>本次仅本人通话，向百炼共享个人记忆和话题</span>
                             </label>
                             <span id="omni-status" role="status"></span>
                             <button type="button" id="omni-mute" class="voice-action" aria-pressed="false" hidden>静音</button>
@@ -327,20 +343,96 @@
                             <span id="voice-status" role="status"></span>
                             <button type="button" class="voice-action" id="voice-cancel">取消</button>
                         </div>
+                        <div id="vision-bar" role="group" aria-label="千问看图" hidden>
+                            <label class="vision-camera">
+                                <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3"/></svg>
+                                <span class="visually-hidden">共享给千问的摄像头和视频源</span>
+                                <select id="vision-source" autocomplete="off"></select>
+                            </label>
+                            <button type="button" id="vision-share" aria-describedby="vision-hint" aria-pressed="false" disabled hidden>持续共享</button>
+                            <p id="vision-hint" role="status"></p>
+                        </div>
                         <form class="composer" id="composer">
                             <button class="voice-mic" id="voice-mic" type="button" aria-label="本地听写" title="本地听写" aria-pressed="false" disabled>
                                 <svg class="voice-off" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/></svg>
                                 <svg class="voice-on" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
                             </button>
                             <label class="visually-hidden" for="message">给家庭管家发消息</label>
-                            <textarea id="message" name="message" rows="2" maxlength="1000" placeholder="问问家里的设备状态…" disabled required></textarea>
-                            <button class="button button-primary" id="send-message" type="submit" disabled>发送</button>
+                            <textarea id="message" name="message" rows="1" maxlength="1000" placeholder="发消息…" disabled></textarea>
+                            <div class="composer-actions">
+                                <button id="call-open" type="button" class="chat-shortcut" aria-expanded="false" aria-controls="omni-bar" hidden>
+                                    <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 10v4"/></svg>
+                                    通话
+                                </button>
+                                <button id="send-message" type="submit" disabled aria-label="发送" title="发送">
+                                    <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+                                    <span hidden>插话</span>
+                                </button>
+                            </div>
                         </form>
                     </div>
                 </section>
             </div>
         </main>
     </div>
+
+    <dialog id="chat-settings" aria-labelledby="chat-settings-title">
+        <header>
+            <h2 id="chat-settings-title">对话设置</h2>
+            <button class="chat-icon" id="chat-settings-close" type="button" aria-label="关闭对话设置" autofocus>
+                <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+            </button>
+        </header>
+        <label class="thinking-switch" title="切换后用于下一条发送的消息">
+            <span>思考模式</span>
+            <input class="visually-hidden" id="thinking-mode" type="checkbox" role="switch" autocomplete="off" disabled>
+            <span class="thinking-switch-track" aria-hidden="true"></span>
+        </label>
+        <button class="voice-auto" type="button" id="voice-auto" aria-label="自动朗读新回复" aria-pressed="false" disabled>
+            自动朗读新回复
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="voice-on" d="M16 9q3 3 0 6m3-9q6 6 0 12"/><path class="voice-off" d="m16 10 5 5m0-5-5 5"/></svg>
+        </button>
+        <p>说“帮我看看摄像头”就能查看实景。每次查看会把一帧画面和问题发给阿里云百炼。通话中也可以手动开启持续共享。</p>
+        <p>文字对话和相关记忆会发给所选模型，设备排障还会发送设备状态、日志摘要和厂商错误码。实时通话使用阿里云百炼。</p>
+        <p>管家直接向 <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> 查询指定城市或默认城市的天气。查询会发送城市名和对应的城市坐标，不读取家庭位置。</p>
+        <button id="chat-sign-out" type="button" hidden>退出连接</button>
+    </dialog>
+    <dialog id="persona-dialog" aria-labelledby="persona-title">
+        <header>
+            <h2 id="persona-title">人格中心</h2>
+            <span id="persona-access"></span>
+            <button id="persona-close" type="button" aria-label="关闭人格中心" autofocus>×</button>
+        </header>
+        <div id="persona-content">
+            <div id="persona-fields" hidden>
+                <div class="persona-sample">
+                    <svg aria-hidden="true"><use href="#persona-mark"/></svg>
+                    <div>
+                        <span id="persona-preview-name"></span>
+                        <p id="persona-preview-greeting"></p>
+                    </div>
+                </div>
+                <p id="persona-warning" role="alert" hidden></p>
+                <label for="persona-name">管家昵称</label>
+                <input type="text" id="persona-name" maxlength="16" autocomplete="off" required>
+                <label for="persona-greeting">欢迎语<span>新对话时显示</span></label>
+                <textarea id="persona-greeting" rows="2" maxlength="80" required></textarea>
+                <label for="persona-soul">性格与说话方式<span>SOUL.md · <span id="persona-count"></span>/1500</span></label>
+                <textarea id="persona-soul" rows="8" maxlength="1500" spellcheck="false" aria-describedby="persona-note" required></textarea>
+                <p id="persona-note">全家共用。人格设定可能发送给已配置的模型，请勿填写个人信息、密码或密钥。保存后从下一条文字回复和下次通话生效。</p>
+                <button id="persona-frequency" type="button" hidden>调整我的建议频率</button>
+            </div>
+        </div>
+        <div class="persona-notices">
+            <p id="persona-status" role="status" hidden></p>
+            <p id="persona-error" role="alert" hidden></p>
+            <button class="button button-secondary" id="persona-reload" type="button" hidden>重新加载</button>
+        </div>
+        <footer id="persona-actions" hidden>
+            <button class="button button-secondary" id="persona-defaults" type="button">填入俏皮预设</button>
+            <button class="button button-primary" id="persona-save" type="button" disabled>保存到全家</button>
+        </footer>
+    </dialog>
 
     <dialog id="proactive-dialog" aria-labelledby="proactive-title">
         <header>

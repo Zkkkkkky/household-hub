@@ -7,6 +7,9 @@ import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.l
 import { diagnoseHumidityOutcome, humidityFailure, humidityRecoveryReport } from './humidity-recovery.mjs'
 import { protectedDomains, sensitiveSwitchPattern } from './control-options.mjs'
 import { matchesReadback } from './dashboard-control.mjs'
+import { defaultPersona, personaPrompt } from './persona.mjs'
+import { createLocalUtilityTools } from './local-utilities.mjs'
+import { getWeather, weatherTool } from './weather.mjs'
 
 const deviceToolName = 'read_home_device'
 const overviewToolName = 'list_home_overview'
@@ -583,12 +586,22 @@ function jsonToolResult(value, details = {}) {
     }
 }
 
-export function buildSystemPrompt({ extraGuidelines = [] } = {}) {
+export const dailyToolGuide = [
+    '查询天气、室外气温、降水、是否需要带伞或日出日落时必须调用 get_weather。没说城市时省略 city 使用默认城市，指定城市只填本句中的城市名。',
+    '说明地点，按当地日期区分实况与预报。maxPrecipitationProbabilityPct 是当天各时段的最高降水概率，不能据此判断全天都下雨。查不到的内容不要猜。',
+    '室内温湿度仍查设备。查询当前时间、日期、星期或农历调用 get_current_time，四则运算调用 calculate。',
+].join('')
+
+export function buildSystemPrompt({ extraGuidelines = [], persona = defaultPersona, channel = 'text' } = {}) {
     return [
-        '你是家庭管家。用中文简洁回答。',
+        persona ? personaPrompt(persona, channel) : '',
+        channel === 'patrol' ? '你是家庭管家，用简明中文报告巡检结果。' :
+            '你是家庭管家，用中文交流。查状态、执行操作时简明准确。闲聊、分享趣事时可以顺着对方的话题多聊几句，长短以用户的要求为准。以下行为规则优先于表达风格。',
+        '普通文字消息不含摄像头画面，不能据此描述实景。用户本句请你查看现场时，优先单独调用 inspect_camera，服务端按用户原话选镜头并直接用千问回答。查在线状态、讨论功能、否定查看或任务调度时不要调用。没有取图能力时请说明限制。实时通话也可口头要求看一帧，连续取图才需要点「持续共享」。',
         '当用户询问你是什么模型、运行框架、工具能力、定时任务、扩展插件、后台巡检状态或自身行为原因时，必须先调用 inspect_butler_runtime（必要时配合只读项目代码/日志工具）查证后再如实回答，严禁凭记忆猜测或自称其他厂商模型。',
         '了解全屋整体状态、排查有哪些离线/异常或长期停更设备、或查找可用场景与脚本时，先调用 list_home_overview。',
         '查询单台设备详细状态时调用 read_home_device，排查设备状态未知、不可用或其他故障时调用 diagnose_home_device。',
+        channel === 'patrol' ? '' : dailyToolGuide,
         '工具参数 room 填房间名称，device 填设备名称或类型中的关键字，例如「主卧」和「除湿机」。',
         '通过工具结果区分当前值、目标值、不可用和陈旧时间。无工具结果时不要猜测，存在多个候选时请用户确认。',
         '区分设备日志和同一集成的日志，也区分近期日志中的旧错误和当前实体记录。没有错误码时说明未取得错误码。回答时指出证据确认的失败环节；未知错误码保留原码，不猜含义，不把状态未知推断为设备离线。',
@@ -607,6 +620,17 @@ export function buildSystemPrompt({ extraGuidelines = [] } = {}) {
 
 export function createHouseholdTools(runtime) {
     return [
+        {
+            ...weatherTool,
+            executionMode: 'sequential',
+            async execute(_toolCallId, args, signal) {
+                runtime.recordTool(weatherTool.name)
+                return jsonToolResult(await getWeather(args, {
+                    signal, message: runtime.currentMessage?.(),
+                }))
+            },
+        },
+        ...createLocalUtilityTools(runtime),
         {
             name: overviewToolName,
             label: '全屋设备总览',

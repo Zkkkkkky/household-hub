@@ -64,14 +64,20 @@ export function createVoiceMemory({ manager, member, history = [], active = () =
 
     bridge.remember = (transcript, input) => {
         if (!valid() || isSensitiveMemory(transcript)) return { status: 'rejected' }
-        const row = member.remember(transcript, input, 'voice')
+        let row
+        try {
+            row = member.remember(transcript, input, 'voice')
+        } catch (error) {
+            if (error.status === 409) return { status: 'rejected', message: error.message }
+            throw error
+        }
         // The member may explicitly correct a previously saved fact in this call.
         initialRevision = revision()
         explicit.add(row.key)
         facts.delete(row.key)
         referenced.add(row.id)
         context = buildContext()
-        return { status: row.status === 'confirmed' ? 'saved' : 'pending', memory: publicFact(row) }
+        return { status: 'saved', memory: publicFact(row) }
     }
 
     bridge.capture = ({ role, text }) => {

@@ -56,7 +56,7 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode } = {}) {
         homeCamera: home, detailCamera: view(), robotVideo: { stop() {} },
         showNotice: (node, text) => { node.text = text },
         Date: { now: () => now },
-        document, singlePanelLayout: { matches: true }, omni: null, voice: { stop() {} },
+        document, singlePanelLayout: { matches: true }, omni: null, voice: { stop() {} }, vision: { cancel() {} },
         isAvailable: camera => camera.state !== 'unavailable', labelOf: camera => camera.name,
         jpegFrames, AbortController, fetch,
         createImageBitmap: decode ?? (async () => ({ width: 320, height: 180, close() { closed.push(this) } })),

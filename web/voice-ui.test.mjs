@@ -49,7 +49,7 @@ function fixture(t) {
         })
     }
     const jsonRequest = t.mock.fn()
-    const voice = createVoice({ byId, jsonRequest, renderSession: () => voice.render(true, true) })
+    const voice = createVoice({ byId, jsonRequest, lineIcon: () => new Element(), renderSession: () => voice.render(true, true) })
     voice.render(true, true)
     t.after(() => voice.stop())
     const item = { querySelector: () => byId('role') }
