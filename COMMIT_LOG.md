@@ -2,6 +2,11 @@
 
 按提交时间从新到旧排列，每条记录包含提交日期、标题和改动摘要。
 
+## 2026-12-15 · Document Alibaba Cloud setup and ICP filing progress
+
+- 记录独立域名实名与首次备案进度、北京实例的 SSH 限制、NGINX 和端口检查结果，区分云端检查与尚未完成的家庭主机联调。
+- 在 README 和项目交接页加入入口，补充 Windows 本机及 Workbench 只读检查步骤，说明接入方案待确认，公网转发保持关闭。
+
 ## 2026-12-15 · Add everyday tools and auto-save explicit preferences
 
 - 文字对话和实时通话新增天气查询、日期时间和四则运算。天气按用户指定的城市或 `HOUSEHOLD_WEATHER_CITY` 配置的默认城市查询，语音请求先核对最终转写。时区、农历和算式在本地处理。
