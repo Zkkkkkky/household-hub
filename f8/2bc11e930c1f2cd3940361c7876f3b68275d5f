@@ -1,0 +1,28 @@
+README.md
+  s_97bc524a4d30df::t_936e3ba1c81900 158-159
+HANDOFF.md
+  s_97bc524a4d30df::t_936e3ba1c81900 3-5,102
+COMMIT_LOG.md
+  s_97bc524a4d30df::t_936e3ba1c81900 5-9
+ALIYUN_HANDOFF.md
+  s_97bc524a4d30df::t_936e3ba1c81900 1-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f82bc11e930c1f2cd3940361c7876f3b68275d5f",
+  "prompts": {},
+  "sessions": {
+    "s_97bc524a4d30df": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a278b6-a44b-7312-aebc-9070143f5885",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zky <kangyi.zky@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_936e3ba1c81900": 8
+  }
+}
