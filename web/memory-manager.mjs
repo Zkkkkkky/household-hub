@@ -315,28 +315,24 @@ export function createMemoryManager(db, { habitClock } = {}) {
         }
 
         function learn(input, source, originIds) {
+            // A tentative statement is not a lasting preference. Leave it out
+            // of both recall and the review queue, even after a voice call.
+            if (input.status === 'pending') return null
             const topic = canonical(input.key)
             const old = find.get(owner, topic, 'confirmed')
-            const candidate = find.get(owner, topic, 'pending')
             if (old && canonical(old.value) === canonical(input.value)) {
                 for (const id of originIds) if (id) link.run(old.id, id)
                 return old
             }
-            // Human-curated facts outrank automated changes. A suggestion never
-            // replaces them until its owner confirms it in the memory center.
-            const protectedFact = old && (old.pinned || ['manual', 'import', 'habit'].includes(old.source))
-            const pending = protectedFact || input.status === 'pending'
-            if (pending && candidate && canonical(candidate.value) === canonical(input.value)) {
-                for (const id of originIds) if (id) link.run(candidate.id, id)
-                return candidate
-            }
-            const previous = pending ? candidate : old
-            if (!pending && candidate) {
+            if (old && (old.pinned || ['manual', 'import', 'habit'].includes(old.source))) return null
+            // Retire an earlier conversational suggestion when the member
+            // states a clear preference. Leave independent reviews alone.
+            const candidate = find.get(owner, topic, 'pending')
+            if (candidate && ['auto', 'chat', 'voice'].includes(candidate.source)) {
                 invalidate(candidate)
                 remove.run(candidate.id)
             }
-            return save(owner, input, { previous, originIds, source,
-                status: pending ? 'pending' : 'confirmed', confidence: input.confidence ?? 1 })
+            return save(owner, input, { previous: old, originIds, source, confidence: input.confidence ?? 1 })
         }
 
         function remember(message, input, origin = 'chat') {
@@ -349,7 +345,11 @@ export function createMemoryManager(db, { habitClock } = {}) {
             const fact = facts.find(item => canonical(item.key) === canonical(input.key)) || facts[0]
             if (!fact && (!canonical(input.value) || !canonical(message).includes(canonical(input.value)))) fail('只能记录当前消息中明确提供的内容。')
             const item = fact || validate(input)
-            return transaction(db, () => present(learn(item, explicit ? origin : 'auto', []), isAdmin))
+            return transaction(db, () => {
+                const row = learn(item, explicit ? origin : 'auto', [])
+                if (!row) fail(item.status === 'pending' ? '表述不够明确，未保存。' : '已保留原有记忆，未覆盖。', 409)
+                return present(row, isAdmin)
+            })
         }
 
         function finishVoice(facts, summary, referenced) {
@@ -357,9 +357,8 @@ export function createMemoryManager(db, { habitClock } = {}) {
             transaction(db, () => {
                 const ids = new Set(referenced)
                 for (const item of facts) {
-                    // Recognition errors must not silently rewrite a confirmed preference.
-                    const row = learn({ ...item, status: 'pending', confidence: Math.min(0.8, item.confidence) }, 'voice', [])
-                    ids.add(row.id)
+                    const row = learn({ ...item, confidence: Math.min(0.8, item.confidence) }, 'voice', [])
+                    if (row) ids.add(row.id)
                 }
                 if (!summary) return
                 const key = '最近通话话题'

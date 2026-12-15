@@ -16,6 +16,11 @@ const toolGroups = {
         control_home_device: '控制灯光、空调、窗帘等家电',
         run_home_scene_or_script: '运行已配置的场景或脚本',
     },
+    '日常工具': {
+        get_weather: '按城市查当前天气、七天预报、降水概率和日出日落',
+        get_current_time: '查询指定时区的日期、星期、农历和当前时间',
+        calculate: '计算含小数、负数和括号的加减乘除算式',
+    },
     '记忆与偏好': {
         remember_household_fact: '保存家庭偏好、设备备注和故障记录',
         recall_household_memory: '查阅已保存的偏好、备注和近期提醒',
@@ -66,6 +71,9 @@ const icons = {
     set_water_dispenser_preset: 'M4 3h16v18H4Zm0 7h16M9 6h6m-3 4v3m-3 3 1 5h4l1-5z',
     control_home_device: 'M3 7h3m4 0h11M3 17h11m4 0h3M6 4h4v6H6Zm8 10h4v6h-4Z',
     run_home_scene_or_script: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm5 4 6 4-6 4Z',
+    get_weather: 'M6 15a4 4 0 0 1-1-7.9A6 6 0 0 1 16.7 7H18a4 4 0 0 1 0 8ZM8 18l-1 2m6-2-2 4m7-4-1 2',
+    get_current_time: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2',
+    calculate: 'M6 2h12a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM8 7h8m-8 5h.01M12 12h.01M16 12v5M8 17h.01M12 17h.01',
     remember_household_fact: 'M5 3h14v18l-7-5-7 5ZM9 9h6m-3-3v6',
     recall_household_memory: 'M3 12a9 9 0 1 1 2 6M3 6v6h6m3-5v5l4 2',
     inspect_butler_runtime: 'M2 12h5l3-8 4 16 3-8h5',

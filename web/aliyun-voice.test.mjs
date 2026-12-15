@@ -5,6 +5,8 @@ import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { WebSocket } from 'ws'
 import { createOmniRealtime } from './aliyun-voice.mjs'
+import { createMemoryStore } from './memory-store.mjs'
+import { createVoiceMemory } from './voice-memory.mjs'
 import { defaultPersona } from './persona.mjs'
 
 const env = { DASHSCOPE_WORKSPACE_ID: 'ws-test', DASHSCOPE_API_KEY: 'offline-key' }
@@ -96,7 +98,7 @@ function fixture(t, { config = env, read = async () => snapshot, expiresAt = Dat
     return { client, upstream, connect, onClose, getDevices, controls, omni, stop, ready, begin, finish, speak, transcript, outputs }
 }
 
-test('Omni authenticates on the server, waits for session.updated and exposes five household tools', t => {
+test('Omni authenticates on the server, waits for session.updated and exposes only permitted tools', t => {
     const config = { ...env, DASHSCOPE_REGION: 'ap-southeast-1' }
     const { client, upstream, connect, omni } = fixture(t, { config })
     assert.equal(omni.configured, true)
@@ -122,7 +124,7 @@ test('Omni authenticates on the server, waits for session.updated and exposes fi
     assert.equal(turn_detection.type, 'semantic_vad_ec')
     assert.ok(input_audio_transcription.model)
     assert.deepEqual(tools.map(tool => tool.function.name).sort(), [
-        'control_home_device', 'list_home_overview', 'read_home_device',
+        'calculate', 'control_home_device', 'get_current_time', 'get_weather', 'list_home_overview', 'read_home_device',
         'set_home_target_humidity', 'set_water_dispenser_preset',
     ])
     const control = tools.find(tool => tool.function.name === 'control_home_device')
@@ -258,6 +260,54 @@ test('tool calls are deduplicated across events, use HA projections and refuse s
     assert.equal(denied.status, 'unsupported')
     assert.equal(invalid.status, 'invalid_params')
     assert.deepEqual(upstream.sent.at(-1), { type: 'response.create' })
+})
+
+test('voice weather validates the city against final ASR and runs with local tools without touching devices', async t => {
+    const { ready, speak, begin, finish, transcript, outputs, controls, getDevices, client } = fixture(t)
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ results: [] }))
+    t.mock.property(process, 'env', { ...process.env, HOUSEHOLD_WEATHER_CITY: '杭州' })
+    ready()
+    speak()
+    begin()
+    finish([
+        command({ city: '苏州' }, 'get_weather', 'wrong'),
+        command({ city: '上海' }, 'get_weather', 'requested'),
+        command({ timezone: 'UTC' }, 'get_current_time', 'clock'),
+        command({ expression: '(1.2+3.8)*4' }, 'calculate', 'calc'),
+    ])
+    await setImmediate()
+    assert.equal(fetch.mock.callCount(), 0)
+    transcript('查一下上海的天气，告诉我世界时，再帮我算个数')
+    await setImmediate()
+    assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0].searchParams.get('name')), ['上海', '上海市'])
+    const [wrong, requested, clock, calc] = outputs().map(item => JSON.parse(item.output))
+    assert.equal(wrong.status, 'not_requested')
+    assert.equal(requested.status, 'not_found')
+    assert.equal(clock.timezone, 'UTC')
+    assert.equal(calc.result, '20')
+    assert.ok(client.sent.some(event => event.type === 'lookup' && event.tool === 'get_weather'))
+    assert.equal(getDevices.mock.callCount(), 0)
+    assertNoAction(controls, 'daily tools')
+})
+
+test('interrupting the default-city forecast cancels the external request and discards late results', async t => {
+    const { ready, speak, begin, finish, outputs } = fixture(t)
+    t.mock.property(process, 'env', { ...process.env, HOUSEHOLD_WEATHER_CITY: '杭州' })
+    const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+        signal.throwIfAborted()
+    })
+    ready()
+    speak('明天出门要带伞吗')
+    begin()
+    finish([command({}, 'get_weather')])
+    await setImmediate()
+    const [url, { signal }] = fetch.mock.calls[0].arguments
+    assert.equal(url.searchParams.get('name'), '杭州')
+    speak('等一下', 'u2')
+    await setImmediate()
+    assert.ok(signal.aborted)
+    assert.deepEqual(outputs(), [])
 })
 
 test('incomplete responses never trigger lookups even if function arguments arrived', t => {
@@ -948,7 +998,7 @@ function memoryFixture(t) {
     return {
         context: '从文字对话接续。已确认的偏好为温水。',
         recall: t.mock.fn(() => ({ status: 'ok', memories: [preference] })),
-        remember: t.mock.fn(() => ({ status: 'pending' })),
+        remember: t.mock.fn(() => ({ status: 'saved' })),
         capture: t.mock.fn(),
         finish: t.mock.fn(),
     }
@@ -964,7 +1014,7 @@ test('the call receives only configured memory tools and treats context as data'
     assert.ok(instructions.includes(memory.context))
     assert.match(instructions, /只供参考/)
     assert.match(instructions, /只读/)
-    assert.equal(tools.length, 6)
+    assert.equal(tools.length, 9)
     assert.ok(tools.some(tool => tool.function.name === recall.name))
     assert.ok(!tools.some(tool => tool.function.name === remember.name))
     speak('我喜欢喝什么水？')
@@ -981,7 +1031,7 @@ test('a memory write requires matching final ASR and can occur only once per utt
     const memory = memoryFixture(t)
     const { ready, upstream, speak, begin, finish, transcript, outputs, controls } = fixture(t, { memory })
     ready()
-    assert.equal(upstream.sent[0].session.tools.length, 7)
+    assert.equal(upstream.sent[0].session.tools.length, 10)
     speak()
     begin()
     finish([remember])
@@ -992,7 +1042,7 @@ test('a memory write requires matching final ASR and can occur only once per utt
     transcript(spoken)
     await setImmediate()
     assert.deepEqual(memory.remember.mock.calls[0].arguments, [spoken, { ...preference, category: 'preference' }])
-    assert.equal(JSON.parse(outputs()[0].output).status, 'pending')
+    assert.equal(JSON.parse(outputs()[0].output).status, 'saved')
     begin('r2')
     finish([remember, { ...remember, call_id: 'retry' }], 'r2')
     await setImmediate()
@@ -1037,6 +1087,27 @@ test('remembering a setpoint cannot also authorize a device operation', async t 
     await setImmediate()
     assertNoAction(controls, 'mixed request')
     assert.equal(memory.remember.mock.callCount(), 0)
+})
+
+test('a completed personal call saves natural preferences at hangup without a tool call or review', t => {
+    const store = createMemoryStore(':memory:')
+    t.after(() => store.close())
+    const { manager } = store
+    const member = manager.forMember('member:alice')
+    member.manage({ action: 'settings', voiceMemory: true })
+    const memory = createVoiceMemory({ manager, member })
+    const { ready, speak, begin, finish, upstream, stop, controls } = fixture(t, { memory })
+    ready()
+    speak('我平时喜欢喝45度的水。')
+    begin()
+    upstream.receive('response.audio_transcript.done', { response_id: 'r1', transcript: '温度刚刚好。' })
+    finish()
+    assert.deepEqual(member.list().memories, [])
+    stop()
+    assert.match(member.context('我喜欢喝几度的水'), /45度/)
+    assert.ok(member.list().memories.every(item => item.status === 'confirmed'))
+    assert.deepEqual(createVoiceMemory({ manager }).recall({ query: '饮水' }).memories, [])
+    assertNoAction(controls, 'automatic preference')
 })
 
 test('capture emits only completed final transcripts in speaker order even with late or repeated ASR', t => {

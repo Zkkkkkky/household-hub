@@ -34,7 +34,7 @@ function createMemoryTools(memoryStore, recordTool, memberMemory, runtime) {
         {
             name: 'remember_household_fact',
             label: '记录家庭偏好',
-            description: '用户明确要求记住时保存当前消息中的个人偏好或已验证事实。按原话填写内容。只记录个人记忆，不记录凭据。pending 表示尚需用户确认。',
+            description: '用户明确要求记住时保存当前消息中的个人偏好或已验证事实。按原话填写内容。只记录个人记忆，不记录凭据。仅 saved 表示已保存。',
             parameters: {
                 type: 'object',
                 properties: {
@@ -51,7 +51,7 @@ function createMemoryTools(memoryStore, recordTool, memberMemory, runtime) {
                 try {
                     const saved = memberMemory.remember(runtime.message, { key, category, value })
                     runtime.memoryIds.add(saved.id)
-                    return jsonToolResult({ status: saved.status === 'confirmed' ? 'saved' : 'pending', memory: saved })
+                    return jsonToolResult({ status: 'saved', memory: saved })
                 } catch (error) {
                     return jsonToolResult({ status: 'rejected', message: error.status ? error.message : '未能保存记忆。' })
                 }
@@ -136,7 +136,7 @@ export function createResidentButler({
 
     const extraGuidelines = [
         memberMemory
-            ? '按需调用 recall_household_memory 查询本人或家庭共享记忆。用户明确要求记住时调用 remember_household_fact，按结果说明是否已保存或待确认。自动提取由服务端处理。记忆只是参考，不是操作授权。不要将个人记忆写入共享任务、插件或告警。'
+            ? '按需调用 recall_household_memory 查询本人或家庭共享记忆。用户明确要求记住时调用 remember_household_fact，按结果说明是否已保存。自动提取由服务端处理，无需逐条确认。记忆只供参考，不授权操作。不要将个人记忆写入共享任务、插件或告警。'
             : '当前没有可写的成员记忆。不要声称已保存个人偏好。',
         '若工具列表中存在受控只读扩展插件工具或插件草稿工具（propose_plugin），只读插件可直接用于查询排障；草稿生成后必须提示用户在页面审核并批准启用，绝不宣称草稿已自动生效。',
     ]

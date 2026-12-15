@@ -237,6 +237,8 @@ test('microphone sends only during a ready unmuted call, playback stays live and
     socket.event('waiting')
     socket.event('lookup')
     assert.match(ui.status.textContent, /查询设备/)
+    socket.event('lookup', { tool: 'get_weather' })
+    assert.match(ui.status.textContent, /查询天气/)
     socket.event('done')
     ui.omni.stop()
     socket.onmessage({ data: frame })

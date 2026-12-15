@@ -449,6 +449,7 @@ h1 { margin: 0; font-size: clamp(1.8rem, 2.4vw, 2.125rem); line-height: 1.35; fo
 }
 #chat-settings .voice-auto[aria-pressed="true"] svg { color: var(--accent); }
 #chat-settings p { margin: 14px 0 0; font-size: .82rem; color: var(--muted); line-height: 1.65; }
+#chat-settings p a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 #chat-sign-out { margin-top: 12px; min-height: 44px; width: 100%; border: 0; border-radius: 12px; color: var(--danger, #ac343f); background: var(--canvas); }
 .thinking-switch { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 44px; color: var(--muted); font-size: .78rem; font-weight: 660; white-space: nowrap; }
 .thinking-switch:has(input:enabled) { cursor: pointer; }
@@ -884,7 +885,7 @@ h1 { margin: 0; font-size: clamp(1.8rem, 2.4vw, 2.125rem); line-height: 1.35; fo
 }
 .card-measurements { display: contents; }
 .home-schematic { display: none; }
-.nav-count, .mobile-connect, .prompt + .prompt { display: none; }
+.nav-count, .mobile-connect { display: none; }
 .welcome-mark { width: 60px; height: 60px; color: var(--accent); }
 .camera-answer .chat-role { color: var(--accent); }
 .camera-answer .chat-role > .line-icon { display: inline-block; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle; flex: none; }

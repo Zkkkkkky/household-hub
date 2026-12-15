@@ -93,7 +93,7 @@
                                     <span class="thinking-switch-track" aria-hidden="true"></span>通话使用个人记忆
                                 </label>
                                 <p id="memory-voice-description">开启后，每次通话前仍需单独勾选。管家按登录账号识别成员，无法辨别说话人。只有本人通话时才勾选。</p>
-                                <p>默认仅使用家庭共享记忆。勾选后会把相关个人记忆和近期话题发给百炼，可说「请记住」保存偏好。开启自动记忆后，挂断时还会提取待确认的记忆和话题摘要。不保存通话音频。</p>
+                                <p>默认仅使用家庭共享记忆。勾选后会把相关个人记忆和近期话题发给百炼。开启自动记忆后，挂断时会直接保存你明确说过的偏好和话题摘要，无需逐条确认。不保存通话音频。</p>
                             </div>
                             <div>
                                 <label class="thinking-switch">
@@ -308,6 +308,7 @@
                             <p class="agent-intro" id="agent-intro">想了解家里的什么？</p>
                             <button class="prompt" id="sample-prompt" type="button" disabled>主卧现在湿度多少，除湿机开着吗？</button>
                             <button class="prompt" type="button" disabled>哪些设备当前不可用？</button>
+                            <button class="prompt" type="button" disabled>明天上海会下雨吗？</button>
                         </div>
                     </div>
                     <div class="agent-bottom" id="chat-dock" data-mode="text">
@@ -393,6 +394,7 @@
         </button>
         <p>说“帮我看看摄像头”就能查看实景。每次查看会把一帧画面和问题发给阿里云百炼。通话中也可以手动开启持续共享。</p>
         <p>文字对话和相关记忆会发给所选模型，设备排障还会发送设备状态、日志摘要和厂商错误码。实时通话使用阿里云百炼。</p>
+        <p>管家直接向 <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> 查询指定城市或默认城市的天气。查询会发送城市名和对应的城市坐标，不读取家庭位置。</p>
         <button id="chat-sign-out" type="button" hidden>退出连接</button>
     </dialog>
     <dialog id="persona-dialog" aria-labelledby="persona-title">

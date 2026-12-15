@@ -73,6 +73,26 @@ function live(t, options) {
     return { ui, owner, store }
 }
 
+test('an empty memory center explains natural learning and shows manual guidance only when disabled', async t => {
+    const { ui, owner } = live(t)
+    const detail = ui.get('empty').querySelector('p')
+    const status = ui.get('status')
+    await ui.load()
+    assert.equal(ui.tabs[1].hidden, true)
+    assert.match(detail.textContent, /我平时喜欢喝温水.*不用逐条确认/)
+    assert.doesNotMatch(detail.textContent, /添加记忆|请记住/)
+    assert.match(status.textContent, /自动记住.*文字/)
+    assert.doesNotMatch(status.textContent, /通话/)
+
+    owner.manage({ action: 'settings', voiceMemory: true })
+    await ui.load()
+    assert.match(status.textContent, /文字.*自动保存.*授权.*本人通话.*挂断后保存/)
+    owner.manage({ action: 'settings', autoRemember: false })
+    await ui.load()
+    assert.match(detail.textContent, /添加记忆/)
+    assert.match(status.textContent, /已关闭自动记忆/)
+})
+
 test('memory center scopes filters, separates candidates from confirmed facts, and only offers edits within the member’s access', async t => {
     const { ui, owner, store } = live(t)
     store.setMemory('共享', { value: '客厅照明' })
@@ -82,6 +102,7 @@ test('memory center scopes filters, separates candidates from confirmed facts, a
     ] })
     await ui.load()
     assert.deepEqual(ui.tabs.map(tab => tab.querySelector('span').textContent), [3, 1, 0])
+    assert.equal(ui.tabs[1].hidden, false)
     ui.input('scope', 'household')
     assert.equal(ui.list.children.length, 1)
     assert.equal(ui.list.children[0].children.at(-1).className, 'memory-meta')
@@ -94,9 +115,10 @@ test('memory center scopes filters, separates candidates from confirmed facts, a
     ui.input('search', '')
     ui.tabs[1].click()
     await ui.action('确认')
-    assert.equal(ui.list.children.length, 0)
+    assert.equal(ui.tabs[1].hidden, true)
+    assert.equal(ui.tabs[0]['aria-pressed'], 'true')
+    assert.equal(ui.list.children.length, 2)
     assert.equal(owner.list().memories.find(entry => entry.key === '饮水').status, 'confirmed')
-    ui.tabs[0].click()
     ui.input('search', '饮水')
     await ui.action('固定')
     ui.tabs[2].click()
@@ -305,6 +327,7 @@ test('ignored habits stay dismissed and version 1 backups restore only portable 
     assert.equal(habit.evidenceCount, 3)
     await ui.action('忽略')
     assert.equal(ui.list.children.length, 0)
+    assert.equal(ui.tabs[1].hidden, true)
     assert.equal(owner.list().memories.length, 0)
 
     const backup = JSON.stringify({ version: 1, voiceMemory: true, memories: [habit] })
@@ -312,6 +335,7 @@ test('ignored habits stay dismissed and version 1 backups restore only portable 
     ui.get('file').dispatchEvent(new Event('change'))
     await setImmediate()
     const [restored] = owner.list().memories
+    assert.equal(ui.tabs[1].hidden, false)
     assert.equal(restored.category, 'habit')
     assert.equal(restored.status, 'pending')
     assert.equal(restored.source, 'import')

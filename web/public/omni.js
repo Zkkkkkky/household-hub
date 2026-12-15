@@ -132,7 +132,11 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
                 message = '管家正在思考…'
                 break
             case 'lookup':
-                message = '正在查询设备…'
+                message = ({
+                    get_weather: '正在查询天气…',
+                    get_current_time: '正在查询时间…',
+                    calculate: '正在计算…',
+                })[event.tool] || '正在查询设备…'
                 break
             case 'control':
                 message = '正在处理设备指令…'
