@@ -9,7 +9,7 @@ import test from 'node:test'
 import { syncComponents } from '../sync-components.mjs'
 
 const names = ['household_ecovacs', 'household_philips_water', 'household_camera']
-const latest = { household_ecovacs: '0.2.1', household_philips_water: '0.2.0', household_camera: '0.1.0' }
+const latest = { household_ecovacs: '0.2.1', household_philips_water: '0.2.0', household_camera: '0.2.0' }
 
 function releaseHash(domain, version) {
     const manifest = JSON.stringify({ domain, version })
@@ -27,11 +27,12 @@ function fixture(t) {
     const previous = {
         household_ecovacs: [releaseHash(names[0], '0.1.0'), releaseHash(names[0], '0.2.0')],
         household_philips_water: [releaseHash(names[1], '0.1.0')],
+        household_camera: [releaseHash(names[2], '0.1.0')],
     }
     function populate(base, version, eol) {
         for (const name of names) {
             const target = join(base, name)
-            const manifest = JSON.stringify({ domain: name, version: name === 'household_camera' ? latest[name] : version ?? latest[name] })
+            const manifest = JSON.stringify({ domain: name, version: version ?? latest[name] })
             mkdirSync(join(target, 'translations'), { recursive: true })
             mkdirSync(join(target, '__pycache__'))
             writeFileSync(join(target, '__pycache__', 'stale.pyc'), 'cache')
@@ -59,10 +60,6 @@ test('a known previous release is backed up outside config before replacement', 
     install('0.1.0')
     const results = syncComponents(root, previous)
     for (const { status, backup, name } of results) {
-        if (name === 'household_camera') {
-            assert.equal(status, 'current')
-            continue
-        }
         assert.equal(status, 'upgraded')
         assert.equal(dirname(dirname(backup)), runtime)
         assert.equal(JSON.parse(readFileSync(join(backup, 'manifest.json'))).version, '0.1.0')
@@ -102,10 +99,19 @@ test('local edits and extra files are preserved even if the reported version mat
     const extra = join(installed, names[1], 'local.py')
     writeFileSync(edited, '"changed"')
     writeFileSync(extra, '# local')
-    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['modified', 'modified', 'current'])
+    assert.deepEqual(syncComponents(root, previous).map((r) => r.status), ['modified', 'modified', 'upgraded'])
     assert.equal(readFileSync(edited, 'utf8'), '"changed"')
     assert.equal(readFileSync(extra, 'utf8'), '# local')
-    assert.deepEqual(readdirSync(runtime), ['config'])
+    assert.equal(readdirSync(runtime).length, 2)
+})
+
+test('camera upgrades preserve unrecognized files even when the old version is known', t => {
+    const { root, installed, previous, install } = fixture(t)
+    install('0.1.0')
+    const extra = join(installed, 'household_camera', 'custom.py')
+    writeFileSync(extra, '# local')
+    assert.equal(syncComponents(root, previous)[2].status, 'modified')
+    assert.equal(readFileSync(extra, 'utf8'), '# local')
 })
 
 for (const location of ['parent', 'target', 'nested', 'source']) {

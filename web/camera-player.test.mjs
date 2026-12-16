@@ -19,6 +19,7 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode } = {}) {
     const document = new EventTarget()
     const draws = []
     const closed = []
+    const timings = []
     let now = 0
     class Hls {
         static isSupported() { return mse }
@@ -58,7 +59,7 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode } = {}) {
         Date: { now: () => now },
         document, singlePanelLayout: { matches: true }, omni: null, voice: { stop() {} }, vision: { cancel() {} },
         isAvailable: camera => camera.state !== 'unavailable', labelOf: camera => camera.name,
-        jpegFrames, AbortController, fetch,
+        jpegFrames, AbortController, fetch, recordTiming: (...args) => timings.push(args),
         createImageBitmap: decode ?? (async () => ({ width: 320, height: 180, close() { closed.push(this) } })),
         window: Object.assign(new EventTarget(), {
             setTimeout(callback, delay) {
@@ -87,7 +88,7 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode } = {}) {
         },
     })
     return {
-        ...controls, home, hls, videos, timers, draws, closed, advance: ms => { now += ms },
+        ...controls, home, hls, videos, timers, draws, closed, timings, advance: ms => { now += ms },
         hide() { document.hidden = true; document.dispatchEvent(new Event('visibilitychange')) },
         change(id) { home.profiles.value = id; home.profiles.dispatchEvent(new Event('change')) },
         click() { home.toggle.dispatchEvent(new Event('click')) },
@@ -110,7 +111,8 @@ function compatible(options) {
                     init.signal.addEventListener('abort', () => controller.error(init.signal.reason))
                 },
             })
-            return new Response(body, { headers: { 'content-type': 'multipart/x-mixed-replace; boundary=frame' } })
+            return new Response(body, { headers: { 'content-type': 'multipart/x-mixed-replace; boundary=frame',
+                'X-Household-Reused': options?.warm ? '1' : '0' } })
         },
         ...options,
     })
@@ -118,6 +120,27 @@ function compatible(options) {
     ui.render([first])
     return { ...ui, calls }
 }
+
+test('only a rendered live frame counts once, warm and cold MJPEG and HLS keep separate timings', async () => {
+    for (const warm of [false, true]) {
+        const ui = compatible({ warm })
+        const playing = ui.play()
+        await setImmediate()
+        assert.deepEqual(ui.timings, [])
+        ui.advance(330)
+        ui.calls[0].controller.enqueue(Buffer.concat([packet, packet]))
+        await setImmediate()
+        ui.stop()
+        await playing
+        assert.deepEqual(ui.timings, [[warm ? 'camera_mjpeg_warm' : 'camera_mjpeg_first', 330, 'ok']])
+    }
+    const native = fixture({ mse: false })
+    await native.play()
+    native.advance(15500)
+    native.videos[0].dispatchEvent(new Event('playing'))
+    native.stop()
+    assert.deepEqual(native.timings, [['camera_hls_first', 15500, 'timeout']])
+})
 
 test('only eligible cameras offer compatible video first, with independent HLS selection preserved on refresh', async () => {
     const ui = compatible()

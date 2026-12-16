@@ -222,7 +222,37 @@ test('the dashboard rechecks the HA registry, releases its single frame and abor
         assert.equal(abort.mock.callCount(), 1)
     })
 
+function mockIdentity(t) {
+    class IdentitySocket extends EventTarget {
+        constructor() {
+            super()
+            this.queue({ type: 'auth_required' })
+        }
+        queue(message) {
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })))
+        }
+        send(json) {
+            const { id, type } = JSON.parse(json)
+            if (type === 'auth') return this.queue({ type: 'auth_ok' })
+            assert.equal(type, 'auth/current_user')
+            this.queue({ type: 'result', id, success: true, result: { id: 'alpha', is_admin: true } })
+        }
+        close() {}
+    }
+    t.mock.method(globalThis, 'WebSocket', function () { return new IdentitySocket() })
+}
+
+async function ordinaryGrant(send, cookie) {
+    const { sessionStamp } = JSON.parse((await send('/api/session', cookie)).data)
+    const issued = await send('/api/voice/access', cookie, 'POST', {}, { sessionStamp })
+    assert.equal(issued.status, 200)
+    const { protocol } = JSON.parse(issued.data)
+    assert.match(protocol, /^household-voice\.[a-zA-Z0-9_-]{43}$/)
+    return protocol
+}
+
 test('Omni upgrades are origin-bound and stop on logout', { timeout: 10000 }, async t => {
+    mockIdentity(t)
     const forSite = await dashboard(t)
     const wifi = forSite(lan)
     const wifiCookie = await wifi.login()
@@ -260,12 +290,16 @@ test('Omni upgrades are origin-bound and stop on logout', { timeout: 10000 }, as
     assert.equal(mobile.upgrade(cookie).status, 401)
     assert.equal(upstream.mock.callCount(), 0)
 
-    const active = upgrade(cookie)
+    assert.equal(upgrade(cookie).status, 403)
+    const grant = await ordinaryGrant(send, cookie)
+    assert.equal(upgrade(cookie, local.origin, path + '?personal=1', grant).status, 403)
+    const active = upgrade(cookie, local.origin, path, grant)
     assert.equal(active.status, 101)
     assert.equal(upgrade(cookie).status, 409)
     assert.equal(upstream.mock.callCount(), 1)
     const phoneCookie = await mobile.login()
-    assert.equal(mobile.upgrade(phoneCookie, secure.origin, path + '?voice=Liora%20Mira').status, 101)
+    assert.equal(mobile.upgrade(phoneCookie, secure.origin, path, grant).status, 403)
+    assert.equal(mobile.upgrade(phoneCookie, secure.origin, path + '?voice=Liora%20Mira', await ordinaryGrant(mobile.send, phoneCookie)).status, 101)
     assert.equal(upstream.mock.callCount(), 2)
     assert.equal((await send('/api/logout', cookie, 'POST')).status, 200)
     await setImmediate()
@@ -279,23 +313,7 @@ test('Omni upgrades are origin-bound and stop on logout', { timeout: 10000 }, as
 })
 
 test('personal voice needs a fresh session-specific grant and honors revocation across logins', { timeout: 10000 }, async t => {
-    class IdentitySocket extends EventTarget {
-        constructor() {
-            super()
-            this.queue({ type: 'auth_required' })
-        }
-        queue(message) {
-            queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })))
-        }
-        send(json) {
-            const { id, type } = JSON.parse(json)
-            if (type === 'auth') return this.queue({ type: 'auth_ok' })
-            assert.equal(type, 'auth/current_user')
-            this.queue({ type: 'result', id, success: true, result: { id: 'alpha', is_admin: true } })
-        }
-        close() {}
-    }
-    t.mock.method(globalThis, 'WebSocket', function () { return new IdentitySocket() })
+    mockIdentity(t)
     const { send, upgrade, login, upstream, abort } = (await dashboard(t, 'Tina'))(local)
     const access = '/api/voice/memory-access'
     const personal = path + '?voice=Sunny&personal=1'
@@ -352,7 +370,7 @@ test('personal voice needs a fresh session-specific grant and honors revocation 
     assert.equal(abort.mock.callCount(), 1)
     assert.equal((await allow(true)).status, 200)
     assert.equal(connect(fresh).status, 403)
-    assert.equal(upgrade(first).status, 101)
+    assert.equal(upgrade(first, local.origin, path, await ordinaryGrant(send, first)).status, 101)
     assert.equal((await send('/api/logout', first, 'POST')).status, 200)
 })
 

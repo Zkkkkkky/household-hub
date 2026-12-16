@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { createOmniAudio } from './public/omni-audio.js'
+import { createOmniAudio, prepareOmniAudio } from './public/omni-audio.js'
 
 test('capture emits 80 ms PCM16LE frames without drift or microphone loopback', () => {
     const source = readFileSync(new URL('./public/omni-capture.js', import.meta.url), 'utf8')
@@ -43,6 +43,8 @@ function fixture(t) {
     const track = { stop: t.mock.fn() }
     const sources = []
     const close = t.mock.fn(async () => {})
+    const load = t.mock.fn(async () => {})
+    const mic = t.mock.fn(() => permission.promise)
     const port = { close: t.mock.fn() }
     class Node {
         connect(next) { return next }
@@ -51,13 +53,14 @@ function fixture(t) {
     class AudioWorkletNode extends Node { port = port }
     const globals = {
         window: { isSecureContext: true, AudioWorkletNode },
-        navigator: { mediaDevices: { getUserMedia: () => permission.promise } },
+        navigator: { mediaDevices: { getUserMedia: mic } },
         AudioWorkletNode,
         AudioContext: class {
             sampleRate = 44100
             currentTime = 0
             close = close
-            audioWorklet = { async addModule() {} }
+            audioWorklet = { addModule: load }
+            async suspend() {}
             async resume() {}
             createMediaStreamSource() { return new Node() }
             createBiquadFilter() { return Object.assign(new Node(), { frequency: {}, Q: {} }) }
@@ -85,8 +88,28 @@ function fixture(t) {
     const audio = createOmniAudio({ onFrame, onError })
     t.after(audio.stop)
     const allow = () => permission.resolve({ getTracks: () => [track], getAudioTracks: () => [track] })
-    return { audio, port, sources, track, close, onFrame, onError, allow, permission }
+    return { audio, port, sources, track, close, onFrame, onError, allow, permission, load, mic }
 }
+
+test('opening the panel prepares only the local worklet, transfers it once on dial and releases abandoned contexts', async t => {
+    const ui = fixture(t)
+    const abandoned = prepareOmniAudio()
+    assert.equal(ui.mic.mock.callCount(), 0)
+    abandoned.release()
+    assert.equal(ui.close.mock.callCount(), 1)
+    assert.equal(abandoned.take(), undefined)
+    const prepared = prepareOmniAudio()
+    assert.equal(ui.mic.mock.callCount(), 0)
+    const audio = createOmniAudio({ prepared, onFrame: ui.onFrame, onError: ui.onError })
+    t.after(audio.stop)
+    ui.allow()
+    assert.equal(await audio.start(), true)
+    assert.equal(ui.mic.mock.callCount(), 1)
+    assert.equal(ui.load.mock.callCount(), 2)
+    assert.equal(prepared.take(), undefined)
+    audio.stop()
+    assert.equal(ui.close.mock.callCount(), 2)
+})
 
 test('cancellation finishes before the permission prompt, and late tracks are released', async t => {
     const ui = fixture(t)

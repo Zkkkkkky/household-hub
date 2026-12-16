@@ -1,0 +1,16 @@
+{
+    "id": "/",
+    "name": "家庭管家",
+    "short_name": "家庭管家",
+    "description": "查看设备状态、管理家庭提醒，和管家对话。",
+    "lang": "zh-CN",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#f7f9f7",
+    "theme_color": "#111918",
+    "icons": [
+        { "src": "/icon-192.png", "type": "image/png", "sizes": "192x192", "purpose": "any" },
+        { "src": "/icon-512.png", "type": "image/png", "sizes": "512x512", "purpose": "any maskable" }
+    ]
+}

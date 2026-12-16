@@ -8,7 +8,8 @@ const directory = fileURLToPath(new URL('../runtime/butler/', import.meta.url))
 const files = ['IDENTITY.md', 'SOUL.md', 'USER.md', 'HEARTBEAT.md', 'AGENTS.md']
 const templates = Object.fromEntries(files.map(file => {
     const name = file === 'AGENTS.md' ? file + '.template' : file
-    return [file, readFileSync(new URL('./persona/' + name, import.meta.url), 'utf8')]
+    // Install the same Markdown on Windows and Unix, regardless of Git's checkout settings.
+    return [file, readFileSync(new URL('./persona/' + name, import.meta.url), 'utf8').replace(/\r\n/g, '\n')]
 }))
 
 function fail(message, status = 400) {

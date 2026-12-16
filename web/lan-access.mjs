@@ -6,7 +6,7 @@ import { BlockList, isIPv4 } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { createProxyServer } from 'httpxy'
-import { haOrigin } from './home-assistant.mjs'
+import { haOrigin } from './network/ha-client.mjs'
 
 // Only use the selected adapter's connected network, never a VPN or default route.
 export function lanSubnet(address, interfaces = networkInterfaces()) {
@@ -75,7 +75,7 @@ function listenPair(address, subnet, port, handleDashboard, handleUpgrade, tls) 
   const protocol = secure ? 'https' : 'http'
   const page = new URL(`${protocol}://${address}:${port}`)
   const ha = new URL(`${protocol}://${address}:${secure ? 8124 : new URL(haOrigin).port}`)
-  const site = { origin: page.origin, authorizeOrigin: ha.origin, secure, cookiePrefix: secure ? '__Host-' : '' }
+  const site = { origin: page.origin, authorizeOrigin: ha.origin, secure, setup: secure, cookiePrefix: secure ? '__Host-' : '' }
   const listen = secure ? (handler) => createSecureServer(tls.options, handler) : createServer
   const allowed = (request, host) => request.headers.host === host && subnet.check(request.socket.remoteAddress)
   const pageSite = (request) => allowed(request, page.host) ? site : null
@@ -115,8 +115,12 @@ export function startLanAccess(address, port, handleDashboard, handleUpgrade, tl
       publicCertificate: tls.publicCertificate,
       close() { http.close(); https.close() },
     }
-  } catch {
-    console.error('局域网 HTTPS 启动失败，请核对局域网 IP、证书目录、有效期和端口。')
+  } catch (error) {
+    // Avoid printing key paths or OpenSSL details into the service log.
+    const reason = error.message === 'Invalid LAN certificate' ? 'certificate'
+      : error.message === 'Port conflict' ? 'port'
+        : /^[A-Z][A-Z0-9_]{1,60}$/.test(error.code) ? error.code : 'unknown'
+    console.error(`局域网 HTTPS 启动失败（${reason}），请核对局域网 IP、证书目录、有效期和端口。`)
     return http
   }
 }

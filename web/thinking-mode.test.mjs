@@ -332,6 +332,40 @@ async function memoryDashboard(t, module) {
     return { send, login, completions, ha }
 }
 
+test('V3 accepts one operation per member and ID, and exposes only bounded admin metrics', async t => {
+    const { login, ha, send } = await memoryDashboard(t, './server.mjs?device-receipts')
+    const admin = await login('alpha')
+    const user = await login('beta')
+    const operationId = '0c67451861e149f5900c'
+    const body = { deviceId: 'test-device', entityId: 'humidifier.test', action: 'set_humidity',
+        params: { humidity: 57 }, operationId }
+    const path = '/api/devices/control'
+    const profile = await user('/api/session')
+    assert.equal(profile.dashboardVersion, 3)
+    await user(path, { ...body, sessionStamp: 'stale' }, 403)
+    const first = await user(path, { ...body, sessionStamp: profile.sessionStamp })
+    assert.equal(first.status, 'updated')
+    assert.equal((await user(path, body)).replayed, true)
+    await user(path, { ...body, params: { humidity: 55 } }, 409)
+    await admin(path, body, 409)
+    assert.equal(ha.commands.length, 1)
+    const status = '/api/system/status'
+    assert.equal((await send(status).complete).status, 401)
+    await user(status, undefined, 403)
+    const samples = [{ name: 'first_devices', ms: 120, outcome: 'ok' }, { name: 'humidity-secret', ms: 2, outcome: 'ok' }]
+    await user('/api/system/timings', { samples, sessionStamp: 'stale' }, 400)
+    await user('/api/system/timings', { samples })
+    const snapshot = await admin('/api/devices')
+    assert.ok(snapshot.sessionStamp)
+    const result = await admin(status)
+    assert.equal(result.rules.audits, 1)
+    assert.equal(result.rules.used, 1)
+    assert.equal(result.devices.inventory.devices, snapshot.devices.length)
+    assert.equal(result.timings.first_devices.p95, 120)
+    assert.equal(result.controls.duplicates, 1)
+    assert.doesNotMatch(JSON.stringify(result), /humidity-secret|0c67451861e149f5900c|humidifier.test|sessionStamp|alpha|beta/)
+})
+
 test('only a verified administrator can change the common persona and the next turn keeps its history', async t => {
     const { send, login, completions, ha } = await memoryDashboard(t, './server.mjs?persona')
     const path = '/api/persona'
@@ -558,6 +592,11 @@ test('P1 habit to editable schedule requires both creation and a separate due-ti
     await member('/api/schedules/action', { id: task.id, action: 'run_now' })
     const [pending] = (await member('/api/actions/pending')).pending
     assert.equal(pending.source, 'schedule')
+    const other = await login('alpha')
+    assert.deepEqual((await other('/api/schedules')).schedules, [])
+    assert.deepEqual((await other('/api/actions/pending')).pending, [])
+    await other('/api/schedules/action', { id: task.id, action: 'run_now' }, 403)
+    await other('/api/actions/decision', { id: pending.id, decision: 'approve' }, 404)
     assert.equal(ha.commands.length, 3)
     await member('/api/actions/decision', { id: pending.id, decision: 'approve' })
     assert.equal(ha.commands.length, 4)

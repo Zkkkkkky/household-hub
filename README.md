@@ -1,5 +1,27 @@
 # 家庭管家
 
+## V3.5 设备目录与直连试点
+
+混合模式下，家庭管理员在「管家对话 → 对话设置 → 运行状态与摄像头 → 打开设备目录」按需建立设备、房间和能力映射，查看历史引用和每台设备的来源。首次建立目录保留所有 HA 写入路径，不自动连接厂商。详见 [V3.5 升级、隔离演练和回退](V3.5升级与验收.md)。
+
+首项可迁移能力为飞利浦饮水机的**预设水量**，只改档位，不触发出水。试点需独立配置[厂商授权与 Python 环境](adapters/README.md)，先只读对照，再确认切换并单独授权本人使用的家庭通行密钥。通过授权后，即使 HA 暂时离线，也可从设备页的直连卡片读取、修改和回读预设。仍需能访问厂商云。其他能力继续使用 HA。回退前先冻结直连并核实最后一次操作。
+
+## V3.0 运行与升级
+
+管家的登录、对话、设备视图与控制核验运行在家中主机。手机负责显示、播放和采音。Home Assistant（HA）仍然接入和操作设备。已登录的家庭管理员可在「管家对话 → 对话设置 → 运行状态与摄像头」查看同步状态、重复请求、首帧和通话耗时。见 [V3.0 升级与验收](V3.0升级与验收.md)。
+
+**默认沿用兼容模式。** 要试用常驻看板和实时设备更新，在本机 `runtime/dashboard.env` 合并以下设置，保留已有密钥与地址。升级前检查旧定时控制并备份数据，重启会结束当前网页会话。
+
+```dotenv
+HOUSEHOLD_RUNTIME_MODE=hybrid
+HOUSEHOLD_DEVICE_SYNC=events
+```
+
+- `hybrid` 先启动看板，HA 不可用时暂停相关设备功能。`compat` 按原顺序先启动 HA。设备同步可独立切回 `poll`。
+- Windows 家庭 HTTPS **域名**入口可选 `HOUSEHOLD_TRUSTED_DEVICE_DAYS=30`。本人先登录，在「可信设备」单独授权并创建通行密钥。明文、纯 IP 和 Mac 沿用原登录。公网配对保持独立。
+- 兼容视频默认节能。启用 `HOUSEHOLD_CAMERA_IDLE_SECONDS=60` 后，管理员可为指定 ONVIF 镜头选「智能」。通话中断后可手动重新拨打，进入网页不会拨通千问。
+- 已创建的设备定时控制如缺少可核验的成员和入口，需要原成员确认后重新创建。普通提醒、只读巡检不受这项变更影响。
+
 ## 接入方案
 
 - **基础能力用 Home Assistant。** 通过已有集成接入设备，使用它读取状态、执行控制和配置常规自动化。
@@ -13,7 +35,7 @@
 
 ### Mac
 
-在已经配置好 `household` Colima 和 Home Assistant 容器的 Mac 上，从项目目录用 `sh start-mac.sh` 启动，用 `sh stop-mac.sh` 关闭。启动脚本复用 `resume.sh` 恢复 Home Assistant 和米家代理，再启动家庭管家看板。关闭脚本停止看板和 `household` Colima。
+在已经配置好 `household` Colima 和 Home Assistant 容器的 Mac 上，从项目目录用 `sh start-mac.sh` 启动，用 `sh stop-mac.sh` 关闭。兼容模式复用 `resume.sh` 恢复 Home Assistant 和米家代理，再启动家庭管家看板。混合模式先启动看板。关闭脚本停止看板和 `household` Colima。
 
 ### Windows
 
@@ -63,7 +85,7 @@ if ($LASTEXITCODE -ne 0) { throw '看板依赖安装失败。' }
 
 Windows 和 Mac 的启动脚本都会运行 `node home-assistant/sync-components.mjs`，安装项目自带的科沃斯与飞利浦水健康集成。升级前先停止本项目的看板和 Home Assistant，再运行启动脚本，以加载新版服务和集成。
 
-脚本会核对整个集成目录，只自动升级未改动的科沃斯 `0.1.0`、`0.2.0` 和飞利浦水健康 `0.1.0`，原版保存在 `runtime/component-backup-*/`。如果提示有本地改动，请先比较安装目录与 `home-assistant/custom_components/` 的差异并保留自己的修改。已运行的 Home Assistant 需要重启才能加载更换后的集成。
+脚本会核对整个集成目录，只自动升级未改动的科沃斯 `0.1.0`、`0.2.0`、飞利浦水健康 `0.1.0` 和摄像头兼容组件 `0.1.0`，原版保存在 `runtime/component-backup-*/`。如果提示有本地改动，请先比较安装目录与 `home-assistant/custom_components/` 的差异并保留自己的修改。已运行的 Home Assistant 需要重启才能加载更换后的集成。
 
 ## 接入科沃斯扫地机器人
 
@@ -148,7 +170,7 @@ sh web/dashboard.sh start
 
 摄像头的 ONVIF 配置可能标称 H.264，实际输出 H.265。要启用手机兼容播放，在项目根目录运行 `node home-assistant/sync-components.mjs`，在 `runtime/config/configuration.yaml` 顶层添加 `household_camera:` 并重启 Home Assistant 和看板。看板根据 Home Assistant 已加载的组件，只给 ONVIF 摄像头提供「兼容」和「原画」两个选项。切换后播放的是同一视频源。
 
-- 「兼容」默认启用。Home Assistant 根据当前账号的摄像头读取权限获取视频，通过 TCP 连接现有 RTSP 视频源并在本机解码，以最高每秒 8 帧、宽高不超过 960×720 的静音 MJPEG 发送给看板。多人看同一路时共用解码器，最后一人关闭后释放连接。没有落盘录像。
+- 「兼容」默认启用。Home Assistant 根据当前账号的摄像头读取权限获取视频，通过 TCP 连接现有 RTSP 视频源并在本机解码，以最高每秒 8 帧、宽高不超过 960×720 的静音 MJPEG 发送给看板。多人看同一路时共用解码器。默认在最后一人关闭后释放连接。管理员可设置智能延迟释放或常驻，空闲解码器合计最多两路。没有落盘录像。
 - 「原画」沿用 Home Assistant 的 HLS 视频，保留原始分辨率，声音取决于视频源及浏览器支持。若手机无法解码 H.265，切回同一视频源的「兼容」即可。
 
 离线验证使用 `home-assistant/tests/simulate_onvif_video.py`。在隔离的 Home Assistant 测试容器中只读挂载 `household_camera` 组件，将脚本通过标准输入传给 Python 即可。它使用合成 H.265 视频和模拟授权，不需要挂载家庭配置或连接真实摄像头。
@@ -174,6 +196,49 @@ HOUSEHOLD_LAN_IPV4=192.168.1.100
 #### 在家通过 Wi-Fi 使用 HTTPS
 
 按[局域网 HTTPS 配置说明](LAN_HTTPS.md)签发证书并配置 `HOUSEHOLD_LAN_TLS_DIR`。手机信任本机签发的 CA 后，在家庭网段直接访问 HTTPS 看板（8766）和登录入口（8124），可使用麦克风和实时通话。
+
+#### 通过独立公网入口访问家庭管家（可选，Windows）
+
+使用单独购买的阿里云轻量应用服务器和独立子域名。手机通过 `https://home.example.com` 的标准 443 端口访问，家中 Windows 主动建立 SSH 隧道。公网链路不依赖 VPN 或 Tailscale。原有 VPN 主机、证书及 DNS 记录均保持不变。配置前先看 [轻量应用服务器选购、部署和回退说明](gateway/README.md)。在云端公网转发关闭时，使用 `node gateway/relay-trial.mjs` 和服务器控制台做一次限时回环联调，确认模拟 HTTPS 回执后再部署正式站点。
+
+公网只提供管家允许的功能。TLS 和通行密钥验证在家中完成。HA 网页、OAuth 回调、原有看板和家庭 CA 均留在私有入口。保留原来的 Tailscale 配置作为回退。
+
+**启用顺序**
+
+1. 使用 Node.js 24 安装 `web/package-lock.json` 锁定的依赖。先在隔离环境试运行网关。把下列配置放入限制了访问权限的 `runtime/gateway/remote.env`，替换示例域名，用 32 个随机字节生成 64 位小写十六进制密钥。准备文件不会开启远程访问。正式启用时在 `runtime/dashboard.env` 增加一行 `HOUSEHOLD_REMOTE_CONFIG=gateway`，保留原有模型与局域网设置。原先直接在看板环境里配置下列变量的部署也可继续使用，两个来源不能混用。
+2. 首次使用先留空设备写入与媒体清单。重启看板后本地仍使用原地址，新增 `127.0.0.1:18765` 只接收家中网关的请求。网关进程与 HA 单独启停。检查失败时不要把回环服务直接映射到公网。
+3. 在本机 `http://127.0.0.1:8765/` 或已受信任的家庭 HTTPS 看板登录，进入「远程访问」→「前往授权」。使用同一 HA 成员单独授权，五分钟内在本人手机打开配对链接。核对两端校验码后在发起授权的页面确认。每位成员单独完成上述流程。局域网明文 HTTP 及旧的 Tailscale 入口不能发起绑定。
+4. 手机关闭 Wi-Fi 和 Tailscale 后重新打开公网域名。用系统浏览器验证通行密钥，依次检查只读设备、文字、退出与重新登录。再指定一台获准的测试设备，确认一次操作及状态回读。语音和画面按需分开启用，逐项测试中断和退出。更改清单后重启看板生效。
+
+```dotenv
+HOUSEHOLD_REMOTE_ORIGIN=https://home.example.com
+HOUSEHOLD_REMOTE_SECRET=
+HOUSEHOLD_REMOTE_CONTROLS=
+HOUSEHOLD_REMOTE_MEDIA=
+```
+
+| 配置 | 生效范围 |
+| --- | --- |
+| `HOUSEHOLD_REMOTE_VAULT` | 可选。首次配对前可指定受限目录下的 DPAPI 文件绝对路径。已配对的部署应保留原路径。 |
+| `HOUSEHOLD_REMOTE_CONTROLS` | 逗号分隔的 HA 实体 ID，例如 `light.trial`。支持灯、风扇、开关、空调、加湿器、普通窗帘和媒体播放器。只允许 HA 成员本人有权限且设备当前支持的动作。门禁、安防、机器人移动、场景、脚本和通用服务调用未开放。 |
+| `HOUSEHOLD_REMOTE_MEDIA` | 例如 `voice,camera.trial,vacuum.trial`。分别开放语音、指定摄像头与指定机器人的手动直播。普通直播经加密隧道转发。主动看图或共享画面时相关帧才发送至百炼。尚未启用手机 WebRTC 直连和 TURN。 |
+
+**登录与撤销**
+
+- 远程会话空闲 30 分钟、最长 8 小时。只读轮询和事件心跳不续期。退出关闭该会话的通话、画面、事件连接、待批操作和对话任务。登录后可看本人的对话历史。远程敏感和批量操作只能在发起的这次登录内确认，五分钟过期。后台插件、巡检、技能、定时和全家审批列表不向远程入口开放。
+- 在本机或家庭 HTTPS 的「远程访问」中解绑可立即禁用该通行密钥，关闭其所有远程会话并撤销该次 HA 委托。手机丢失应解绑相关凭据，注意同步型通行密钥可能覆盖多台设备。仅在手机退出不会解除绑定。HA 授权失效时需要重新绑定。
+- HA 委托、通行密钥公钥及待撤销记录由运行看板的 Windows 账户通过 DPAPI 保存，默认路径为 `runtime/remote-access.dpapi`。不要让多个实例共用该文件。HA 暂时离线时，保留待撤销记录并自动重试。遇到磁盘故障应先关停网关，在 HA 中核对并撤销授权。远程来源包含端口。换域名、端口或主机前先解绑，确认撤销完成，按网关说明归档已清空的旧文件。丢失文件时先在 HA 撤销原委托，重新绑定。
+- 回退时先停止网关，核对公网无法访问，再使用家庭入口。长期停用时，先完成解绑与撤销，再移除远程配置并重启看板。保持原局域网配置，全程无需改 HA 的端口或代理信任设置。
+
+**维护与测试**
+
+`web/network/` 负责站点、HTTP 和 WebSocket 入口校验、HA 传输和事件连接。`web/auth/` 管理本地 OAuth、会话、通行密钥及加密委托。`web/remote-policy.mjs` 限制远程路由、工具、设备、画面和审批。添加远程能力时同时检查 Caddy、Node 路由与最终写入点。
+
+```powershell
+node --test "web/*.test.mjs" "web/auth/*.test.mjs" "gateway/*.test.mjs" "home-assistant/tests/*.test.mjs"
+```
+
+Windows 集成测试在临时目录使用 DPAPI 和随机回环端口，模拟 HA 与模型。设置 `HOUSEHOLD_TEST_CADDY` 为本机 Caddy 的绝对路径可额外运行真实 TLS 和代理流式测试。可用 `HOUSEHOLD_TEST_NGINX` 指定含 stream 的 NGINX 可执行文件测试双向转发。公网验收需要部署后的实际域名与蜂窝网络。
 
 #### 通过 Tailscale 私有 HTTPS 访问
 
@@ -212,7 +277,7 @@ HOUSEHOLD_AGENT_MODEL=deepseek-v4-flash
 
 #### 天气、日期与计算
 
-文字对话和实时通话都能用这三项工具。登录看板仍用现有的 Home Assistant 账号。查天气由看板后端直连 [Open-Meteo](https://open-meteo.com/en/docs)，无需安装 Home Assistant 天气集成或另配天气密钥。在本机 `runtime/dashboard.env` 里设置默认城市并重启看板，就可以直接问「明天要带伞吗」。下例将默认城市设为杭州。
+文字对话和实时通话都能用这三项工具。首次登录看板使用现有的 Home Assistant 账号，完成可信绑定后可使用通行密钥。查天气由看板后端直连 [Open-Meteo](https://open-meteo.com/en/docs)，无需安装 Home Assistant 天气集成或另配天气密钥。在本机 `runtime/dashboard.env` 里设置默认城市并重启看板，就可以直接问「明天要带伞吗」。下例将默认城市设为杭州。
 
 ```dotenv
 HOUSEHOLD_WEATHER_CITY=杭州

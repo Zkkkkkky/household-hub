@@ -3,7 +3,7 @@ import { Writable } from 'node:stream'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { haOrigin, normalizeDevices } from './home-assistant.mjs'
-import { streamCompatibleCamera } from './camera-playback.mjs'
+import { streamCompatibleCamera, cameraIdleSeconds } from './camera-playback.mjs'
 
 const id = 'camera.onvif_test'
 const type = 'multipart/x-mixed-replace; boundary=frame'
@@ -74,5 +74,21 @@ test('invalid payloads and upstream errors never leak to the client', async t =>
         })
         assert.equal(response.writeHead.mock.callCount(), 0)
         assert.equal(chunks.length, 0)
+    }
+})
+
+test('only opted-in household playback can request a bounded idle decoder and observe reuse', async t => {
+    for (const value of [undefined, '0', '-1', '1.5', '61', '010', ' 60s']) {
+        assert.equal(cameraIdleSeconds({ HOUSEHOLD_CAMERA_IDLE_SECONDS: value }), 0)
+    }
+    t.mock.property(process, 'env', { HOUSEHOLD_CAMERA_IDLE_SECONDS: '60' })
+    for (const local of [false, true]) {
+        const { response, abort, fetch } = client(t, (url, options) => {
+            assert.equal(options.headers['X-Household-Idle'], local ? '60' : undefined)
+            return new Response('synthetic', { headers: { 'Content-Type': type, 'X-Household-Reused': '1' } })
+        })
+        await streamCompatibleCamera('test-token', snapshot(), id, response, abort.signal, { local })
+        assert.equal(response.writeHead.mock.calls[0].arguments[1]['X-Household-Reused'], local ? '1' : undefined)
+        fetch.mock.restore()
     }
 })

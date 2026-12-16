@@ -1,6 +1,39 @@
 const playbackRate = 24000
 
-export function createOmniAudio({ onFrame, onError }) {
+// The AudioWorklet global is per AudioContext. Loading a normal script into
+// the page would not prepare this graph. There is no source or mic until dial.
+export function prepareOmniAudio() {
+    if (!window.isSecureContext || !window.AudioWorkletNode || typeof AudioContext !== 'function') return null
+    let context
+    let timer
+    function release() {
+        clearTimeout(timer)
+        if (!context) return
+        void context.close().catch(() => {})
+        context = null
+    }
+    try {
+        context = new AudioContext({ latencyHint: 'interactive' })
+        timer = setTimeout(release, 30_000)
+        const loaded = Promise.all([context.suspend(), context.audioWorklet.addModule('/omni-capture.js')])
+        loaded.catch(release)
+        return {
+            release,
+            take() {
+                if (!context) return
+                clearTimeout(timer)
+                const prepared = { context, loaded }
+                context = null
+                return prepared
+            },
+        }
+    } catch {
+        release()
+        return null
+    }
+}
+
+export function createOmniAudio({ onFrame, onError, prepared }) {
     let current = null
 
     function interrupt() {
@@ -50,11 +83,12 @@ export function createOmniAudio({ onFrame, onError }) {
         }
         try {
             // Resume in the user gesture. The device's native sample rate works for both directions.
-            const context = new AudioContext({ latencyHint: 'interactive' })
+            const saved = prepared?.take()
+            const context = saved?.context ?? new AudioContext({ latencyHint: 'interactive' })
             job.context = context
             const ready = Promise.all([
                 context.resume(),
-                context.audioWorklet.addModule('/omni-capture.js'),
+                saved?.loaded ?? context.audioWorklet.addModule('/omni-capture.js'),
                 navigator.mediaDevices.getUserMedia({
                     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
                 }).then(stream => {
@@ -133,5 +167,9 @@ export function createOmniAudio({ onFrame, onError }) {
         }
     }
 
-    return { start, play, interrupt, stop }
+    function setMuted(muted) {
+        for (const track of current?.stream?.getAudioTracks() ?? []) track.enabled = !muted
+    }
+
+    return { start, play, interrupt, stop, setMuted }
 }

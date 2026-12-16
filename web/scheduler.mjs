@@ -177,6 +177,7 @@ export function createScheduler({
     onReminder = null,
     onPatrol = null,
     onPendingAction = null,
+    mayScheduleAction = () => true,
     onScheduleChanged = null,
     pollIntervalMs = 15_000,
 } = {}) {
@@ -263,7 +264,10 @@ export function createScheduler({
                 onPatrol?.(record)
             } else if (task.taskType === 'action_confirm') {
                 const actions = Array.isArray(task.payload?.actions) ? task.payload.actions : []
-                if (!actions.length) {
+                if (!mayScheduleAction(task)) {
+                    status = 'error'
+                    errorMessage = '此定时控制尚未绑定成员，请通过管家重新创建。'
+                } else if (!actions.length) {
                     status = 'error'
                     errorMessage = '定时确认任务未包含待执行动作。'
                 } else {
@@ -275,7 +279,7 @@ export function createScheduler({
                         actions,
                         expiresAt: new Date(now.getTime() + 15 * 60 * 1000).toISOString(),
                     })
-                    onPendingAction?.(pending)
+                    onPendingAction?.(pending, task)
                 }
             }
 
@@ -401,6 +405,7 @@ export function createScheduler({
                 executionMode: 'sequential',
                 async execute(_id, params = {}) {
                     recordTool('create_schedule')
+                    if (!['reminder', 'patrol'].includes(params.taskType || 'reminder')) return jsonResult({ status: 'rejected' })
                     try {
                         const task = createScheduleRecord({
                             title: params.title,
@@ -428,7 +433,7 @@ export function createScheduler({
                 executionMode: 'sequential',
                 async execute() {
                     recordTool('list_schedules')
-                    return jsonResult({ status: 'ok', schedules: memoryStore.listSchedules(50) })
+                    return jsonResult({ status: 'ok', schedules: memoryStore.listSchedules(50).filter(item => item.taskType !== 'action_confirm') })
                 },
             },
             {
@@ -450,7 +455,7 @@ export function createScheduler({
                     recordTool('update_schedule')
                     try {
                         let task = memoryStore.getSchedule(id)
-                        if (!task) return jsonResult({ status: 'not_found' })
+                        if (!task || task.taskType === 'action_confirm') return jsonResult({ status: 'not_found' })
                         if (enabled !== undefined) {
                             task = toggleSchedule(id, Boolean(enabled))
                         }
@@ -481,6 +486,7 @@ export function createScheduler({
                 executionMode: 'sequential',
                 async execute(_id, { id } = {}) {
                     recordTool('delete_schedule')
+                    if (memoryStore.getSchedule(id)?.taskType === 'action_confirm') return jsonResult({ status: 'not_found' })
                     const deleted = deleteScheduleRecord(id)
                     return jsonResult({ status: deleted ? 'deleted' : 'not_found', id })
                 },

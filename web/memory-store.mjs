@@ -1,5 +1,8 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { createCommands } from './devices/commands.mjs'
+import { createCatalog } from './devices/catalog.mjs'
+import { indexHistory } from './devices/history.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { createMemoryManager } from './memory-manager.mjs'
@@ -267,8 +270,12 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         }
     }
 
+    const catalog = createCatalog(db)
     return {
         dbPath,
+        catalog,
+        indexDeviceHistory: () => indexHistory(db, catalog.links()),
+        commands: createCommands(db, catalog.routeTag),
         manager,
         reports,
         proactive,
@@ -537,6 +544,16 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
                 observed: parseJson(row.observed_json, null),
                 createdAt: row.created_at,
             }))
+        },
+        controlInventory() {
+            return {
+                ...db.prepare(`SELECT COUNT(*) AS schedules,
+                    COUNT(CASE WHEN task_type = 'action_confirm' THEN 1 END) AS confirmations,
+                    COUNT(CASE WHEN task_type = 'action_confirm' AND owner IS NULL THEN 1 END) AS unbound
+                    FROM scheduled_tasks LEFT JOIN schedule_owners ON schedule = id WHERE enabled = 1`).get(),
+                ...db.prepare(`SELECT COUNT(*) AS audits, COUNT(DISTINCT entity_id) AS used
+                    FROM action_audit_log`).get(),
+            }
         },
         stats(owner) {
             this.expirePendingActions()

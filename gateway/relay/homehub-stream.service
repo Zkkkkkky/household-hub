@@ -1,0 +1,30 @@
+[Unit]
+Description=HomeHub TCP relay for the dedicated cloud server
+After=network.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+RuntimeDirectory=homehub-nginx
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/sbin/nginx -t -e stderr -c /etc/homehub/homehub.stream.conf
+ExecStart=/usr/sbin/nginx -e stderr -c /etc/homehub/homehub.stream.conf
+KillMode=mixed
+KillSignal=SIGQUIT
+TimeoutStopSec=40s
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

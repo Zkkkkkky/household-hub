@@ -1,0 +1,112 @@
+{
+	admin off
+	persist_config off
+	auto_https {$HOUSEHOLD_AUTO_HTTPS:off}
+	servers {
+		protocols h1 h2
+		strict_sni_host on
+		max_header_size 16KB
+		timeouts {
+			read_header 10s
+			read_body 60s
+			idle 2m
+		}
+	}
+}
+
+(remote) {
+	reverse_proxy 127.0.0.1:18765 {
+		# Leave flush_interval unset. Streaming responses flush automatically,
+		# and a closing browser must cancel the upstream robot/video request.
+		lb_retries 0
+		header_up -X-Forwarded-For
+		header_up -X-Forwarded-Host
+		header_up X-Forwarded-Proto https
+		header_up X-Household-Gateway {env.HOUSEHOLD_REMOTE_SECRET}
+		header_down -X-Household-Gateway
+		transport http {
+			versions 1.1
+			compression off
+			dial_timeout 3s
+			response_header_timeout 120s
+			keepalive off
+		}
+	}
+}
+
+https://{$HOUSEHOLD_GATEWAY_HOST}:19443 {
+	bind 127.0.0.1
+	import tls-{$HOUSEHOLD_TLS_MODE}.caddy
+
+	request_header -Forwarded
+	request_header -X-Forwarded-*
+	request_header -X-Real-IP
+	request_header -X-Original-URL
+	request_header -X-Household-*
+	request_body {
+		max_size 1MB
+	}
+	header {
+		Strict-Transport-Security "max-age=86400"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	@asset {
+		method GET HEAD
+		path / /manifest.webmanifest /sw.js /icon-192.png /icon-512.png /offline.html /offline.css /device-view.js /app.js /capabilities.js /memory.js /memory.css /persona.js /persona.css /proactive.js /proactive.css /omni.js /vision.js /omni-picker.js /omni-audio.js /omni-capture.js /voice.js /voice-capture.js /robot-video.js /styles.css /remote.js /remote.css /vendor/hls.js /api/voice/preview
+	}
+	@read {
+		method GET
+		path /api/session /api/chat/history /api/devices /api/events /api/actions/pending
+	}
+	@camera {
+		method GET
+		path_regexp camera ^/api/cameras/camera\.[a-z0-9_]+/stream/(live\.mjpeg|master_playlist\.m3u8|playlist\.m3u8|init\.mp4|segment/[0-9]+(\.[0-9]+)?\.m4s)$
+	}
+	@write {
+		method POST
+		header Origin https://{$HOUSEHOLD_GATEWAY_AUTHORITY}
+		path /api/chat /api/logout /api/devices/control /api/voice/access /api/voice/memory-access /api/voice/transcribe /api/vision /api/actions/decision /api/remote/register/options /api/remote/register/verify /api/remote/login/options /api/remote/login/verify
+	}
+	@robot {
+		method POST
+		header Origin https://{$HOUSEHOLD_GATEWAY_AUTHORITY}
+		path_regexp robot ^/api/robot-video/vacuum\.[a-z0-9_]+$
+	}
+	@voice {
+		method GET
+		path /api/voice/realtime
+		header Origin https://{$HOUSEHOLD_GATEWAY_AUTHORITY}
+		header Upgrade websocket
+	}
+	# The site address above checks the name. Require the exact public Host,
+	# including a non-default port, before any request can reach Node.
+	@wrongAuthority not header Host {$HOUSEHOLD_GATEWAY_AUTHORITY}
+	route {
+		respond @wrongAuthority 421
+		handle @voice {
+			import remote
+		}
+		@otherUpgrade header Upgrade *
+		respond @otherUpgrade 404
+		handle @asset {
+			import remote
+		}
+		handle @read {
+			import remote
+		}
+		handle @camera {
+			import remote
+		}
+		handle @write {
+			import remote
+		}
+		handle @robot {
+			import remote
+		}
+		respond 404
+	}
+}

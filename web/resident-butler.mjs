@@ -28,7 +28,7 @@ function configKey(config) {
     return `${config.provider}|${config.api}|${config.baseUrl}|${config.model}|${config.apiKey}`
 }
 
-function createMemoryTools(memoryStore, recordTool, memberMemory, runtime) {
+function createMemoryTools(memoryStore, recordTool, memberMemory, runtime, allowPatrol = true) {
     if (!memoryStore) return []
     return [
         {
@@ -60,7 +60,7 @@ function createMemoryTools(memoryStore, recordTool, memberMemory, runtime) {
         {
             name: 'recall_household_memory',
             label: '读取家庭记忆',
-            description: '检索本人和家庭共享的已确认记忆。可按主题、房间、设备、场景及更新时间筛选。仅在排障时请求后台告警。',
+            description: '检索本人和家庭共享的已确认记忆。可按主题、房间、设备、场景及更新时间筛选。' + (allowPatrol ? '仅在排障时请求后台告警。' : ''),
             parameters: {
                 type: 'object',
                 properties: {
@@ -71,7 +71,7 @@ function createMemoryTools(memoryStore, recordTool, memberMemory, runtime) {
                     since: { type: 'string', description: '更新起始时间 ISO 8601' },
                     until: { type: 'string', description: '更新结束时间 ISO 8601' },
                     scope: { type: 'string', enum: ['personal', 'household'] },
-                    includePatrolEvents: { type: 'boolean', description: '是否一并读取近期后台巡检记录' },
+                    ...(allowPatrol && { includePatrolEvents: { type: 'boolean', description: '是否一并读取近期后台巡检记录' } }),
                 },
             },
             executionMode: 'sequential',
@@ -83,7 +83,7 @@ function createMemoryTools(memoryStore, recordTool, memberMemory, runtime) {
                     status: 'ok',
                     memories: memories.map(({ key, category, value, scope, updatedAt, expiresAt }) =>
                         ({ key, category, value, scope, updatedAt, expiresAt })),
-                    ...(includePatrolEvents ? { patrolEvents: memoryStore.listPatrolEvents({ limit: 10 }) } : {}),
+                    ...(allowPatrol && includePatrolEvents ? { patrolEvents: memoryStore.listPatrolEvents({ limit: 10 }) } : {}),
                 })
             },
         },
@@ -105,6 +105,8 @@ export function createResidentButler({
     getScheduleTools = () => [],
     getPersona = () => defaultPersona,
     cameraConfigured = false,
+    allowedTools,
+    allowPatrol = true,
 } = {}) {
     let agent = null
     let activeConfigKey = null
@@ -172,7 +174,7 @@ export function createResidentButler({
         const filteredCore = readOnly
             ? coreTools.filter((tool) => readOnlyCoreNames.has(tool.name))
             : coreTools
-        const memoryTools = createMemoryTools(memoryStore, record, memberMemory, runtime)
+        const memoryTools = createMemoryTools(memoryStore, record, memberMemory, runtime, allowPatrol)
         const filteredMemory = readOnly
             ? memoryTools.filter((tool) => tool.name === 'recall_household_memory')
             : memoryTools
@@ -185,6 +187,7 @@ export function createResidentButler({
         const pluginTools = getPluginTools().map((tool) => wrapTool(tool, record))
         const proposalTools = readOnly ? [] : getProposalTools().map((tool) => wrapTool(tool, record))
         return [...filteredCore, ...filteredMemory, ...filteredSelf, ...skillTools, ...scheduleTools, ...pluginTools, ...proposalTools]
+            .filter(tool => !allowedTools || allowedTools.has(tool.name))
     }
 
     function listActiveTools() {
@@ -390,6 +393,7 @@ export function createResidentButler({
         const startIndex = resident.state.messages.length
         try {
             await resident.prompt(message)
+            if (activeRun.cancelled) throw dataError('本次登录已结束。', 401)
             if (activeRun.cameraRequested) {
                 resident.state.messages = resident.state.messages.slice(0, startIndex)
                 clearTimeout(timer)
@@ -545,6 +549,12 @@ export function createResidentButler({
     return {
         send,
         runBackgroundDiagnosis,
+        abort() {
+            if (!activeRun || !agent) return
+            activeRun.cancelled = true
+            agent.clearAllQueues()
+            agent.abort()
+        },
         notifyToolsChanged() {
             pluginToolsVersion += 1
             if (agent && !activeRun) {

@@ -4,6 +4,7 @@ import { maxImageBytes, omniConnection, openOmniSocket } from './aliyun-omni.mjs
 import { isSensitiveMemory } from './memory-extractor.mjs'
 import { defaultPersona, personaPrompt } from './persona.mjs'
 import { controlMessage, controlTools, executeVoiceControl } from './omni-control.mjs'
+import { recoveryPolicy } from './omni-recovery.mjs'
 
 const allowedTools = new Set(['list_home_overview', 'read_home_device', 'get_weather', 'get_current_time', 'calculate', ...controlTools])
 const backlogLimit = 512 * 1024
@@ -147,11 +148,17 @@ export function createOmniRealtime({
     const { configured, model } = connection
     const defaultVoice = env.HOUSEHOLD_OMNI_VOICE?.trim() || 'Tina'
 
-    function start(client, { getDevices, controls, expiresAt, onClose, voice = defaultVoice, memory = null, cameraFrames, inspectCamera }) {
+    function start(client, { getDevices, controls, toolPolicy, expiresAt, onClose, voice = defaultVoice, memory = null, cameraFrames, inspectCamera, recordTiming = () => {} }) {
+        const startedAt = performance.now()
+        let providerStart
+        function timing(name, start, outcome = 'ok') {
+            try { recordTiming(name, performance.now() - start, outcome) }
+            catch { /* Metrics must never prevent teardown or alter a call. */ }
+        }
         let turn = speechTurn()
         const tools = createHouseholdTools({
             getDevices, currentMessage: () => turn.text, recordTool() {},
-        }).filter(tool => allowedTools.has(tool.name))
+        }).filter(tool => allowedTools.has(tool.name) && (!toolPolicy || toolPolicy.has(tool.name)))
         tools.push(...memoryTools(memory))
         if (inspectCamera) tools.push({
             name: inspectName,
@@ -160,7 +167,7 @@ export function createOmniRealtime({
         })
         // A guessed entity ID bypasses room/name matching in the text agent.
         const control = tools.find(tool => tool.name === 'control_home_device')
-        delete control.parameters.properties.entityId
+        if (control) delete control.parameters.properties.entityId
         let upstream
         let style
         let ready = false
@@ -175,7 +182,7 @@ export function createOmniRealtime({
         const handledCalls = new Set()
         let lastFrame = Date.now()
         let credit = 80
-        const startup = setTimeout(() => close('百炼连接超时，请重新通话。'), 15000)
+        const startup = setTimeout(() => close('百炼连接超时，请重新通话。', 1000, 'timeout'), 15000)
         const lifetime = setTimeout(() => close('本次通话已满 30 分钟。'), callLimit)
         const expiry = setTimeout(() => close('登录已过期，请重新连接。', 4001), Math.max(0, expiresAt - Date.now()))
         const heartbeat = setInterval(() => {
@@ -185,7 +192,7 @@ export function createOmniRealtime({
         }, 15000)
         client.on('pong', () => { lastFrame = Date.now() })
 
-        function close(message, code = 1000) {
+        function close(message, code = 1000, outcome = 'error') {
             if (closed) return
             closed = true
             clearTimeout(startup)
@@ -194,6 +201,8 @@ export function createOmniRealtime({
             clearInterval(heartbeat)
             turn.abort()
             stopVision()
+            if (!ready && providerStart !== undefined) timing('omni_provider', providerStart, outcome)
+            timing('omni_duration', startedAt, ready ? 'ok' : outcome)
             if (upstream && upstream.readyState < WebSocket.CLOSING) upstream.close()
             if (client.readyState === WebSocket.OPEN) {
                 if (message && code !== 4001) client.send(JSON.stringify({ type: 'error', message }))
@@ -440,7 +449,9 @@ export function createOmniRealtime({
                 case 'session.created':
                     return send(upstream, { type: 'session.update', session: sessionSettings(voice, tools, memory, style) })
                 case 'session.updated':
+                    if (ready) return
                     clearTimeout(startup)
+                    timing('omni_provider', providerStart)
                     automaticInterrupt = event.session?.turn_detection?.interrupt_response !== false
                     ready = true
                     return send(client, { type: 'ready' })
@@ -542,6 +553,7 @@ export function createOmniRealtime({
         try {
             // Freeze only presentation at dial time. Memory permissions stay live.
             style = personaPrompt(getPersona(), 'voice')
+            providerStart = performance.now()
             upstream = openOmniSocket(connect, connection)
             upstream.on('message', data => {
                 try { receive(JSON.parse(data.toString())) }
@@ -554,5 +566,7 @@ export function createOmniRealtime({
         }
         return close
     }
-    return { configured, model, defaultVoice, start }
+    // No production provider has passed idle billing and continuity checks.
+    // The offline recovery trial is intentionally unreachable from this bridge.
+    return { configured, model, defaultVoice, start, ...recoveryPolicy(env) }
 }

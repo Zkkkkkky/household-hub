@@ -543,6 +543,7 @@ export function classifyControlTargets(snapshot, { room, device, entityId, domai
             if (entity.domain === 'vacuum' && !entity.controls?.some((control) =>
                 control.action === cleanAction || (control.action === 'resume' && cleanAction === 'start'))) continue
             matched.push({
+                deviceId: item.id,
                 deviceName: shortText(item.name),
                 room: shortText(entity.room || item.room),
                 entityId: entity.id,
@@ -882,6 +883,7 @@ export function createHouseholdTools(runtime) {
                 let sanitizedActions
                 try {
                     sanitizedActions = check.targets.map((target) => ({
+                        deviceId: target.deviceId,
                         entityId: target.entityId,
                         deviceName: target.deviceName,
                         room: target.room,
@@ -1016,6 +1018,13 @@ export function createHouseholdTools(runtime) {
                 if (matches.length > 1) return jsonToolResult({ status: 'ambiguous', candidates: matches.slice(0, 8).map((i) => ({ id: i.id, name: i.name })) })
                 const [target] = matches
                 if (typeof runtime.callService !== 'function') return jsonToolResult({ status: 'unsupported' })
+                // A model may request the same trigger again after a lost reply.
+                // A new user turn gets a new runtime, even for identical text.
+                const triggers = runtime.state.triggers ??= new Set()
+                if (triggers.has(target.id)) return jsonToolResult({
+                    status: 'requires_confirmation', message: '本轮已尝试执行，请先核对结果，再单独确认是否重新执行。',
+                })
+                triggers.add(target.id)
                 try {
                     await runtime.callService({ domain: target.domain, service: 'turn_on', entityId: target.id, data: {} }, { signal })
                     runtime.recordAudit?.({

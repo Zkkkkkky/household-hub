@@ -1,0 +1,76 @@
+#direct-devices {
+    display: grid;
+    gap: 10px;
+    margin-top: 18px;
+    overflow-wrap: anywhere;
+    color: var(--ink);
+}
+#direct-devices article {
+    min-width: 0;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+}
+#direct-devices :is(h2, h3) {
+    margin: 0;
+    font-size: 1rem;
+    line-height: 1.45;
+}
+#direct-devices h3 { flex: 1 1 150px; }
+#direct-devices p {
+    margin: 6px 0 0;
+    font-size: .875rem;
+    color: var(--muted);
+    line-height: 1.55;
+}
+#direct-devices select {
+    min-width: 0;
+    padding: 0 10px;
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 1rem;
+}
+:is(#direct-devices, #device-catalog) .catalog-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+:is(#direct-devices, #device-catalog) .catalog-actions:not(:first-child):not(:empty) { margin-top: 10px; }
+:is(#direct-devices, #device-catalog) :is(button, select) { min-height: 44px; }
+#device-catalog details { border-bottom: 1px solid var(--line); }
+#device-catalog summary { padding: 13px 0; line-height: 1.5; }
+#device-catalog p { margin: 4px 0; }
+#device-catalog .pilot {
+    padding: 12px;
+    margin-bottom: 12px;
+    scroll-margin-top: 80px;
+    font-size: .875rem;
+    background: var(--canvas);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+}
+#device-catalog .pilot label {
+    display: flex;
+    align-items: start;
+    gap: 9px;
+    padding: 10px 0;
+    line-height: 1.6;
+    cursor: pointer;
+}
+#device-catalog .pilot input {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    margin: 2px 0 0;
+    accent-color: var(--accent);
+}
+@media (max-width: 450px) {
+    #direct-devices article { padding: 12px; }
+    #direct-devices .catalog-actions:last-child > * { flex: 1 1 auto; }
+    #device-catalog .catalog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #device-catalog .catalog-actions button:only-child { grid-column: 1 / -1; }
+}

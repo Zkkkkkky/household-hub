@@ -134,6 +134,35 @@ test('Omni authenticates on the server, waits for session.updated and exposes on
     assert.doesNotMatch(JSON.stringify(update), /offline-key/)
 })
 
+test('real bridge closes immediately on disconnect, bills no artificial hold, records only anonymous durations', t => {
+    const timings = []
+    const upstream = new Socket()
+    const client = new Socket()
+    const finish = t.mock.fn()
+    const omni = createOmniRealtime({
+        env: { ...env, HOUSEHOLD_OMNI_HOLD_SECONDS: '60' }, connect: () => upstream,
+    })
+    assert.equal(omni.holdRequested, true)
+    assert.equal(omni.holdSeconds, 0)
+    const stop = omni.start(client, {
+        getDevices: async () => snapshot, expiresAt: Date.now() + 60_000, onClose() {},
+        memory: { finish }, recordTiming: (...args) => timings.push(args),
+    })
+    t.after(stop)
+    upstream.receive('session.created')
+    upstream.receive('session.updated')
+    upstream.receive('session.updated')
+    client.close()
+    stop()
+    assert.equal(upstream.readyState, WebSocket.CLOSED)
+    assert.equal(finish.mock.callCount(), 1)
+    assert.deepEqual(timings.map(([name]) => name), ['omni_provider', 'omni_duration'])
+    for (const [, duration, outcome] of timings) {
+        assert.ok(Number.isFinite(duration) && duration >= 0)
+        assert.equal(outcome, 'ok')
+    }
+})
+
 test('voice persona is fixed per call, including delayed handshakes, without changing memory or camera permissions', t => {
     let persona = defaultPersona
     const getPersona = t.mock.fn(() => persona)

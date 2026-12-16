@@ -193,4 +193,7 @@ test('control_home_device executes Tier 1 with audit, queues Tier 2 for confirma
     assert.equal(res3.status, 'submitted')
     assert.equal(serviceCalls.at(-1).domain, 'scene')
     assert.equal(serviceCalls.at(-1).entityId, 'scene.goodnight')
+    const duplicate = JSON.parse((await runScene.execute('c4', { name: '晚安模式' })).content[0].text)
+    assert.equal(duplicate.status, 'requires_confirmation')
+    assert.equal(serviceCalls.length, 2)
 })

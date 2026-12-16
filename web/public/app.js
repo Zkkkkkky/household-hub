@@ -25,7 +25,7 @@ const detailCamera = cameraControls('camera')
 const robotVideo = createRobotVideo(byId, () => {
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
-}, refreshAfterControl)
+}, refreshAfterControl, () => state.session?.sessionStamp)
 const thread = byId('thread')
 const agentWelcome = byId('agent-welcome')
 const agentNotice = byId('agent-notice')
@@ -89,9 +89,24 @@ const state = {
     room: '',
     generation: 0,
 }
+let remoteAccess
+// A running dashboard can still serve new files before its route table is
+// restarted. Only request the remote assets when the backend offers them.
+async function loadRemoteAccess() {
+    const { createRemoteAccess } = await import('./remote.js')
+    const stylesheet = document.createElement('link')
+    stylesheet.rel = 'stylesheet'
+    stylesheet.href = '/remote.css'
+    document.head.append(stylesheet)
+    remoteAccess = createRemoteAccess({
+        byId, jsonRequest, signOut: disconnect,
+        sessionStamp: () => !state.signingOut && state.session?.sessionStamp,
+        onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
+    })
+}
 const persona = createPersona({
     byId, jsonRequest,
-    sessionStamp: () => !state.signingOut && state.session?.sessionStamp,
+    sessionStamp: () => !state.session?.remote && !state.signingOut && state.session?.sessionStamp,
     onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
     onSaved(profile) {
         state.session.persona = profile
@@ -101,6 +116,22 @@ const persona = createPersona({
 let cameraFeed = null
 let homeCameraAutoplay = true
 let eventSource = null
+let trustedAccess, systemPanel, attachDeviceEvents, catalog
+let deviceGeneration = 0
+let initialReading = true
+let resuming = false
+let missedDeviceEvent
+const resumeCheck = byId('resume-check')
+const pagePositions = new Map()
+function recordTiming(...args) { systemPanel?.recordTiming(...args) }
+
+function liveDevices() {
+    return Boolean(attachDeviceEvents && eventSource?.readyState === 1 && state.snapshot?.sourceStatus === 'live')
+}
+
+function operationId() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+}
 let patrolEvents = []
 let pluginRecords = []
 let pendingActions = []
@@ -206,6 +237,11 @@ function showNotice(node, message) {
 
 async function request(path, options) {
     try {
+        if (state.session?.dashboardVersion === 3 && state.session.sessionStamp && path !== '/api/session') {
+            const headers = new Headers(options?.headers)
+            headers.set('X-Dashboard-Session', state.session.sessionStamp)
+            options = { ...options, headers }
+        }
         return await fetch(path, { credentials: 'same-origin', ...options })
     } catch {
         throw new Error('无法连接家庭管家，请稍后重试。')
@@ -290,15 +326,18 @@ function renderComposer(canChat) {
 
 function renderSession() {
     const authenticated = Boolean(state.session?.authenticated)
+    remoteAccess?.render(state.session, state.sessionError)
     connectionLabel.classList.toggle('connected', authenticated)
     if (!authenticated && state.sessionError) {
         connectionLabel.textContent = state.sessionError
+    } else if (state.session?.remote) {
+        connectionLabel.textContent = '远程访问'
     } else if (state.session) {
-        connectionLabel.replaceChildren(element('span', null, 'Home Assistant'), authenticated ? '已连接' : '未连接')
+        connectionLabel.textContent = authenticated ? '管家已登录' : '管家未登录'
     } else {
         connectionLabel.textContent = '正在检查连接'
     }
-    signIn.hidden = authenticated || !state.session
+    signIn.hidden = authenticated || !state.session || state.session.remote
     signOut.hidden = !authenticated
     signOut.disabled = state.signingOut
     byId('chat-sign-out').hidden = !authenticated
@@ -312,6 +351,9 @@ function renderSession() {
 
     const configured = state.session?.agentConfigured
     const canInspect = authenticated && !state.signingOut && state.session.visionConfigured
+    byId('voice-mic').hidden = state.session?.remote && !state.session.voiceConfigured
+    byId('vision-notice').hidden = state.session?.remote && !canInspect
+    byId('sharing-notice').hidden = byId('call-notice').hidden = state.session?.remote && !state.session.omniConfigured
     vision.render({
         sessionStamp: canInspect && state.session.sessionStamp,
         devices: state.snapshot?.devices, omni,
@@ -324,7 +366,7 @@ function renderSession() {
             notice = state.sessionError || '连接 Home Assistant 后可查询家里的设备。'
         } else if (!configured) {
             agentStatus = '模型未配置'
-            notice = '在本机服务配置 Agent 模型后即可对话。配置方法见项目 README。'
+            notice = state.session.remote ? '远程文字对话暂不可用。' : '在本机服务配置 Agent 模型后即可对话。配置方法见项目 README。'
         } else {
             agentStatus = state.session.agentModel || 'Agent 已就绪'
         }
@@ -345,12 +387,15 @@ function renderSession() {
     omni?.render({
         enabled: authenticated && !state.signingOut && !state.sending && !voice.busy,
         configured: state.session?.omniConfigured,
+        remote: state.session?.remote,
         voiceMemory: state.session?.voiceMemory,
         sessionStamp: state.session?.sessionStamp,
     })
     const canChooseMode = authenticated && configured && !state.signingOut && !omni?.active
     thinkingMode.disabled = !canChooseMode
     renderComposer(canChooseMode || (canInspect && !omni?.active))
+    byId('system-open').hidden = !authenticated || !systemPanel || state.session.remote
+    trustedAccess?.render()
 }
 
 function emptyDevices(title, message) {
@@ -512,7 +557,7 @@ function renderRoomFilters(devices) {
     }
 }
 
-function renderDevices() {
+function renderDevices(previous) {
     const all = state.snapshot?.devices ?? []
     const hasSnapshot = Boolean(state.snapshot)
     const rooms = new Set(all.map((device) => device.room?.trim()).filter(Boolean))
@@ -520,8 +565,10 @@ function renderDevices() {
     byId('device-count').textContent = hasSnapshot ? all.length : '—'
     byId('room-count').textContent = hasSnapshot ? rooms.size : '—'
     byId('available-count').textContent = hasSnapshot ? all.filter((device) => device.entities.some(isAvailable)).length : '—'
-    const updated = formatTime(state.snapshot?.updatedAt)
-    showNotice(snapshotTime, updated ? `${state.deviceError ? '上次成功读取' : '最近读取'} ${updated}` : '')
+    const updated = formatTime(state.snapshot?.syncedAt ?? state.snapshot?.updatedAt)
+    const source = liveDevices() ? '实时更新' : state.snapshot?.sourceStatus === 'disconnected' ? '等待重连' :
+        state.snapshot?.sourceStatus === 'degraded' ? '订阅降级 · 定时刷新' : '最近同步'
+    showNotice(snapshotTime, updated ? source + ' ' + updated : '')
     showNotice(deviceError, state.deviceError)
     renderRoomFilters(all)
     deviceGroups.setAttribute('aria-busy', String(state.refreshing && !hasSnapshot))
@@ -533,6 +580,7 @@ function renderDevices() {
         return emptyDevices('还未连接设备', '连接 Home Assistant 后，即可查看各房间的设备和实时画面。')
     }
     if (!hasSnapshot) {
+        if (state.deviceError && state.session.catalog) return emptyDevices('暂时无法读取 HA 设备', '可以使用上方的刷新按钮重试 HA 连接。')
         return emptyDevices(state.deviceError ? '暂时无法读取设备' : '正在读取设备', state.deviceError ? '可以使用上方的刷新按钮重试。' : '')
     }
     if (!all.length) {
@@ -549,6 +597,22 @@ function renderDevices() {
     }
     if (!groups.size) return emptyDevices('没有匹配的设备', '可以更换搜索词或选择其他房间。')
 
+    // Preserve keyboard focus and scroll position when an update only
+    // changes values. Rebuild the groups when devices or filters move.
+    if (previous && previous.length === all.length && !query && previous.every((item, index) =>
+        item.id === all[index].id && roomOf(item) === roomOf(all[index]))) {
+        for (let index = 0; index < all.length; index++) {
+            const device = all[index]
+            if (device === previous[index] || (state.room && state.room !== roomOf(device))) continue
+            const card = byId('card-name-' + device.id)?.closest('.device-card')
+            if (!card) return renderDevices()
+            const focused = card === document.activeElement
+            const next = createCard(device)
+            card.replaceWith(next)
+            if (focused) next.focus({ preventScroll: true })
+        }
+        return
+    }
     const fragment = document.createDocumentFragment()
     for (const [room, devices] of groups) {
         const section = element('section', 'room-group')
@@ -583,11 +647,33 @@ function setCameraState(view, status, button, message = '') {
     showNotice(view.status, message)
 }
 
-function stopCamera(view, message = '') {
+function cameraTiming(name) {
+    const start = Date.now()
+    let finished = false
+    let last = start
+    return {
+        name,
+        stage(phase) {
+            if (finished) return
+            const now = Date.now()
+            recordTiming(phase, now - last)
+            last = now
+        },
+        finish(outcome = 'ok') {
+            if (finished) return
+            finished = true
+            const elapsed = Date.now() - start
+            recordTiming(this.name, elapsed, elapsed >= 15_000 ? 'timeout' : outcome)
+        },
+    }
+}
+
+function stopCamera(view, message = '', fallback = false) {
     if (!view) return
     if (cameraFeed?.view === view) {
         const feed = cameraFeed
         cameraFeed = null
+        if (!fallback) feed.timing.finish(message.includes('超时') ? 'timeout' : 'error')
         window.clearTimeout(feed.timeout)
         if (feed.canvas) {
             feed.controller.abort()
@@ -627,7 +713,7 @@ function cameraLoadError(data) {
     return cameraNetworkError
 }
 
-function mountCameraPlayer(view, deadline = Date.now() + 36_000) {
+function mountCameraPlayer(view, deadline = Date.now() + 36_000, timing = cameraTiming('camera_hls_first')) {
     const video = element('video')
     video.controls = true
     video.playsInline = true
@@ -635,12 +721,14 @@ function mountCameraPlayer(view, deadline = Date.now() + 36_000) {
     video.defaultMuted = true
     video.muted = true
     video.setAttribute('aria-label', '摄像头实时画面')
-    const feed = { view, video, deadline, hls: null, timeout: null, needsTap: false }
+    const feed = { view, video, deadline, hls: null, timeout: null, needsTap: false, timing }
     video.addEventListener('canplay', () => {
         if (cameraFeed === feed && video.paused) startVideo(feed)
     }, { once: true })
     video.addEventListener('playing', () => {
         if (cameraFeed !== feed) return
+        if (feed.hasSegment) timing.stage('camera_hls_decode')
+        timing.finish()
         window.clearTimeout(feed.timeout)
         feed.deadline = undefined
         feed.needsTap = false
@@ -665,14 +753,16 @@ function mountCameraPlayer(view, deadline = Date.now() + 36_000) {
 }
 
 async function playCompatibleCamera(view, entityId) {
+    const timing = cameraTiming('camera_mjpeg_first')
     const canvas = element('canvas')
     const context = canvas.getContext('2d')
     if (!context || typeof createImageBitmap !== 'function') {
+        timing.finish('error')
         stopCamera(view, '当前浏览器不支持兼容播放，请切换原画或更新浏览器。')
         return
     }
     canvas.setAttribute('aria-label', '摄像头实时画面（兼容模式，无声音）')
-    const feed = { view, canvas, controller: new AbortController(), timeout: null }
+    const feed = { view, canvas, controller: new AbortController(), timeout: null, timing }
     function watchFrames(first) {
         window.clearTimeout(feed.timeout)
         feed.timeout = window.setTimeout(() => {
@@ -693,6 +783,7 @@ async function playCompatibleCamera(view, entityId) {
             stopCamera(view, cameraLoadError({ response: { code: response.status } }))
             return
         }
+        if (response.headers.get('X-Household-Reused') === '1') timing.name = 'camera_mjpeg_warm'
         if (!response.body || !/^multipart\/x-mixed-replace;\s*boundary="?frame"?$/i.test(response.headers.get('content-type'))) {
             stopCamera(view, '未收到兼容视频流，请刷新页面。')
             return
@@ -707,6 +798,7 @@ async function playCompatibleCamera(view, entityId) {
                     canvas.height = frame.height
                 }
                 context.drawImage(frame, 0, 0)
+                timing.finish()
                 if (view.live.hidden) setCameraState(view, 'playing', '停止')
                 watchFrames(false)
             } finally {
@@ -736,8 +828,8 @@ async function playCamera(view) {
         // A fresh element keeps late MSE events out of native playback. Both
         // attempts use the same selected source and share the startup deadline.
         if (feed.hls) {
-            stopCamera(view)
-            mountCameraPlayer(view, feed.deadline).video.src = source
+            stopCamera(view, '', true)
+            mountCameraPlayer(view, feed.deadline, feed.timing).video.src = source
         } else {
             feed.video.src = source
         }
@@ -758,6 +850,20 @@ async function playCamera(view) {
         })
         feed.hls = hls
         let recovered = false
+        // Native HLS exposes only the final playback milestone. Do not invent
+        // playlist or segment timing when the browser hides those requests.
+        if (Hls.Events.MANIFEST_LOADED && Hls.Events.FRAG_LOADED) {
+            hls.once(Hls.Events.MANIFEST_LOADED, () => {
+                if (cameraFeed === feed) feed.timing.stage('camera_hls_playlist')
+            })
+            const segmentLoaded = (_event, data) => {
+                if (cameraFeed !== feed || data.frag?.sn === 'initSegment' || data.frag?.type !== 'main') return
+                feed.hasSegment = true
+                feed.timing.stage('camera_hls_segment')
+                hls.off(Hls.Events.FRAG_LOADED, segmentLoaded)
+            }
+            hls.on(Hls.Events.FRAG_LOADED, segmentLoaded)
+        }
         hls.on(Hls.Events.ERROR, (_event, data) => {
             if (cameraFeed !== feed || !data.fatal) return
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) return stopCamera(view, cameraLoadError(data))
@@ -828,7 +934,7 @@ function renderCameraView(view, device) {
 }
 
 function autoplayHomeCamera() {
-    if (!homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || cameraFeed || robotVideo.active ||
+    if (resuming || state.session?.remote || !homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || cameraFeed || robotVideo.active ||
         !homeCamera.profiles.value || workspace.dataset.page !== 'devices') return
     homeCameraAutoplay = false
     void playCamera(homeCamera)
@@ -869,7 +975,7 @@ function controlResult(result) {
 
 function refreshAfterControl() {
     if (state.refreshing) state.refreshQueued = true
-    else void loadDevices()
+    else void loadDevices(true)
 }
 
 function syncControlStatus() {
@@ -879,7 +985,7 @@ function syncControlStatus() {
             item.actions?.length === 1 && item.actions[0].entityId === id &&
             (!item.actions[0].deviceId || item.actions[0].deviceId === state.detailId))
         const busy = submittingEntities.has(id)
-        group.querySelector('fieldset').disabled = busy || pending.length > 0
+        group.querySelector('fieldset').disabled = busy || pending.length > 0 || state.snapshot?.sourceStatus === 'disconnected'
         const status = group.querySelector('.control-status')
         const feedback = controlFeedback.get(id)
         status.classList.toggle('notice-error', Boolean(feedback?.error))
@@ -890,7 +996,8 @@ function syncControlStatus() {
 }
 
 async function submitControl(entityId, control, value, draftKey) {
-    if (submittingEntities.has(entityId) || !state.session?.authenticated || state.signingOut) return
+    if (submittingEntities.has(entityId) || !state.session?.authenticated || state.signingOut ||
+        !state.snapshot || state.snapshot.sourceStatus === 'disconnected') return
     const generation = state.generation
     const params = control.field ? { [control.field]: value } : {}
     submittingEntities.add(entityId)
@@ -900,10 +1007,15 @@ async function submitControl(entityId, control, value, draftKey) {
         const data = await jsonRequest('/api/devices/control', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ deviceId: state.detailId, entityId, action: control.action, params }),
+            body: JSON.stringify({
+                deviceId: state.detailId, entityId, action: control.action, params,
+                sessionStamp: state.session.sessionStamp,
+                operationId: state.session.dashboardVersion === 3 ? operationId() : undefined,
+            }),
         })
         if (generation !== state.generation) return
         controlDrafts.delete(draftKey)
+        if (data?.status === 'pending_confirmation' && data.replayed) void refreshPendingActions()
         if (data?.status === 'pending_confirmation' && data.action?.id) {
             pendingActions = [data.action, ...pendingActions.filter((item) => item.id !== data.action.id)]
             renderPendingActions()
@@ -1094,12 +1206,18 @@ function openDetails(device) {
 }
 
 function clearConnection(error = '') {
+    catalog?.clear()
+    deviceGeneration++
+    pagePositions.clear()
+    systemPanel?.close()
+    resumeCheck.close()
+    missedDeviceEvent = null
     omni?.stop()
     callMessages.clear()
     voice.stop()
     byId('voice-auto').setAttribute('aria-pressed', 'false')
     state.generation += 1
-    state.session = { authenticated: false, agentConfigured: state.session?.agentConfigured }
+    state.session = { authenticated: false, remote: state.session?.remote, agentConfigured: state.session?.agentConfigured }
     state.sessionError = error
     state.snapshot = null
     state.deviceError = ''
@@ -1140,39 +1258,86 @@ function clearConnection(error = '') {
     renderDevices()
 }
 
-async function loadDevices() {
-    if (!state.session?.authenticated || state.refreshing || state.signingOut) return
+function resetDeviceView(message) {
+    deviceGeneration++
+    state.snapshot = null
+    state.deviceError = message
+    controlFeedback.clear()
+    controlDrafts.clear()
+    pendingActions = []
+    renderPendingActions()
+    robotVideo.render(null)
+    stopCamera(cameraFeed?.view)
+    if (detailDialog.open) detailDialog.close()
+    renderHomeCamera([])
+    renderSession()
+    renderDevices()
+}
+
+function renderDeviceSnapshot(snapshot) {
+    const before = state.snapshot
+    if (before && before.epoch === snapshot.epoch && before.revision > snapshot.revision) return
+    state.deviceError = ''
+    state.snapshot = snapshot
+    if (before?.sourceStatus !== snapshot.sourceStatus && detailDialog.open) syncControlStatus()
+    if (before?.devices !== snapshot.devices) {
+        renderHomeCamera(snapshot.devices)
+        if (detailDialog.open) {
+            const device = snapshot.devices.find(item => item.id === state.detailId)
+            const previous = before?.devices.find(item => item.id === state.detailId)
+            const removed = previous?.entities.some(old => !device?.entities.some(item => item.id === old.id))
+            if (!device || removed) detailDialog.close()
+            else if (!detailEntities.contains(document.activeElement)) renderDetails(device)
+        }
+        renderSession()
+    }
+    renderDevices(before?.devices)
+}
+
+async function loadDevices(force = false) {
+    if (!state.session?.authenticated || state.refreshing || state.signingOut || byId('dashboard').hidden) return
     const generation = state.generation
+    const version = deviceGeneration
     state.refreshing = true
     state.deviceError = ''
     renderSession()
     if (!state.snapshot) renderDevices()
     try {
-        const snapshot = await jsonRequest('/api/devices')
-        if (generation !== state.generation) return
+        const snapshot = await jsonRequest(force === true ? '/api/devices?refresh=1' : '/api/devices')
+        if (generation !== state.generation || version !== deviceGeneration) return
         if (!snapshot || !Array.isArray(snapshot.devices)) throw new Error('服务返回的设备数据无法识别。')
-        state.snapshot = snapshot
-        renderHomeCamera(snapshot.devices)
-        if (detailDialog.open) {
-            const device = state.snapshot.devices.find((item) => item.id === state.detailId)
-            if (device) renderDetails(device)
-            else detailDialog.close()
-        }
-    } catch (error) {
-        if (generation !== state.generation) return
-        if (error.status === 401) {
-            clearConnection('授权已失效，请重新连接。')
+        if (state.session.dashboardVersion === 3 && snapshot.sessionStamp !== state.session.sessionStamp) {
+            resetDeviceView('登录已变化，请重新验证。')
+            await verifySession()
             return
         }
-        state.deviceError = error.message
-        showNotice(byId('detail-error'), state.deviceError)
+        renderDeviceSnapshot(snapshot)
+        if (initialReading) {
+            initialReading = false
+            const elapsed = performance.now()
+            recordTiming('first_devices', elapsed, elapsed >= 5000 ? 'timeout' : 'ok')
+        }
+    } catch (error) {
+        if (generation !== state.generation || version !== deviceGeneration) return
+        if (error.status === 401) return clearConnection('授权已失效，请重新连接。')
+        if (initialReading) {
+            initialReading = false
+            recordTiming('first_devices', performance.now(), error.status === 504 ? 'timeout' : 'error')
+        }
+        resetDeviceView(error.message)
+        if (error.status === 424) void verifySession()
     } finally {
         if (generation === state.generation) {
             state.refreshing = false
             renderSession()
-            renderDevices()
+            deviceGroups.setAttribute('aria-busy', 'false')
+            const missed = missedDeviceEvent
+            missedDeviceEvent = null
             if (state.refreshQueued) {
                 state.refreshQueued = false
+                void loadDevices(true)
+            } else if (missed && (!state.snapshot || missed.epoch !== state.snapshot.epoch ||
+                missed.revision > state.snapshot.revision)) {
                 void loadDevices()
             }
         }
@@ -1261,7 +1426,7 @@ function completeMessage(item, { answer, tools, cameraLabel, humidityReport, mem
         }
         return
     }
-    if (Array.isArray(tools) && tools.length) {
+    if (!state.session?.remote && Array.isArray(tools) && tools.length) {
         const labels = tools.map((tool) => ({
             list_home_overview: '全屋总览',
             read_home_device: '设备状态',
@@ -1431,7 +1596,10 @@ async function decideAction(item, decision) {
         const data = await jsonRequest('/api/actions/decision', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: item.id, decision }),
+            body: JSON.stringify({
+                id: item.id, decision,
+                sessionStamp: state.session.sessionStamp,
+            }),
         })
         if (generation !== state.generation) return
         if (!data?.action) throw new Error('暂未取得操作结果，请刷新核对。')
@@ -1541,6 +1709,11 @@ function renderSchedules() {
             })
             actions.append(btn)
         }
+        if (item.rebindRequired) {
+            addBtn('管理员删除旧任务', 'delete')
+            card.append(head, element('p', 'resident-item-body', item.lastError), actions)
+            return card
+        }
         addBtn(item.enabled ? '暂停' : '启用', item.enabled ? 'disable' : 'enable')
         addBtn('立即执行', 'run_now')
         addBtn('删除', 'delete')
@@ -1555,7 +1728,7 @@ function renderSchedules() {
 }
 
 async function refreshProactive() {
-    if (!state.session?.authenticated || state.signingOut || document.hidden) return
+    if (!state.session?.authenticated || state.session.remote || state.signingOut || document.hidden) return
     if (!proactive) {
         try {
             const { createProactive } = await import('./proactive.js')
@@ -1580,7 +1753,7 @@ function setVoiceMemory(enabled) {
 }
 
 async function showMemory() {
-    if (memoryPanel.hidden) return
+    if (memoryPanel.hidden || state.session?.remote) return
     if (!memoryCenter) {
         try {
             const { createMemoryCenter } = await import('./memory.js')
@@ -1602,7 +1775,7 @@ async function showMemory() {
 }
 
 async function showCapabilities() {
-    if (capabilityPanel.hidden) return
+    if (capabilityPanel.hidden || state.session?.remote) return
     if (!capabilities) {
         try {
             const { createCapabilities } = await import('./capabilities.js')
@@ -1681,14 +1854,15 @@ async function loadResidentState() {
     if (!state.session?.authenticated) return
     const generation = state.generation
     const revision = historyRevision
+    const local = path => state.session.remote ? null : jsonRequest(path).catch(() => null)
     try {
         const [historyData, patrolData, pluginData, pendingData, scheduleData, skillData] = await Promise.all([
             jsonRequest('/api/chat/history').catch(() => null),
-            jsonRequest('/api/patrol').catch(() => null),
-            jsonRequest('/api/plugins').catch(() => null),
+            local('/api/patrol'),
+            local('/api/plugins'),
             jsonRequest('/api/actions/pending').catch(() => null),
-            jsonRequest('/api/schedules').catch(() => null),
-            jsonRequest('/api/skills').catch(() => null),
+            local('/api/schedules'),
+            local('/api/skills'),
         ])
         if (generation !== state.generation) return
         if (revision === historyRevision) renderHistory(historyData)
@@ -1715,7 +1889,16 @@ async function loadResidentState() {
         }
         closeEventStream()
         if (typeof EventSource === 'function') {
-            eventSource = new EventSource('/api/events')
+            const stream = eventSource = new EventSource('/api/events')
+            attachDeviceEvents?.(stream, {
+                current: () => stream === eventSource && generation === state.generation && !state.signingOut,
+                stamp: state.session.sessionStamp, read: () => state.snapshot,
+                render: renderDeviceSnapshot, reset: resetDeviceView, verify: verifySession,
+                reload: expected => {
+                    if (state.refreshing) missedDeviceEvent = expected || {}
+                    else void loadDevices()
+                },
+            })
             const handleAlertEvent = (event, showToast) => {
                 try {
                     const record = JSON.parse(event.data)
@@ -1726,8 +1909,6 @@ async function loadResidentState() {
                     // Ignore malformed SSE payload
                 }
             }
-            eventSource.addEventListener('patrol', (event) => handleAlertEvent(event, false))
-            eventSource.addEventListener('reminder', (event) => handleAlertEvent(event, true))
             eventSource.addEventListener('pending_action', async (event) => {
                 try {
                     const record = JSON.parse(event.data)
@@ -1739,6 +1920,12 @@ async function loadResidentState() {
                 }
                 await refreshPendingActions()
             })
+            if (state.session.remote) {
+                if (!attachDeviceEvents) eventSource.addEventListener('error', verifySession)
+                return
+            }
+            eventSource.addEventListener('patrol', (event) => handleAlertEvent(event, false))
+            eventSource.addEventListener('reminder', (event) => handleAlertEvent(event, true))
             eventSource.addEventListener('schedule_updated', async () => {
                 const latest = await jsonRequest('/api/schedules').catch(() => null)
                 if (Array.isArray(latest?.schedules)) {
@@ -1808,14 +1995,14 @@ async function sendMessage() {
             completeMessage(pending, reply)
             voice.addReply(pending, reply.answer, true)
         })
-        if (Array.isArray(reply.tools) && reply.tools.includes('propose_plugin')) {
+        if (!state.session.remote && Array.isArray(reply.tools) && reply.tools.includes('propose_plugin')) {
             const latest = await jsonRequest('/api/plugins').catch(() => null)
             if (Array.isArray(latest?.plugins)) {
                 pluginRecords = latest.plugins
                 renderPlugins()
             }
         }
-        if (Array.isArray(reply.tools) && reply.tools.some((t) => ['create_schedule', 'update_schedule', 'delete_schedule'].includes(t))) {
+        if (!state.session.remote && Array.isArray(reply.tools) && reply.tools.some((t) => ['create_schedule', 'update_schedule', 'delete_schedule'].includes(t))) {
             const latest = await jsonRequest('/api/schedules').catch(() => null)
             if (Array.isArray(latest?.schedules)) {
                 scheduleRecords = latest.schedules
@@ -1855,11 +2042,13 @@ async function verifySession() {
         const current = await jsonRequest('/api/session')
         if (stamp !== state.session?.sessionStamp) return
         if (stamp === current?.sessionStamp) {
+            state.session.trusted = current.trusted
+            trustedAccess?.render()
             if (previous === state.session.persona) {
                 state.session.persona = current.persona
                 persona.render(current.persona)
             }
-            return
+            return true
         }
         clearConnection('登录状态已变化，请重新连接。')
         if (current?.authenticated) location.reload()
@@ -1876,16 +2065,46 @@ async function start() {
     try {
         state.session = await jsonRequest('/api/session')
         if (!state.session) throw new Error('服务返回的连接状态无法识别。')
+        if (state.session.remote || state.session.remoteSetup) await loadRemoteAccess()
         accountEvents?.postMessage('check')
     } catch (error) {
+        state.session = null
         state.sessionError = error.message
     }
+    if (state.session?.trusted && !state.session.remote) {
+        try {
+            const { createTrustedAccess } = await import('./trusted.js')
+            trustedAccess = createTrustedAccess({ byId, jsonRequest, session: () => state.session })
+            if (params.get('auth') === 'trusted') void trustedAccess.open()
+            if (params.get('auth') === 'trusted-failed') void trustedAccess.open('绑定未完成，请核对两次授权使用同一 HA 账号。')
+        } catch {
+            showNotice(agentNotice, '可信设备入口暂不可用，可继续使用原登录。')
+        }
+    }
+    if (state.session?.dashboardVersion === 3) {
+        const modules = await Promise.allSettled([import('./device-view.js'), !state.session.remote && import('./system.js'),
+            state.session.catalog && !state.session.remote && import('./catalog.js')])
+        attachDeviceEvents = modules[0].value?.attachDeviceEvents
+        const createSystem = modules[1].value?.createSystem
+        const createCatalog = modules[2].value?.createCatalog
+        if (createCatalog) catalog = createCatalog({ byId, jsonRequest, session: () => !state.signingOut && state.session })
+        if (createSystem) systemPanel = createSystem({ byId, jsonRequest, session: () => state.session, catalog })
+        if (!state.session.remote && window.isSecureContext && 'serviceWorker' in navigator) {
+            void navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' }).catch(() => {})
+        }
+    }
+    if (state.session?.remote) markNavigation()
     renderSession()
+    if (byId('dashboard').hidden) return
+    if (params.get('auth') === 'remote') remoteAccess?.open()
+    if (params.get('auth') === 'remote-failed') remoteAccess?.open('授权未完成，请使用当前家庭成员的账号重试。')
     renderDevices()
     persona.render(state.session?.persona)
     void showCapabilities()
     void showMemory()
     void refreshProactive()
+    if (!document.hidden) void catalog?.load()
+    const loading = Promise.all([!workbench.hidden && loadDevices(), loadResidentState()])
     if (state.session?.authenticated && 'omniConfigured' in state.session) {
         try {
             const { createOmni } = await import('./omni.js')
@@ -1898,7 +2117,7 @@ async function start() {
                 })
             }
             omni = createOmni({
-                byId, picker, jsonRequest,
+                byId, picker, jsonRequest, recordTiming, legacy: state.session.dashboardVersion !== 3,
                 beforeStart() {
                     voice.stop()
                     callMessages.clear()
@@ -1913,7 +2132,7 @@ async function start() {
             showNotice(agentNotice, '实时通话组件加载失败，请刷新页面。')
         }
     }
-    await Promise.all([!workbench.hidden && loadDevices(), loadResidentState()])
+    await loading
 }
 
 async function disconnect() {
@@ -1943,9 +2162,11 @@ async function disconnect() {
 
 function markNavigation() {
     const route = location.hash.slice(1)
-    const page = ['agent', 'capabilities', 'memory'].includes(route) ? route : 'devices'
+    const routes = state.session?.remote ? ['agent'] : ['agent', 'capabilities', 'memory']
+    const page = routes.includes(route) ? route : 'devices'
     const standalone = page === 'capabilities' || page === 'memory'
     const previous = workspace.dataset.page
+    if (previous && previous !== page) pagePositions.set(previous, window.scrollY)
     const leavingStandalone = previous === 'capabilities' || previous === 'memory'
     const singlePanel = singlePanelLayout.matches
     if (singlePanel && snapshotTime.parentElement !== byId('device-overview')) {
@@ -1960,7 +2181,7 @@ function markNavigation() {
     memoryPanel.hidden = page !== 'memory'
     if (standalone || (singlePanel && page !== 'agent')) {
         proactive?.close()
-        omni?.stop()
+        omni?.interrupt()
         voice.stop()
     } else if (previous !== page) {
         void refreshProactive()
@@ -1972,10 +2193,10 @@ function markNavigation() {
         else link.removeAttribute('aria-current')
     }
     if (previous !== page) {
-        closeComposerPanel()
+        if (!omni?.notice || chatDock.dataset.mode !== 'call') closeComposerPanel()
         chatSettings.close()
         vision.cancel()
-        if (singlePanel || standalone || leavingStandalone) window.scrollTo(0, 0)
+        if (singlePanel || standalone || leavingStandalone) window.scrollTo(0, pagePositions.get(page) || 0)
         if (previous === 'memory') memoryCenter?.reset()
         if (page === 'memory' && (state.session || state.sessionError)) void showMemory()
         if (page === 'capabilities' && (state.session || state.sessionError)) void showCapabilities()
@@ -2022,8 +2243,11 @@ roomFilters.addEventListener('click', (event) => {
         roomFilters.scrollLeft = button.offsetLeft - (roomFilters.clientWidth - button.offsetWidth) / 2
     }
 })
-refreshButton.addEventListener('click', loadDevices)
-detailRefresh.addEventListener('click', loadDevices)
+refreshButton.addEventListener('click', () => {
+    void catalog?.load()
+    void loadDevices(true)
+})
+detailRefresh.addEventListener('click', () => loadDevices(true))
 signOut.addEventListener('click', disconnect)
 detailDialog.addEventListener('close', () => {
     stopCamera(detailCamera)
@@ -2046,30 +2270,66 @@ for (const view of [homeCamera, detailCamera]) {
 }
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-        omni?.stop()
+        omni?.interrupt()
         vision.cancel()
         voice.stop()
     }
     if (document.hidden && singlePanelLayout.matches && cameraFeed?.view === homeCamera) {
         homeCameraAutoplay = true
         stopCamera(homeCamera)
-    } else if (!document.hidden) {
-        autoplayHomeCamera()
     }
 })
 window.addEventListener('pagehide', () => {
-    omni?.stop()
+    omni?.interrupt()
     vision.cancel()
     voice.stop()
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
 })
-window.addEventListener('pageshow', (event) => {
-    if (event.persisted) void verifySession().then(autoplayHomeCamera)
+window.addEventListener('pageshow', event => { if (event.persisted) void resumePage() })
+function coverPage() {
+    catalog?.clear()
+    if (!state.session?.authenticated || resumeCheck.open) return
+    byId('resume-status').textContent = '正在核对登录…'
+    byId('resume-retry').hidden = true
+    resumeCheck.showModal()
+}
+resumeCheck.addEventListener('cancel', event => event.preventDefault())
+byId('resume-retry').addEventListener('click', () => void resumePage())
+window.addEventListener('pagehide', coverPage)
+window.addEventListener('offline', () => {
+    catalog?.clear()
+    if (state.snapshot) resetDeviceView('网络已断开，连接恢复后将重新同步。')
 })
+async function resumePage() {
+    if (document.hidden || !state.session?.authenticated || resuming) return
+    resuming = true
+    try {
+        if (!await verifySession()) {
+            if (state.session?.authenticated) {
+                coverPage()
+                byId('resume-status').textContent = '暂时无法核对登录。请检查网络后重试。'
+                byId('resume-retry').hidden = false
+            }
+            return
+        }
+        if (document.hidden) return
+        resumeCheck.close()
+        void catalog?.load()
+        if (!workbench.hidden) await loadDevices()
+        if (!document.hidden && state.session?.authenticated) {
+            resuming = false
+            autoplayHomeCamera()
+            void refreshProactive()
+            void refreshPendingActions()
+        }
+    } finally { resuming = false }
+}
 accountEvents?.addEventListener('message', verifySession)
+window.addEventListener('online', resumePage)
 document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) void verifySession().then(refreshProactive)
+    if (document.hidden) coverPage()
+    else void resumePage()
 })
 for (const prompt of prompts) {
     prompt.addEventListener('click', () => {
@@ -2084,6 +2344,7 @@ function closeComposerPanel() {
     renderSession()
 }
 callOpen.addEventListener('click', () => {
+    omni?.prepare()
     chatDock.dataset.mode = 'call'
     renderSession()
     byId('call-close').focus({ preventScroll: true })
@@ -2123,7 +2384,10 @@ messageInput.addEventListener('keydown', (event) => {
     event.preventDefault()
     void sendMessage()
 })
-window.addEventListener('hashchange', markNavigation)
+window.addEventListener('hashchange', () => {
+    if (location.hash.startsWith('#pair=')) location.reload()
+    else markNavigation()
+})
 singlePanelLayout.addEventListener('change', markNavigation)
 window.setInterval(refreshProactive, 60_000)
 window.setInterval(() => {
@@ -2133,7 +2397,7 @@ window.setInterval(() => {
         if (state.session?.authenticated && !state.signingOut) void capabilities?.load()
     } else if (!memoryPanel.hidden) {
         if (state.session?.authenticated && !state.signingOut && !memoryPanel.contains(document.activeElement)) void memoryCenter?.load()
-    } else if (!detailEntities.contains(document.activeElement)) void loadDevices()
+    } else if (!liveDevices()) void loadDevices()
 }, 30_000)
 markNavigation()
 void start()

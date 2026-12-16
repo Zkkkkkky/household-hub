@@ -113,8 +113,8 @@ async function submit(request, runtime) {
         const actual = await runtime.setHumidity(request.entityId, request.data.humidity)
         return { status: actual === request.data.humidity ? 'updated' : 'submitted', observed: { humidity: actual } }
     }
-    const { observed } = await runtime.callService(request)
-    return { status: matchesReadback(request, observed) ? 'updated' : 'submitted', observed }
+    const { observed, alreadySet } = await runtime.callService(request)
+    return { status: alreadySet ? 'already_set' : matchesReadback(request, observed) ? 'updated' : 'submitted', observed }
 }
 
 export async function executeDeviceControl(snapshot, input, runtime, { approved = false } = {}) {

@@ -7,6 +7,9 @@
     <meta name="theme-color" media="(max-width: 900px)" content="#111918">
     <meta name="theme-color" media="(min-width: 901px)" content="#fafbf9">
     <title>家庭管家</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" type="image/png" href="/icon-192.png">
+    <link rel="apple-touch-icon" href="/icon-192.png">
     <link rel="stylesheet" href="/styles.css">
     <link rel="stylesheet" href="/memory.css">
     <link rel="stylesheet" href="/proactive.css">
@@ -23,7 +26,22 @@
             </g>
         </symbol>
     </svg>
-    <div class="layout">
+    <main id="remote-entry" aria-labelledby="remote-title" hidden>
+        <section>
+            <header>
+                <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 48 48"><use href="#persona-mark"/></svg></span>
+                家庭管家
+            </header>
+            <h1 id="remote-title">远程登录</h1>
+            <p id="remote-instructions"></p>
+            <strong class="remote-code" id="remote-phone-code" role="status" hidden></strong>
+            <p id="remote-error" role="alert" hidden></p>
+            <button type="button" class="button button-primary" id="remote-authenticate">使用通行密钥登录</button>
+            <p id="remote-help">首次使用，请先在家中登录家庭管家，打开「远程访问」绑定通行密钥。</p>
+            <button type="button" id="remote-back" hidden>返回登录</button>
+        </section>
+    </main>
+    <div class="layout" id="dashboard">
         <header class="masthead">
             <div class="masthead-inner">
                 <a class="brand" href="#devices" aria-label="家庭管家首页">
@@ -57,6 +75,7 @@
                 <div class="workspace-actions" id="workspace-actions">
                     <span class="connection-label" id="connection-label" role="status">正在检查连接</span>
                     <a class="button button-primary" id="sign-in" href="/auth/login" hidden>连接 Home Assistant</a>
+                    <button type="button" id="remote-open" aria-haspopup="dialog" aria-controls="remote-dialog" hidden>远程访问</button>
                     <button type="button" class="button button-secondary" id="sign-out" aria-label="退出连接" hidden>
                         <svg viewBox="0 0 24 24" class="line-icon" aria-hidden="true"><path d="M11 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6m5-13 5 5-5 5m-7-5h12"/></svg>退出
                     </button>
@@ -240,6 +259,7 @@
                         <div class="room-filters" id="room-filters" role="group" aria-label="按房间筛选" hidden></div>
                     </div>
                     <p class="notice notice-error" id="device-error" role="alert" hidden></p>
+                    <section id="direct-devices" aria-label="直连设备" hidden></section>
                     <div class="devices" id="device-groups" aria-busy="true">
                         <div class="empty-state"><span class="empty-icon" aria-hidden="true"><span class="icon-grid"></span></span><h2>正在连接家庭设备</h2></div>
                     </div>
@@ -376,6 +396,43 @@
         </main>
     </div>
 
+    <dialog id="remote-dialog" aria-labelledby="remote-setup-title">
+        <header>
+            <h2 id="remote-setup-title">远程访问</h2>
+            <button type="button" class="chat-icon" id="remote-close" aria-label="关闭远程访问" autofocus>×</button>
+        </header>
+        <p id="remote-account"></p>
+        <p id="remote-status" role="status"></p>
+        <p id="remote-setup-error" role="alert" hidden></p>
+        <section id="remote-new" hidden>
+            <h3>绑定通行密钥</h3>
+            <p>先用当前 Home Assistant 账号单独授权，再在自己的手机上创建通行密钥。核对两端的校验码后，才能远程访问。</p>
+            <button type="button" class="button button-primary" id="remote-start">前往授权</button>
+        </section>
+        <section id="remote-pending" hidden>
+            <h3 id="remote-deadline"></h3>
+            <div id="remote-share">
+                <p>请用自己的手机打开一次性配对链接。若已在手机上操作，可以直接打开。请勿转发给他人。</p>
+                <input id="remote-link" type="text" aria-label="一次性配对链接" readonly autocomplete="off" spellcheck="false">
+                <div class="remote-actions">
+                    <button type="button" class="button button-secondary" id="remote-copy">复制链接</button>
+                    <a class="button button-primary" id="remote-visit" target="_blank" rel="noreferrer noopener">在此设备打开</a>
+                </div>
+            </div>
+            <div id="remote-check" hidden>
+                <strong class="remote-code" id="remote-local-code"></strong>
+                <p>请核对上方账号和手机上的校验码。只有本人发起、两端一致时才能确认。</p>
+                <button type="button" class="button button-primary" id="remote-confirm">校验码一致，确认绑定</button>
+            </div>
+            <button type="button" id="remote-cancel">取消本次配对</button>
+        </section>
+        <section id="remote-existing" hidden>
+            <h3>已绑定的通行密钥</h3>
+            <p>通行密钥可能在多台设备间同步。手机丢失时，请解除相应绑定。</p>
+            <ul id="remote-bindings"></ul>
+        </section>
+        <button type="button" id="remote-refresh">刷新状态</button>
+    </dialog>
     <dialog id="chat-settings" aria-labelledby="chat-settings-title">
         <header>
             <h2 id="chat-settings-title">对话设置</h2>
@@ -392,10 +449,27 @@
             自动朗读新回复
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="voice-on" d="M16 9q3 3 0 6m3-9q6 6 0 12"/><path class="voice-off" d="m16 10 5 5m0-5-5 5"/></svg>
         </button>
-        <p>说“帮我看看摄像头”就能查看实景。每次查看会把一帧画面和问题发给阿里云百炼。通话中也可以手动开启持续共享。</p>
-        <p>文字对话和相关记忆会发给所选模型，设备排障还会发送设备状态、日志摘要和厂商错误码。实时通话使用阿里云百炼。</p>
+        <p id="vision-notice">说“帮我看看摄像头”就能查看实景。每次查看会把一帧画面和问题发给阿里云百炼。<span id="sharing-notice">通话中也可以手动开启持续共享。</span></p>
+        <p>文字对话和相关记忆会发给所选模型。<span class="local-only">设备排障还会发送设备状态、日志摘要和厂商错误码。</span><span id="call-notice">实时通话使用阿里云百炼。</span></p>
         <p>管家直接向 <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> 查询指定城市或默认城市的天气。查询会发送城市名和对应的城市坐标，不读取家庭位置。</p>
+        <button type="button" id="system-open" class="button button-secondary" aria-haspopup="dialog" aria-controls="system-dialog" hidden>运行状态与摄像头</button>
+        <button type="button" id="remote-chat-open" class="button button-secondary" aria-haspopup="dialog" aria-controls="remote-dialog" hidden>远程访问</button>
         <button id="chat-sign-out" type="button" hidden>退出连接</button>
+    </dialog>
+    <dialog id="resume-check" aria-labelledby="resume-status">
+        <p id="resume-status" role="status">正在核对登录…</p>
+        <button id="resume-retry" type="button" class="button button-primary" hidden>重新检查</button>
+    </dialog>
+    <dialog id="system-dialog" aria-labelledby="system-title">
+        <header>
+            <h2 id="system-title">运行状态</h2>
+            <button type="button" class="button button-secondary" id="system-refresh">刷新</button>
+            <form method="dialog"><button class="button button-secondary" autofocus>关闭</button></form>
+        </header>
+        <p id="system-notice" role="status"></p>
+        <div id="system-panel"></div>
+        <section id="device-catalog" hidden></section>
+        <div id="camera-settings"></div>
     </dialog>
     <dialog id="persona-dialog" aria-labelledby="persona-title">
         <header>
