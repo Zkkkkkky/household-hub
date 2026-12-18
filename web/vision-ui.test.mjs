@@ -64,7 +64,7 @@ test('camera controls only appear in a call and never start sharing automaticall
     ui.call.ready = true
     ui.render()
     assert.equal(ui.share.disabled, false)
-    assert.match(ui.hint.textContent, /5 分钟.*每秒.*百炼/)
+    assert.match(ui.hint.textContent, /5 分钟.*每说完一句发一帧给百炼.*只回答画面问题/)
     assert.equal(ui.shareCamera.mock.callCount(), 0)
 })
 
@@ -107,7 +107,7 @@ test('a selected stream locks the source until stopping is acknowledged, mute ne
     assert.equal(ui.share.textContent, '停止共享')
     ui.call.state = 'active'
     ui.render()
-    assert.match(ui.hint.textContent, /画面已就绪/)
+    assert.match(ui.hint.textContent, /画面已就绪.*每说完一句发一帧.*不控制设备/)
     ui.share.click()
     assert.equal(ui.share.disabled, true)
     assert.equal(ui.source.disabled, true)

@@ -15,13 +15,93 @@ function fixture(t) {
     const chat = (...messages) => {
         const ids = messages.map(content => store.appendTurn(owner, { role: 'user', content }))
         ids.push(store.appendTurn(owner, { role: 'assistant', content: '好的' }))
-        admin.afterTurn(messages, '好的', [], ids, store.recentTurns(owner, 24))
-        store.compactTurns(owner)
+        admin.afterTurn(messages, '好的', [], ids, store.recentTurns(owner, 50))
     }
     return { store, admin, member, chat, owner }
 }
 
 const water = { key: '饮水温度', value: '平时喝 45 度温水', category: 'preference' }
+
+test('a repeated question becomes one private topic summary, never a value, preference or instruction', t => {
+    const { admin, member, chat, store } = fixture(t)
+    chat('主卧湿度是多少？', '再查一下主卧湿度？')
+    assert.deepEqual(admin.list().memories, [])
+    chat('主卧湿度有55%吗？')
+    const [summary] = admin.list().memories
+    assert.equal(summary.category, 'summary')
+    assert.equal(summary.status, 'confirmed')
+    assert.equal(summary.value, '近期多次问到主卧湿度。')
+    assert.match(admin.context('我最近问过什么？'), /近期多次问到主卧湿度/)
+    assert.deepEqual(member.list().memories, [])
+    assert.deepEqual(store.listMemories(), [])
+    chat('明天天气如何？')
+    chat('今天会下雨吗？')
+    const [updated] = admin.list().memories
+    assert.equal(updated.id, summary.id)
+    assert.match(updated.value, /天气/)
+    chat('请查一下主卧湿度。')
+    chat('客厅灯开着吗？')
+    assert.equal(admin.list().memories.length, 1)
+    assert.match(admin.context('我们最近聊过什么？'), /客厅照明/)
+    admin.manage({ action: 'delete', id: summary.id })
+    assert.deepEqual(admin.list().memories, [])
+})
+
+test('resuming an older member history derives only topics, honors opt-outs and never resurrects a deleted summary', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'butler-resume-'))
+    const file = join(dir, 'state.sqlite')
+    let store = createMemoryStore(file)
+    t.after(() => {
+        store.close()
+        rmSync(dir, { recursive: true, force: true })
+    })
+    const alpha = 'member:alpha'
+    const beta = 'member:beta'
+    store.manager.forMember(beta).manage({ action: 'settings', autoRemember: false })
+    for (const key of [alpha, beta, 'household']) {
+        for (const content of ['明天天气怎么样？', '我叫小叶。', '今天会下雨吗？', '别记这句，主卧湿度是多少？']) {
+            store.appendTurn(key, { role: 'user', content })
+            store.appendTurn(key, { role: 'assistant', content: '模拟答复' })
+        }
+    }
+    const reopen = () => {
+        store.close()
+        store = createMemoryStore(file)
+        return store.manager.forMember(alpha)
+    }
+    const member = reopen()
+    assert.match(member.context('我最近问过什么？'), /近期多次问到天气/)
+    const [summary] = member.list().memories
+    assert.equal(summary.value, '近期多次问到天气。')
+    assert.equal(member.list().memories.length, 1)
+    assert.equal(store.recentTurns(alpha).length, 8)
+    assert.deepEqual(store.listMemories(), [])
+    const optedOut = store.manager.forMember(beta)
+    assert.deepEqual(optedOut.list().memories, [])
+    optedOut.manage({ action: 'settings', autoRemember: true })
+    const restored = reopen()
+    assert.equal(restored.list().memories[0].id, summary.id)
+    assert.deepEqual(store.manager.forMember(beta).list().memories, [])
+    restored.manage({ action: 'delete', id: summary.id })
+    assert.deepEqual(reopen().list().memories, [])
+})
+
+test('spoken introductions, preferences and routines can be recalled by related questions', t => {
+    const { admin, chat, member } = fixture(t)
+    for (const [message, question, expected] of [
+        ['对了我叫小明，你能记住我吗？', '我叫什么名字？', '小明'],
+        ['以后叫我小叶，知道了吗？', '怎么称呼我？', '小叶'],
+        ['我不吃香菜', '我有什么忌口？', '香菜'],
+        ['我爱吃草莓', '我喜欢吃什么？', '草莓'],
+        ['我一般晚上十一点半睡觉。', '我几点睡觉？', '十一点半'],
+        ['以后回答尽量简短。', '你回复我时用什么语气？', '简短'],
+    ]) {
+        chat(message)
+        assert.ok(admin.recall({ query: question })[0]?.value.includes(expected), question)
+        assert.deepEqual(member.recall({ query: question }), [])
+    }
+    assert.ok(admin.list().memories.every(row => row.status === 'confirmed'))
+})
 
 test('legacy household facts migrate once and anonymous chat is never assigned to a member', t => {
     const dir = mkdtempSync(join(tmpdir(), 'household-memory-'))
@@ -70,7 +150,8 @@ test('only an administrator edits the shared scope and even admins cannot read o
     member.manage({ action: 'create', memory: { ...water, value: '只喝70度的水', owner: 'member:alpha' } })
     const [secret] = member.list({ scope: 'personal' }).memories
     assert.throws(() => admin.manage({ action: 'delete', id: secret.id }), { status: 404 })
-    assert.doesNotMatch(admin.context('水温'), /70/)
+    // The timestamp may also contain "70". Check the private value itself.
+    assert.doesNotMatch(admin.context('水温'), /70度/)
     assert.equal(member.recall({ query: '水温', owner: 'member:alpha' }).length, 2)
     assert.equal(store.listMemories().length, 1)
     assert.equal(store.stats('member:alpha').memoriesCount, 1)
@@ -89,7 +170,7 @@ test('auto learning reconciles repeated and corrected facts including steering, 
     assert.equal(admin.list().memories.length, 1)
     assert.match(admin.context('水温'), /55度/)
     assert.doesNotMatch(admin.context('水温'), /45度|50度|60度/)
-    assert.doesNotMatch(JSON.stringify(store.recentTurns(owner)), /45度/)
+    assert.match(JSON.stringify(store.recentTurns(owner)), /45度/)
     admin.manage({ action: 'settings', autoRemember: false })
     chat('我以后改喝80度的水了')
     assert.match(admin.context('水温'), /55度/)
@@ -155,12 +236,14 @@ test('editing invalidates previous values, expired facts are purged and invalid 
     }
     change({ value: '改喝温水', scope: 'household', owner: 'member:beta', expiresAt: new Date(Date.now() + 60_000).toISOString() })
     assert.equal(admin.list().memories[0].scope, 'personal')
-    assert.equal(store.recentTurns(owner).length, 0)
+    assert.equal(store.recentTurns(owner).length, 2)
+    assert.deepEqual(store.conversationContext(owner, admin.contextState()).turns, [])
     assert.equal(admin.recall({ query: '45' }).length, 0)
     const future = Date.now() + 120_000
     t.mock.timers.enable({ apis: ['Date'], now: future })
     assert.equal(admin.list().memories.length, 0)
     assert.equal(store.stats().memoriesCount, 0)
+    assert.equal(store.recentTurns(owner).length, 2)
 })
 
 test('backup restore is transactional, preserves conflicts and skips duplicates without accepting foreign ownership', t => {

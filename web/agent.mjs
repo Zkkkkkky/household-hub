@@ -99,7 +99,7 @@ const emptyUsage = {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 }
 
-const providerDefaults = {
+export const providerDefaults = {
     deepseek: { api: 'openai-completions', baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-flash' },
     openai: { api: 'openai-completions', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
     'openai-responses': { api: 'openai-responses', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
@@ -117,18 +117,18 @@ const apiStreams = {
     'google-generative-ai': googleGenerativeAIApi(),
 }
 
-export function resolveAgentConfig() {
-    const apiKey = process.env.HOUSEHOLD_AGENT_API_KEY?.trim()
+export function resolveAgentConfig(env = process.env) {
+    const apiKey = env.HOUSEHOLD_AGENT_API_KEY?.trim()
     if (!apiKey) return null
 
-    const rawProvider = (process.env.HOUSEHOLD_AGENT_PROVIDER?.trim() || 'deepseek').toLowerCase()
-    const defaults = providerDefaults[rawProvider] ?? providerDefaults.custom
-    const api = (process.env.HOUSEHOLD_AGENT_API?.trim() || defaults.api).toLowerCase()
-    if (!(api in apiStreams)) {
+    const rawProvider = (env.HOUSEHOLD_AGENT_PROVIDER?.trim() || 'deepseek').toLowerCase()
+    const defaults = Object.hasOwn(providerDefaults, rawProvider) ? providerDefaults[rawProvider] : providerDefaults.custom
+    const api = (env.HOUSEHOLD_AGENT_API?.trim() || defaults.api).toLowerCase()
+    if (!Object.hasOwn(apiStreams, api)) {
         throw new Error(`不支持的模型协议 ${api}`)
     }
 
-    const url = new URL(process.env.HOUSEHOLD_AGENT_BASE_URL?.trim() || defaults.baseUrl)
+    const url = new URL(env.HOUSEHOLD_AGENT_BASE_URL?.trim() || defaults.baseUrl)
     const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
     if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) ||
         url.username || url.password || url.search || url.hash) {
@@ -140,7 +140,7 @@ export function resolveAgentConfig() {
         provider: rawProvider === 'gemini' ? 'google' : rawProvider,
         api,
         baseUrl: url.href.replace(/\/+$/, ''),
-        model: process.env.HOUSEHOLD_AGENT_MODEL?.trim() || defaults.model,
+        model: env.HOUSEHOLD_AGENT_MODEL?.trim() || defaults.model,
     }
 }
 
@@ -543,6 +543,7 @@ export function classifyControlTargets(snapshot, { room, device, entityId, domai
             if (entity.domain === 'vacuum' && !entity.controls?.some((control) =>
                 control.action === cleanAction || (control.action === 'resume' && cleanAction === 'start'))) continue
             matched.push({
+                deviceId: item.id,
                 deviceName: shortText(item.name),
                 room: shortText(entity.room || item.room),
                 entityId: entity.id,
@@ -597,7 +598,8 @@ export function buildSystemPrompt({ extraGuidelines = [], persona = defaultPerso
         persona ? personaPrompt(persona, channel) : '',
         channel === 'patrol' ? '你是家庭管家，用简明中文报告巡检结果。' :
             '你是家庭管家，用中文交流。查状态、执行操作时简明准确。闲聊、分享趣事时可以顺着对方的话题多聊几句，长短以用户的要求为准。以下行为规则优先于表达风格。',
-        '普通文字消息不含摄像头画面，不能据此描述实景。用户本句请你查看现场时，优先单独调用 inspect_camera，服务端按用户原话选镜头并直接用千问回答。查在线状态、讨论功能、否定查看或任务调度时不要调用。没有取图能力时请说明限制。实时通话也可口头要求看一帧，连续取图才需要点「持续共享」。',
+        '打字与按住说话转写的消息在同一段对话中处理。看板按住录音，松开发送，上滑取消。输入框上方勾选「语音回复」可朗读新回复，旁边的齿轮可选音色。你收到的是文字，请勿声称能听到现场声音或判断说话人。',
+        '普通消息不含摄像头画面，不能据此描述实景。用户本句请你查看现场时，优先单独调用 inspect_camera，服务端按用户原话选镜头并查看一帧。查在线状态、讨论功能、否定查看或任务调度时不要调用。没有取图能力时请说明限制。',
         '当用户询问你是什么模型、运行框架、工具能力、定时任务、扩展插件、后台巡检状态或自身行为原因时，必须先调用 inspect_butler_runtime（必要时配合只读项目代码/日志工具）查证后再如实回答，严禁凭记忆猜测或自称其他厂商模型。',
         '了解全屋整体状态、排查有哪些离线/异常或长期停更设备、或查找可用场景与脚本时，先调用 list_home_overview。',
         '查询单台设备详细状态时调用 read_home_device，排查设备状态未知、不可用或其他故障时调用 diagnose_home_device。',
@@ -882,6 +884,7 @@ export function createHouseholdTools(runtime) {
                 let sanitizedActions
                 try {
                     sanitizedActions = check.targets.map((target) => ({
+                        deviceId: target.deviceId,
                         entityId: target.entityId,
                         deviceName: target.deviceName,
                         room: target.room,
@@ -1016,6 +1019,13 @@ export function createHouseholdTools(runtime) {
                 if (matches.length > 1) return jsonToolResult({ status: 'ambiguous', candidates: matches.slice(0, 8).map((i) => ({ id: i.id, name: i.name })) })
                 const [target] = matches
                 if (typeof runtime.callService !== 'function') return jsonToolResult({ status: 'unsupported' })
+                // A model may request the same trigger again after a lost reply.
+                // A new user turn gets a new runtime, even for identical text.
+                const triggers = runtime.state.triggers ??= new Set()
+                if (triggers.has(target.id)) return jsonToolResult({
+                    status: 'requires_confirmation', message: '本轮已尝试执行，请先核对结果，再单独确认是否重新执行。',
+                })
+                triggers.add(target.id)
                 try {
                     await runtime.callService({ domain: target.domain, service: 'turn_on', entityId: target.id, data: {} }, { signal })
                     runtime.recordAudit?.({
@@ -1037,12 +1047,12 @@ export function createHouseholdTools(runtime) {
     ]
 }
 
-export function historyToAgentMessages(history, model, limit = 8) {
+export function historyToAgentMessages(history, model, limit = 8, maxChars = 4000) {
     const now = Date.now()
     return history.slice(-limit)
         .filter(({ role, content }) => (role === 'user' || role === 'assistant') && typeof content === 'string')
         .map(({ role, content }, index) => {
-            const text = content.slice(0, 4000)
+            const text = content.slice(0, maxChars)
             if (role === 'user') {
                 return { role: 'user', content: [{ type: 'text', text }], timestamp: now - (100 - index) }
             }

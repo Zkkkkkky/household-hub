@@ -1,7 +1,7 @@
 {
   "domain": "household_camera",
   "name": "家庭管家 · 摄像头兼容播放",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "dependencies": ["camera", "http", "stream"],
   "iot_class": "local_push",
   "codeowners": []

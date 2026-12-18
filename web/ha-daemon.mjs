@@ -1,4 +1,5 @@
-import { haOrigin, readDeviceDiagnostics, readDevices } from './home-assistant.mjs'
+import { deviceQueries, normalizeDevices, readDeviceDiagnostics, readDevices } from './home-assistant.mjs'
+import { mergeHomeEvent, reconnectDelay, subscribeHomeState } from './devices/state-channel.mjs'
 
 const anomalousStates = new Set(['unavailable', 'unknown'])
 const monitoredDomains = new Set(['humidifier', 'vacuum', 'camera', 'climate', 'sensor'])
@@ -47,6 +48,7 @@ export function detectBuiltInAnomaly(eventData) {
 }
 
 export function createHomeAssistantDaemon({
+    project = value => value,
     token = process.env.HOUSEHOLD_HA_DAEMON_TOKEN?.trim() || '',
     memoryStore,
     butler,
@@ -59,14 +61,15 @@ export function createHomeAssistantDaemon({
     maxReconnectMs = 60_000,
 } = {}) {
     let running = false
-    let socket = null
+    let source = null
     let reconnectTimer = null
     let patrolTimer = null
-    let reconnectDelay = initialReconnectMs
+    let attempts = 0
     let state = token ? 'idle' : 'disabled'
     let lastConnectedAt = null
     let lastEventAt = null
     let cachedSnapshot = null
+    let lastSyncedAt = null
     const recentAlerts = new Map()
     const seenVendorErrors = new Set()
 
@@ -84,8 +87,8 @@ export function createHomeAssistantDaemon({
 
     async function getSnapshot({ signal } = {}) {
         if (!token) throw new Error('后台只读令牌未配置')
-        cachedSnapshot = await readDevices(token, { includeDiagnostics: true, signal })
-        return cachedSnapshot
+        // A private plugin request must never alter the live event baseline.
+        return readDevices(token, { includeDiagnostics: true, signal, project })
     }
 
     async function getDiagnostics(device, { signal } = {}) {
@@ -156,14 +159,15 @@ export function createHomeAssistantDaemon({
         }
     }
 
-    async function runPatrolCycle() {
+    async function runPatrolCycle(initial) {
         if (!running || !token) return
         let snapshot
         try {
-            snapshot = await getSnapshot()
+            snapshot = initial ?? (source?.channel ? await synchronize(source) : await getSnapshot())
         } catch {
             return
         }
+        if (!running) return
         for (const device of snapshot.devices) {
             for (const vendorError of device.diagnostics?.vendorErrors ?? []) {
                 const key = `${device.id}:${vendorError.operation}:${vendorError.code}`
@@ -191,8 +195,7 @@ export function createHomeAssistantDaemon({
 
     function scheduleReconnect() {
         if (!running || state === 'auth_invalid' || reconnectTimer) return
-        const delay = reconnectDelay
-        reconnectDelay = Math.min(maxReconnectMs, reconnectDelay * 2)
+        const delay = reconnectDelay(attempts++, initialReconnectMs, maxReconnectMs)
         state = 'reconnecting'
         reconnectTimer = setTimeout(() => {
             reconnectTimer = null
@@ -201,45 +204,81 @@ export function createHomeAssistantDaemon({
         reconnectTimer.unref()
     }
 
-    function connect() {
+    function detach(active, error) {
+        if (active !== source) return
+        source = null
+        cachedSnapshot = null
+        clearTimeout(active.refresh)
+        active.abort.abort()
+        if (error?.status === 401) state = 'auth_invalid'
+        else if (running) scheduleReconnect()
+    }
+
+    function accept(active, event) {
+        if (active !== source) return
+        if (!active.states || active.syncing) {
+            if (active.queue.length >= 512) return detach(active)
+            active.queue.push(event)
+            return
+        }
+        const result = mergeHomeEvent(active.states, event)
+        if (result === 'apply') {
+            active.raw[0] = [...active.states.values()]
+            cachedSnapshot = project(normalizeDevices(active.raw, true), active.raw)
+        } else if (result !== 'ignore' && !active.refresh) {
+            active.refresh = setTimeout(() => {
+                active.refresh = null
+                synchronize(active).catch(() => {})
+            }, 200).unref()
+        }
+        if (event.event_type === 'state_changed' && result !== 'ignore') {
+            void handleStateChanged(event.data).catch(() => {})
+        }
+    }
+
+    function synchronize(active) {
+        if (active.syncing) return active.syncing
+        active.syncing = active.channel.read(deviceQueries).then(raw => {
+            if (source !== active) throw new Error('后台订阅已关闭')
+            active.raw = raw
+            active.states = new Map(raw[0].map(entry => [entry.entity_id, entry]))
+            cachedSnapshot = project(normalizeDevices(raw, true), raw)
+            lastSyncedAt = cachedSnapshot.updatedAt
+            active.syncing = null
+            for (const event of active.queue.splice(0)) accept(active, event)
+            return cachedSnapshot
+        }).catch(error => {
+            detach(active, error)
+            throw error
+        })
+        return active.syncing
+    }
+
+    async function connect() {
         if (!running || !token) return
         state = 'connecting'
-        const socketUrl = new URL('/api/websocket', haOrigin)
-        socketUrl.protocol = 'ws:'
-        const ws = new WebSocket(socketUrl)
-        socket = ws
-
-        ws.addEventListener('message', ({ data }) => {
-            if (socket !== ws) return
-            let message
-            try {
-                message = JSON.parse(data)
-            } catch {
-                return
-            }
-            if (message.type === 'auth_required') {
-                ws.send(JSON.stringify({ type: 'auth', access_token: token }))
-            } else if (message.type === 'auth_invalid') {
-                state = 'auth_invalid'
-                ws.close()
-            } else if (message.type === 'auth_ok') {
-                state = 'connected'
-                reconnectDelay = initialReconnectMs
-                lastConnectedAt = new Date().toISOString()
-                ws.send(JSON.stringify({ id: 1, type: 'subscribe_events', event_type: 'state_changed' }))
-                void runPatrolCycle()
-            } else if (message.type === 'event' && message.event?.event_type === 'state_changed') {
-                void handleStateChanged(message.event.data)
-            }
-        })
-
-        const handleClose = () => {
-            if (socket !== ws) return
-            socket = null
-            if (running && state !== 'auth_invalid') scheduleReconnect()
+        const active = source = { abort: new AbortController(), queue: [] }
+        try {
+            active.channel = await subscribeHomeState(token, {
+                signal: active.abort.signal,
+                // Keep read-only patrol compatible with accounts without
+                // registry-event permissions. Patrols also refresh catalogs.
+                events: ['state_changed'],
+                onAuthenticated() { if (source === active) state = 'subscribing' },
+                onEvent: event => accept(active, event),
+                onDisconnect: error => detach(active, error),
+            })
+            if (source !== active) return
+            state = 'syncing'
+            const snapshot = await synchronize(active)
+            if (source !== active) return
+            state = 'connected'
+            attempts = 0
+            lastConnectedAt = new Date().toISOString()
+            await runPatrolCycle(snapshot)
+        } catch (error) {
+            detach(active, error)
         }
-        ws.addEventListener('error', handleClose)
-        ws.addEventListener('close', handleClose)
     }
 
     function start() {
@@ -264,11 +303,7 @@ export function createHomeAssistantDaemon({
             clearInterval(patrolTimer)
             patrolTimer = null
         }
-        if (socket) {
-            const active = socket
-            socket = null
-            active.close()
-        }
+        if (source) detach(source)
         if (token) state = 'stopped'
     }
 
@@ -285,6 +320,7 @@ export function createHomeAssistantDaemon({
                 state,
                 lastConnectedAt,
                 lastEventAt,
+                lastSyncedAt,
                 cachedDevices: cachedSnapshot?.devices?.length ?? 0,
             }
         },

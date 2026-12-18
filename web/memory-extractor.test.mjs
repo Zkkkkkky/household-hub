@@ -35,6 +35,19 @@ test('inferred and qualified preferences are flagged so automatic learning can s
     }
 })
 
+test('casual introductions and preferences survive speech punctuation without learning guesses or commands', () => {
+    const details = extractMemories('对了我叫小明，以后叫我小叶，你记住了吗？')
+    assert.deepEqual(details.map(item => item.key), ['姓名', '称呼偏好'])
+    assert.equal(details[1].value, '以后叫我小叶')
+    assert.equal(extractMemories('我喜欢喝温水。现在水温是多少？')[0].value, '我喜欢喝温水')
+    assert.equal(extractMemories('我平时喝咖啡不加糖')[0].key, '饮食偏好')
+    for (const message of [
+        '我喜欢喝温水，还是凉水？', '如果我叫小明，你能记住吗？', '我叫你关灯', '明天叫我起床',
+        '你还记得我叫什么吗？', '我喜欢吃苹果吗？', '我叫小叶，别记录。', '我叫小叶，密码是测试用的。',
+        '我一般晚上十一点睡觉吗？', '我叫小明，算了', '我想知道你记不记得我喜欢喝45度的水',
+    ]) assert.deepEqual(extractMemories(message), [], message)
+})
+
 test('family relations, aliases and locations use separate keys', () => {
     for (const [message, key, category] of [
         ['小明是我儿子', '小明的家庭关系', 'family'],

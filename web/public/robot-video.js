@@ -47,7 +47,7 @@ export async function* jpegFrames(body) {
     }
 }
 
-export function createRobotVideo(byId, beforePlay, refreshDevices) {
+export function createRobotVideo(byId, beforePlay, refreshDevices, sessionStamp) {
     const dialog = byId('device-dialog')
     const page = dialog.ownerDocument
     const section = byId('robot-video')
@@ -124,8 +124,10 @@ export function createRobotVideo(byId, beforePlay, refreshDevices) {
         feed.wait = setTimeout(() => stop('连接超时，请稍后重试。'), 90_000)
         feed.limit = setTimeout(() => stop('已达 5 分钟，本次查看已结束。'), 300_000)
         try {
+            const stamp = sessionStamp?.()
             const response = await fetch('/api/robot-video/' + feed.id, {
                 method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+                headers: stamp ? { 'X-Dashboard-Session': stamp } : undefined,
                 signal: feed.controller.signal,
             })
             if (stream !== feed) return

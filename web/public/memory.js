@@ -6,7 +6,7 @@ const sources = {
     manual: '手动添加', chat: '用户对话', auto: '自动提取', summary: '自动摘要', import: '备份导入', legacy: '旧版记忆',
     voice: '实时通话', habit: '习惯学习',
 }
-const explanation = '更新内容或删除记忆时，管家会清理相关来源对话和自动摘要。'
+const explanation = '修改记忆会保留聊天原文并重置上下文。删除或忽略记忆会清理关联的来源对话和自动摘要。'
 const maxBytes = 4 * 1024 * 1024
 
 function localDateTime(iso) {
@@ -95,7 +95,7 @@ export function createMemoryCenter({ byId, element, jsonRequest, formatTime, ses
         get('family-settings').hidden = data?.isAdmin !== true
         settings.householdLearning.disabled = !data?.isAdmin
         const labels = [
-            settings.voiceMemory.checked ? '通话记忆可选' : '通话仅用共享记忆',
+            '按住说话与打字共用记忆',
             settings.habitLearning.checked ? '个人习惯学习中' : '个人习惯已关闭',
         ]
         let readiness = ''
@@ -249,8 +249,7 @@ export function createMemoryCenter({ byId, element, jsonRequest, formatTime, ses
         }
         const hint = filter === 'pending' ? '确认后管家才会使用这些记忆。'
             : !auto.checked ? '已关闭自动记忆，仍可手动添加或说「请记住」。'
-                : settings.voiceMemory.checked ? '文字聊天中的偏好会自动保存。已授权的本人通话中提到的偏好，挂断后保存。'
-                    : '管家会自动记住你在文字聊天中明确说出的偏好。'
+                : '管家会自动记住文字和按住说话中明确的偏好。多次问到同一话题，也会生成摘要。'
         status.textContent = message || '共 ' + items.length + ' 条 · ' + hint
     }
 

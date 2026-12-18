@@ -1,0 +1,2 @@
+# External renewal hook must restart this gateway after rotating the files.
+tls fullchain.pem privkey.pem

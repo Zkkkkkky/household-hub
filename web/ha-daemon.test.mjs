@@ -125,3 +125,70 @@ test('HA daemon subscribes read-only, deduplicates alerts, enriches diagnosis, a
     daemon.stop()
     assert.equal(daemon.status().state, 'stopped')
 })
+
+test('patrol requires both subscription acknowledgement and initial sync, and tracks confirmed updates', async t => {
+    MockDaemonSocket.instances = []
+    class Controlled extends MockDaemonSocket {
+        send(text) {
+            const command = JSON.parse(text)
+            this.sent.push(command)
+            if (command.type === 'auth') return this.emit({ type: 'auth_ok' })
+            if (command.type === 'subscribe_events' || command.type === 'get_states') return
+            const data = {
+                'config/device_registry/list': [{ id: 'a', name: '测试灯' }],
+                'config/entity_registry/list': [{ device_id: 'a', entity_id: 'light.test' }],
+                get_config: {},
+            }
+            this.emit({ type: 'result', success: true, id: command.id, result: data[command.type] ?? [] })
+        }
+    }
+    t.mock.method(globalThis, 'WebSocket', function (url) { return new Controlled(url) })
+    const readings = []
+    const daemon = createHomeAssistantDaemon({
+        token: 'read-only', patrolIntervalMs: 0,
+        onStateChange(_event, { cachedSnapshot }) { readings.push(cachedSnapshot.devices[0].entities[0].state) },
+    })
+    t.after(() => daemon.stop())
+    daemon.start()
+    await new Promise(resolve => setImmediate(resolve))
+    const socket = MockDaemonSocket.instances[0]
+    assert.equal(daemon.status().state, 'subscribing')
+    assert.equal(daemon.status().cachedDevices, 0)
+    socket.emit({ type: 'result', id: 1, success: true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(daemon.status().state, 'syncing')
+    const before = { entity_id: 'light.test', state: 'off', last_updated: '2026-01-01T00:00:01Z' }
+    const after = { ...before, state: 'on', last_updated: '2026-01-01T00:00:02Z' }
+    const changed = { event_type: 'state_changed', data: { entity_id: before.entity_id, old_state: before, new_state: after } }
+    socket.emit({ type: 'event', id: 1, event: changed })
+    socket.emit({ type: 'result', id: socket.sent.find(cmd => cmd.type === 'get_states').id, success: true, result: [before] })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(daemon.status().state, 'connected')
+    assert.equal(daemon.status().cachedDevices, 1)
+    assert.ok(daemon.status().lastSyncedAt)
+    assert.deepEqual(readings, ['on'])
+    socket.emit({ type: 'event', id: 1, event: changed })
+    assert.deepEqual(readings, ['on'])
+    socket.close()
+    assert.equal(daemon.status().state, 'reconnecting')
+    assert.equal(daemon.status().cachedDevices, 0)
+})
+
+test('denied subscription cannot be mistaken for an active patrol', async t => {
+    MockDaemonSocket.instances = []
+    class Denied extends MockDaemonSocket {
+        send(text) {
+            const command = JSON.parse(text)
+            if (command.type === 'subscribe_events') return this.emit({ type: 'result', id: command.id, success: false })
+            super.send(text)
+        }
+    }
+    t.mock.method(globalThis, 'WebSocket', function (url) { return new Denied(url) })
+    const daemon = createHomeAssistantDaemon({ token: 'read-only', patrolIntervalMs: 0 })
+    t.after(() => daemon.stop())
+    daemon.start()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(daemon.status().state, 'reconnecting')
+    assert.equal(daemon.status().lastConnectedAt, null)
+    assert.equal(MockDaemonSocket.instances[0].closed, true)
+})

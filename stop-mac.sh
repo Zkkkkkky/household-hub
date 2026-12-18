@@ -9,11 +9,13 @@ if [ "$(uname -s)" != Darwin ]; then
     exit 1
 fi
 
-status=0
-sh web/dashboard.sh stop || status=1
-colima stop household || status=1
-
-if [ "$status" -eq 0 ]; then
+runtime_mode=$(sh web/dashboard.sh mode)
+# Leave the device service available until the dashboard releases its sessions.
+sh web/dashboard.sh stop
+if colima stop household; then
     printf '%s\n' '家庭管家和 household Colima 已停止。'
+elif [ "$runtime_mode" = hybrid ]; then
+    printf '%s\n' '管家看板已停止。未能确认 household Colima 是否已停止。' >&2
+else
+    exit 1
 fi
-exit "$status"

@@ -9,16 +9,17 @@ import { jpegFrames } from './public/robot-video.js'
 const source = readFileSync(new URL('./public/app.js', import.meta.url), 'utf8')
 const player = source.slice(source.indexOf('function setCameraState('), source.indexOf('function autoplayHomeCamera('))
     .replace("import('/vendor/hls.js')", 'loadHls()')
-const listeners = source.slice(source.indexOf('for (const view of [homeCamera, detailCamera])'),
+const listeners = source.slice(source.indexOf('for (const view of [homeCamera, detailCamera, tplinkCamera])'),
     source.indexOf("window.addEventListener('pageshow'"))
 
-function fixture({ native = 'maybe', mse = true, load, fetch, decode } = {}) {
+function fixture({ native = 'maybe', mse = true, load, fetch, decode, session } = {}) {
     const hls = []
     const videos = []
     const timers = new Set()
     const document = new EventTarget()
     const draws = []
     const closed = []
+    const timings = []
     let now = 0
     class Hls {
         static isSupported() { return mse }
@@ -46,19 +47,25 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode } = {}) {
         }
     }
     const home = view()
+    const direct = view()
+    direct.profiles.value = '1'
+    const state = { session }
     const controls = runInNewContext(`
         let cameraFeed = null, homeCameraAutoplay = false
         ${player}
         ${listeners};
+        renderTplinkCamera();
         ({ play: () => playCamera(homeCamera), stop: () => stopCamera(homeCamera),
+            renderDirect: renderTplinkCamera, removeDirect: removeTplinkCamera,
             render: entities => renderCameraView(homeCamera, { id: 'camera', entities }) })
     `, {
+        state, tplinkCamera: direct,
         homeCamera: home, detailCamera: view(), robotVideo: { stop() {} },
         showNotice: (node, text) => { node.text = text },
         Date: { now: () => now },
-        document, singlePanelLayout: { matches: true }, omni: null, voice: { stop() {} }, vision: { cancel() {} },
+        document, singlePanelLayout: { matches: true }, stopChatAudio() {},
         isAvailable: camera => camera.state !== 'unavailable', labelOf: camera => camera.name,
-        jpegFrames, AbortController, fetch,
+        jpegFrames, AbortController, fetch, recordTiming: (...args) => timings.push(args),
         createImageBitmap: decode ?? (async () => ({ width: 320, height: 180, close() { closed.push(this) } })),
         window: Object.assign(new EventTarget(), {
             setTimeout(callback, delay) {
@@ -87,7 +94,12 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode } = {}) {
         },
     })
     return {
-        ...controls, home, hls, videos, timers, draws, closed, advance: ms => { now += ms },
+        ...controls, state, direct, home, hls, videos, timers, draws, closed, timings, advance: ms => { now += ms },
+        selectDirect(channel) {
+            direct.profiles.value = channel
+            direct.profiles.dispatchEvent(new Event('change'))
+        },
+        clickDirect() { direct.toggle.dispatchEvent(new Event('click')) },
         hide() { document.hidden = true; document.dispatchEvent(new Event('visibilitychange')) },
         change(id) { home.profiles.value = id; home.profiles.dispatchEvent(new Event('change')) },
         click() { home.toggle.dispatchEvent(new Event('click')) },
@@ -110,7 +122,8 @@ function compatible(options) {
                     init.signal.addEventListener('abort', () => controller.error(init.signal.reason))
                 },
             })
-            return new Response(body, { headers: { 'content-type': 'multipart/x-mixed-replace; boundary=frame' } })
+            return new Response(body, { headers: { 'content-type': 'multipart/x-mixed-replace; boundary=frame',
+                'X-Household-Reused': options?.warm ? '1' : '0' } })
         },
         ...options,
     })
@@ -118,6 +131,101 @@ function compatible(options) {
     ui.render([first])
     return { ...ui, calls }
 }
+
+const local = { authenticated: true, tplinkCamera: true, sessionStamp: 'current' }
+
+test('TP-LINK needs only a logged-in local session and waits for explicit play', async () => {
+    const ui = compatible({ session: { ...local } })
+    assert.equal(ui.direct.section.hidden, false)
+    ui.selectDirect('2')
+    assert.equal(ui.calls.length, 0)
+    ui.clickDirect()
+    await setImmediate()
+    const [first] = ui.calls
+    assert.equal(first.url, '/api/direct/tplink/2/live.mjpeg')
+    assert.equal(first.init.headers['X-Dashboard-Session'], 'current')
+    assert.equal(first.init.cache, 'no-store')
+    first.controller.enqueue(packet)
+    await setImmediate()
+    assert.equal(ui.direct.section.dataset.state, 'playing')
+    ui.selectDirect('1')
+    assert.equal(first.init.signal.aborted, true)
+    assert.equal(ui.calls[1].url, '/api/direct/tplink/1/live.mjpeg')
+    ui.hide()
+    assert.equal(ui.calls[1].init.signal.aborted, true)
+    assert.equal(ui.direct.frame.video, undefined)
+    assert.equal(ui.hls.length, 0)
+})
+
+test('TP-LINK refuses remote or stale sessions, never falls back to HA and clears video on logout', async () => {
+    for (const invalid of [{ remote: true }, { tplinkCamera: false }, { authenticated: false }, { sessionStamp: '' }]) {
+        const ui = compatible({ session: { ...local, ...invalid } })
+        assert.equal(ui.direct.section.hidden, true)
+        ui.clickDirect()
+        assert.equal(ui.calls.length, 0)
+    }
+    const ui = compatible({ session: { ...local } })
+    ui.selectDirect('camera.first')
+    ui.clickDirect()
+    assert.equal(ui.calls.length, 0)
+    assert.equal(ui.hls.length, 0)
+    ui.selectDirect('1')
+    ui.clickDirect()
+    await setImmediate()
+    ui.state.signingOut = true
+    ui.renderDirect()
+    assert.equal(ui.calls[0].init.signal.aborted, true)
+    assert.equal(ui.direct.section.hidden, true)
+})
+
+test('TP-LINK clears the current view and activity if the camera becomes unavailable', async () => {
+    const ui = compatible({ session: { ...local, childActivity: { last: { text: 'private' } } } })
+    ui.clickDirect()
+    await setImmediate()
+    ui.removeDirect()
+    assert.equal(ui.calls[0].init.signal.aborted, true)
+    assert.equal(ui.direct.section.hidden, true)
+    assert.equal(ui.direct.frame.video, undefined)
+    assert.equal(ui.state.session.childActivity, undefined)
+    ui.clickDirect()
+    assert.equal(ui.calls.length, 1)
+})
+
+test('TP-LINK clears access on forbidden and missing responses without exposing error payloads', async () => {
+    for (const status of [403, 404]) {
+        const ui = fixture({
+            session: { ...local },
+            fetch: async () => new Response('secret', { status }),
+        })
+        ui.clickDirect()
+        await setImmediate()
+        assert.equal(ui.state.session.tplinkCamera, false)
+        assert.equal(ui.direct.section.hidden, true)
+        assert.equal(ui.direct.frame.video, undefined)
+        assert.doesNotMatch(ui.direct.status.text, /secret/)
+    }
+})
+
+test('only a rendered live frame counts once, warm and cold MJPEG and HLS keep separate timings', async () => {
+    for (const warm of [false, true]) {
+        const ui = compatible({ warm })
+        const playing = ui.play()
+        await setImmediate()
+        assert.deepEqual(ui.timings, [])
+        ui.advance(330)
+        ui.calls[0].controller.enqueue(Buffer.concat([packet, packet]))
+        await setImmediate()
+        ui.stop()
+        await playing
+        assert.deepEqual(ui.timings, [[warm ? 'camera_mjpeg_warm' : 'camera_mjpeg_first', 330, 'ok']])
+    }
+    const native = fixture({ mse: false })
+    await native.play()
+    native.advance(15500)
+    native.videos[0].dispatchEvent(new Event('playing'))
+    native.stop()
+    assert.deepEqual(native.timings, [['camera_hls_first', 15500, 'timeout']])
+})
 
 test('only eligible cameras offer compatible video first, with independent HLS selection preserved on refresh', async () => {
     const ui = compatible()

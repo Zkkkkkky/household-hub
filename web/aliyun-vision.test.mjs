@@ -36,6 +36,39 @@ function fixture(t) {
     return { ...channel, ask, connect }
 }
 
+test('one activity request sends one composite with layout and no household context or tools', async t => {
+    const channel = imageSocket()
+    const guard = t.mock.fn()
+    const vision = createOmniVision({ env, connect: () => channel.socket, getPersona() { assert.fail('private persona') } })
+    const result = vision.observe('小朋友在干嘛？', { jpeg: frame, channels: [1, 2] }, channel.controller.signal, guard)
+    assert.equal(guard.mock.callCount(), 0)
+    channel.ready()
+    const { instructions, tools } = channel.sent[0].session
+    assert.equal(guard.mock.callCount(), 1)
+    assert.equal(tools, undefined)
+    assert.match(instructions, /左列为通道 1，右列为通道 2/)
+    assert.match(instructions, /上早下晚/)
+    assert.match(instructions, /不要猜身份/)
+    assert.doesNotMatch(instructions, /test-key|ws-test/)
+    assert.deepEqual(channel.sent.filter(event => event.type === 'input_image_buffer.append').map(e => e.image),
+        [frame.toString('base64')])
+    channel.event('response.text.done', { response_id: 'r', text: '{"activity":"阅读","text":"小朋友在翻书。"}' })
+    channel.event('response.done', { response: { id: 'r', status: 'completed' } })
+    assert.deepEqual(await result, { key: '12/阅读', text: '小朋友在翻书。' })
+})
+
+test('a camera rekey during the cloud handshake prevents activity image upload', async () => {
+    const channel = imageSocket()
+    const vision = createOmniVision({ env, connect: () => channel.socket })
+    const result = vision.observe('孩子在干嘛', { jpeg: frame, channels: [2] }, channel.controller.signal,
+        () => { throw new Error('no longer authorized') })
+    channel.ready()
+    await assert.rejects(result)
+    assert.match(channel.sent[0].session.instructions, /只有通道 2/)
+    assert.equal(channel.sent.some(event => event.type === 'input_image_buffer.append'), false)
+    assert.equal(channel.socket.readyState, WebSocket.CLOSED)
+})
+
 test('one isolated Omni request commits one JPEG with synthetic silence, then waits for completed text', async t => {
     const { ask, sent, event, socket, connect } = fixture(t)
     const result = ask()

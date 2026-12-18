@@ -1,5 +1,5 @@
 const preference = 'household.omni.voice'
-const hint = '试听不会打开麦克风。点音色名称，下次通话就会使用。'
+const hint = '点音色名称即可选用。勾选「语音回复」后生效。'
 
 function element(tag, className, text) {
     const node = document.createElement(tag)
@@ -76,9 +76,11 @@ export function createOmniPicker({ byId, voices, defaultVoice, beforePreview, on
 
     function displaySelection() {
         name.textContent = selected.name
-        choose.setAttribute('aria-label', '选择通话音色，当前为' + selected.name)
-        preview.disabled = !selected.id
-        playLabel(preview, selected, false)
+        choose.setAttribute('aria-label', '选择回复音色，当前为' + selected.name)
+        if (preview) {
+            preview.disabled = !selected.id
+            playLabel(preview, selected, false)
+        }
     }
 
     function select(voice) {
@@ -144,7 +146,7 @@ export function createOmniPicker({ byId, voices, defaultVoice, beforePreview, on
         dialog.showModal()
         fillList()
     })
-    preview.addEventListener('click', () => playSample(preview, selected))
+    preview?.addEventListener('click', () => playSample(preview, selected))
     byId('omni-dismiss').addEventListener('click', stop)
     search.addEventListener('input', fillList)
     dialog.addEventListener('close', () => { if (!dialog.open) stopSample() })

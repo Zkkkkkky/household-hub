@@ -5,7 +5,7 @@ import { modelDir, verifyModel } from './voice-model.mjs'
 const sampleRate = 16000
 const maxBytes = 30 * sampleRate * 2
 
-function voiceError(status, message) {
+export function voiceError(status, message) {
     return Object.assign(new Error(message), { status })
 }
 
@@ -24,7 +24,7 @@ async function loadRecognizer(directory) {
 }
 
 // The dashboard sends mono signed 16-bit little-endian PCM.
-async function readVoicePcm(request) {
+export async function readVoicePcm(request) {
     if (request.headers['content-type'] !== 'audio/pcm;rate=16000;channels=1') {
         throw voiceError(415, '请使用 16 kHz 单声道 PCM 录音。')
     }
@@ -40,11 +40,17 @@ async function readVoicePcm(request) {
         }
         chunks.push(chunk)
     }
-    if (size % 2 || size < sampleRate / 2) throw voiceError(400, '录音太短或不完整，请再说一次。')
-    const pcm = Buffer.concat(chunks)
-    // SenseVoice can return words even for digital silence.
+    return validateVoicePcm(Buffer.concat(chunks))
+}
+
+export function validateVoicePcm(pcm) {
+    if (!Buffer.isBuffer(pcm) || pcm.length % 2 || pcm.length < sampleRate / 2) {
+        throw voiceError(400, '录音太短或不完整，请再说一次。')
+    }
+    if (pcm.length > maxBytes) throw voiceError(413, '每次录音最长 30 秒。')
+    // Recognizers can return words even for digital silence.
     let audible = 0
-    for (let i = 0; i < size && audible < 320; i += 2) {
+    for (let i = 0; i < pcm.length && audible < 320; i += 2) {
         if (Math.abs(pcm.readInt16LE(i)) > 0.005 * 32768) audible++
     }
     if (audible < 320) throw voiceError(422, '没有听到声音，请靠近麦克风重试。')

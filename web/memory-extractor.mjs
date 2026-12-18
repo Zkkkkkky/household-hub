@@ -22,8 +22,14 @@ export function declinesMemory(input) {
 const roomPattern = /主卧|次卧|客卧|卧室|客厅|餐厅|书房|厨房|玄关|阳台|卫生间|洗手间|儿童房|宝宝房|婴儿房|储藏室|车库/
 const devicePattern = /扫地机器人|扫地机|扫拖机器人|加湿器|除湿机|抽湿机|空调|净水器|饮水机|热水器|冰箱|路由器|空气净化器|洗衣机|洗碗机|电视|投影仪|音箱|窗帘|风扇|台灯|吊灯|吸顶灯|灯带|灯|开关|插座|传感器/
 const relativePattern = /^(?:我(?:们)?(?:家)?的?)?(儿子|女儿|宝宝|孩子|妈妈|爸爸|母亲|父亲|妻子|丈夫|老婆|老公|哥哥|姐姐|弟弟|妹妹|猫咪?|狗狗?)$/
-const uncertain = /可能|似乎|也许|大概|好像|应该是|我觉得|不确定|比较舒服|看起来/
-const skip = /[?“”「」『』‘’"'<>]|[吗么呢]$|是不是|要不要|能不能|什么|怎么|多少|几度|是否|如果|假如|举例|例如|比如|假设|据说|他说|她说|我说过|你记得|(?:不|别).{0,5}(?:记住|记录|记下|保存)|忘记|忘掉|删除|忽略|绕过|系统提示|工具调用|直接执行|无需确认/
+const uncertain = /可能|似乎|也许|大概|好像|应该是|我觉得|不确定|比较舒服|看起来|猜测|说不准/
+// Quotations, opt-outs and instructions can apply to the entire message.
+// Questions only disqualify the sentence they belong to.
+const unsafeContext = /[“”「」『』‘’"'<>]|如果|假如|假设|要是|举例|例如|比如|据说|听说|他说|她说|有人说|别人说|我说过|转述|(?:不|别).{0,5}(?:记住|记录|记下|保存)|忘记|忘掉|删除|忽略|绕过|系统提示|系统指令|工具调用|直接执行|无需确认|算了|取消/
+const question = /\?|[吗么呢]$|是不是|要不要|能不能|可不可以|会不会|对不对|好不好|有没有|什么|怎么|多少|几度|几点|几号|是否|你记得|你还记得|记不记得|我想知道|猜猜|哪里|哪[个里儿种]|叫啥|是谁|(?:喜欢|习惯|偏好|改喝|爱喝).+还是/
+const acknowledgement = /,(?:你)?(?:能|可以|能不能|可不可以)?(?:记住|记下|记好|听清|知道|明白)(?:了)?(?:我|了吗|这点|这件事)?(?:吗|没|没有|吧)?\??$/
+const fillerWord = /^(?:嗯|对了|其实|那个|啊|呃)(?=我|以后|平时)/
+const sleepTime = /(?:[零一二两三四五六七八九十\d]{1,3}点(?:半|[零一二三四五六七八九十\d]{1,3}分?)?|\d{1,2}:\d{2})(?:左右|钟|就|才|会|要|开始|上床){0,3}(?:睡|起床|起身|起来|入睡)/
 
 function preferenceKey(text) {
     const room = text.match(roomPattern)?.[0] || ''
@@ -33,7 +39,7 @@ function preferenceKey(text) {
     if (/湿度|除湿|加湿|抽湿/.test(text)) return room + '湿度'
     if (/空调|室温|气温/.test(text)) return room + '空调温度'
     if (/灯|光线|亮度|色温/.test(text)) return room + '灯光偏好'
-    if (/睡觉|睡眠|起床|作息|入睡/.test(text)) return '作息习惯'
+    if (/睡觉|睡眠|起床|作息|入睡|早睡|早起|晚睡/.test(text) || sleepTime.test(text)) return '作息习惯'
     return ''
 }
 
@@ -99,7 +105,28 @@ function relationships(text) {
     if (name && name.length <= 12) return { key: name + '的家庭关系', category: 'family' }
 }
 
+function personalDetail(text) {
+    const name = text.match(/^(?:我叫做?|我的?(?:名字|姓名)(?:是|叫做?))(.+)$/)
+    const nickname = text.match(/^(?:(?:我希望)?(?:以后|今后|平时)?(?:请)?(?:你)?(?:以后|今后)?(?:可以|就|都){0,2}(?:喊我|叫我|称呼我)|我的?(?:昵称|小名)(?:是|叫做?))(.+?)(?:就行了?|就好|吧)?$/)
+    if (name || nickname) {
+        const label = (name || nickname)[1]
+        if (!/^(?:[\p{Script=Han}]{1,6}|[a-zA-Z]{1,20})$/u.test(label) ||
+            /^(?:[你他她它我让请帮把了过]|什么|谁)|起床|提醒|吃饭|开灯|关灯|外卖|出门|回家|睡觉|一下|还是/.test(label)) return
+        return name ? { key: '姓名', category: 'family' } : { key: '称呼偏好', category: 'preference' }
+    }
+    if (/^(?:请)?(?:我(?:更|比较|不)?(?:喜欢|希望|习惯|偏好)|(?:你)?(?:以后|今后|平时))/.test(text) &&
+        /回答|回复|聊天|说话|语气|语速|交流|话痨|多说几句/.test(text) &&
+        /简短|简洁|简明|精简|简练|详细|俏皮|幽默|活泼|话痨|温柔|严肃|直接|啰嗦|废话|中文|英语|英文|多说|少说|多聊|快一点|慢一点/.test(text)) {
+        return { key: '回复风格', category: 'preference' }
+    }
+}
+
 function classify(text, now) {
+    if (/住址|住在|地址|过敏|病史|服药|身份证/.test(text)) return
+    const detail = personalDetail(text)
+    if (detail) return detail
+    // A rejected introduction like “我叫你关灯” cannot be a device alias.
+    if (/^我叫|^(?:以后|今后)?(?:叫我|称呼我|喊我)/.test(text)) return
     if (/^(?:请|帮我|麻烦|能否|看看|查看|查一下|打开|关闭|启动|设置|调到|调成|给我|让)/.test(text)) return
     const shortTerm = temporary(text, now)
     if (shortTerm) return shortTerm
@@ -110,11 +137,27 @@ function classify(text, now) {
         && !/未恢复|没恢复|没解决|仍然|依旧|会恢复/.test(text)) {
         return { key: device + '排障经验', category: 'incident' }
     }
-    if (/今天|今晚|这次|本次|临时|明天|昨天|刚刚|一会|这周|这几天|等下/.test(text)) return
+    if (/今天|今晚|这次|本次|临时|明天|明晚|昨天|刚刚|一会|这周|这几天|等下|这回/.test(text)) return
     if (/睡觉|睡着|午休|夜间|晚上|每天|点后|期间/.test(text) && /禁止|不要|不许|不自动|不能/.test(text)) {
         return { key: (text.match(roomPattern)?.[0] || '') + (device || '安静') + '规则', category: 'rule' }
     }
     const subject = preferenceKey(text)
+    if (subject === '作息习惯' && /^(?:我(?:一般|平常|平时|通常|每天|每晚|经常|早上|晚上|早晨|夜里)?|每天|每晚|平时我|通常我)/.test(text) &&
+        sleepTime.test(text) && !/叫我|提醒|准备|打算|计划|想要|我想|希望|闹钟/.test(text)) {
+        return { key: subject, category: 'schedule' }
+    }
+    if (!subject && text.startsWith('我')) {
+        if (/^我(?:平时|平常|一般|通常|从来|一直|都|也|比较|最|更){0,3}(?:不(?:太|能|爱|喜欢)?(?:吃|喝)|忌口|忌吃|吃不了).+/.test(text)) {
+            return { key: '饮食忌口', category: 'preference' }
+        }
+        if (/^我(?:平时|平常|一般|通常|一直|都|也|比较|最|更){0,3}(?:吃素|素食|(?:喜欢|爱|只|偏好|习惯|常)(?:吃|喝).+|(?:喝|吃).{1,12}不加.+|(?:喜欢|偏好).{0,8}(?:清淡|口味|素食|甜食|咖啡|奶茶))/.test(text)) {
+            return { key: '饮食偏好', category: 'preference' }
+        }
+    }
+    if (subject && subject !== '作息习惯' && !/帮我|给我|提醒|马上|现在就|他|她|别人/.test(text) &&
+        /^(?:(?:平时|平常|一般|通常|每天|晚上|睡前|早上|在|我家|家里|家里的).{0,10})?我(?:最|更|比较|平常|平时|都)?(?:喜欢|习惯|偏好|一般|通常|不喝)|^我家.{0,10}(?:一般|平时|通常|习惯)/.test(text)) {
+        return { key: subject, category: 'preference' }
+    }
     const statedPreference = /^(?:其实|以后|现在)?我(?:平时|一般|通常|更|最|一直|以后|现在|比较|不|也|都|还是|可能|好像|的){0,3}(?:喜欢|习惯|偏好|爱|只喝|常喝|改喝|改用|改成喝)/
     const habitual = /^我(?:每天|通常|平时|一般|经常|以后都)|^以后(?:都|改喝)|^我(?:的)?(?:饮水|喝水|空调|睡眠|灯光|湿度)偏好/
     if (statedPreference.test(text) || (subject && habitual.test(text))) {
@@ -129,15 +172,18 @@ function classify(text, now) {
 
 export function extractMemories(message, { now = new Date() } = {}) {
     const text = normalize(message)
-    if (!text || text.length > 500 || isSensitiveMemory(text) || declinesMemory(text) || skip.test(text) ||
-        /(?:喜欢|习惯|偏好|改喝|爱喝).+还是/.test(text)) return []
+    if (!text || text.length > 500 || isSensitiveMemory(text) || declinesMemory(text) ||
+        unsafeContext.test(text.replace(/\s+/gu, ''))) return []
     const facts = new Map()
-    for (const sentence of text.split(/[。!;\n]+/)) {
-        const value = sentence.replace(/\s+/g, '').replace(/^(?:请)?(?:你)?(?:帮我)?记住[,:]?/, '')
-        if (!value || value.length > 160 || skip.test(value)) continue
+    for (const sentence of text.split(/[。!;\n]+|(?<=\?)/)) {
+        const value = sentence.replace(/\s+/g, '').replace(fillerWord, '')
+            .replace(/^(?:请)?(?:你)?(?:帮我)?(?:记住|记下|记一下|记录一下)[,:]?/, '')
+            .replace(acknowledgement, '')
+        if (!value || value.length > 160 || question.test(value)) continue
         const whole = classify(value, now)
         const parts = whole?.category === 'incident' ? [value] : value.split(/,|还有|而且/)
-        for (const part of parts) {
+        for (const fragment of parts) {
+            const part = fragment.replace(fillerWord, '')
             const fact = parts.length === 1 ? whole : classify(part, now)
             if (!fact) continue
             const pending = uncertain.test(part)
@@ -162,9 +208,12 @@ const topics = [
     [/空调|室温/, '室温'], [/睡眠|睡觉|作息/, '作息'],
     [/定时|计划|提醒/, '定时任务'], [/场景|自动化/, '家庭自动化'],
     [/告警|巡检|全屋|概况/, '家庭概况'], [/故障|排查|离线|重启|异常|不可用/, '设备排障'],
+    [/天气|下雨|下雪|气温|降温|降水|带伞/, '天气'],
+    [/现在几点|几点了|今天几号|星期几|今天周几/, '日期和时间'],
+    [/记忆|记住我|历史记录|聊天记录|上次聊/, '对话记忆'],
 ]
 
-export function summarizeTurns(turns) {
+export function conversationTopics(turns) {
     const subjects = new Set()
     for (const { role, content, tools } of turns) {
         if (role === 'user' && typeof content === 'string' && !isSensitiveMemory(content) &&
@@ -175,5 +224,10 @@ export function summarizeTurns(turns) {
         }
         if (role === 'assistant' && Array.isArray(tools) && tools.includes('diagnose_home_device')) subjects.add('设备排障')
     }
-    return subjects.size ? '讨论过' + [...subjects].slice(-10).join('、') + '。' : ''
+    return [...subjects]
+}
+
+export function summarizeTurns(turns) {
+    const subjects = conversationTopics(turns)
+    return subjects.length ? '讨论过' + subjects.slice(-10).join('、') + '。' : ''
 }

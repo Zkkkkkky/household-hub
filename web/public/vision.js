@@ -1,9 +1,9 @@
 function sharingHint(call) {
     if (call.state === 'stopping') return '正在停止共享…'
     if (call.state === 'starting') return '正在连接摄像头，请等画面就绪后再说话。'
-    if (call.state === 'active') return '画面已就绪，请说话。发图后，本次通话不再自动提取记忆。'
+    if (call.state === 'active') return '画面已就绪。每说完一句发一帧，只回答画面问题，不控制设备。发图后本次通话不再自动提取记忆。'
     if (call.muted) return '取消静音后可重新共享。'
-    return (call.message || '') + '看一次直接说。持续共享最长 5 分钟，讲话时每秒最多发一帧给百炼。'
+    return (call.message || '') + '看一次直接说。持续共享最长 5 分钟，每说完一句发一帧给百炼，只回答画面问题。'
 }
 
 export function createVision({ byId, isAvailable, cameraProfileLabel, onChange }) {

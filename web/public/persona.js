@@ -105,7 +105,7 @@ export function createPersona({ byId, jsonRequest, sessionStamp, onExpired, onSa
             fill(result)
             get('access').textContent = result.isAdmin ? '全家共用' : '仅管理员可编辑'
             notice('warning', result.warning)
-            notice('status', changes ? '已保存。下条文字回复和下次通话会使用新设定。' : '')
+            notice('status', changes ? '已保存。下条回复会使用新设定。' : '')
             get('content').scrollTop = 0
             render(result)
             if (changes) onSaved({ name: result.name, greeting: result.greeting })

@@ -1,0 +1,40 @@
+#trusted-entry { white-space: nowrap; min-height: 42px; }
+#trusted-entry.trusted-manage,
+#trusted-dialog header button {
+    padding: 6px 2px;
+    background: transparent;
+    color: var(--accent);
+    border: 0;
+    font-weight: 600;
+    min-height: 42px;
+}
+#trusted-dialog {
+    margin: auto;
+    width: min(440px, calc(100% - 32px));
+    max-height: 85dvh;
+    padding: 16px 22px 24px;
+    background: var(--panel, var(--surface));
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    box-shadow: var(--shadow);
+}
+#trusted-dialog::backdrop { background: #11282866; }
+#trusted-dialog :is(header, div) { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#trusted-dialog h2 { margin: 0; font-size: 1.15rem; }
+#trusted-dialog h3 { margin: 16px 0 0; font-size: 1rem; }
+#trusted-dialog section { display: grid; gap: 12px; }
+#trusted-dialog p { line-height: 1.65; font-size: .93rem; color: var(--muted); margin: 0; }
+#trusted-dialog p[role] { color: var(--accent); margin: 4px 0 14px; }
+#trusted-dialog section div { padding-top: 12px; border-top: 1px solid var(--line); }
+#trusted-dialog span { font-size: .95rem; overflow-wrap: anywhere; }
+#trusted-dialog small { display: block; margin-top: 5px; color: var(--muted); }
+#trusted-dialog .button { min-height: 44px; flex-shrink: 0; }
+@media (max-width: 1250px) {
+    .workspace-actions:has(#trusted-entry:not([hidden])) .connection-label { display: none; }
+    #trusted-entry { font-size: .85rem; }
+}
+@media (max-width: 700px) {
+    .workspace-actions:has(#trusted-entry:not([hidden])) #sign-in { display: none; }
+    #trusted-entry { min-height: 40px; padding-inline: 8px; }
+}

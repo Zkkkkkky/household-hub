@@ -13,7 +13,9 @@ const previousHashes = {
     household_philips_water: [
         'b26d706c9de567cce5a0172af3ae644880e86e64b9b52a84439bbd90ecdc860a', // 0.1.0
     ],
-    household_camera: [],
+    household_camera: [
+        'b991a69fd3288bb00343ac03b392bf0dc41cf6ae984b298f14634cacabce4669', // 0.1.0
+    ],
 }
 
 function directory(path, create = false) {

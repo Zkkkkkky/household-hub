@@ -84,13 +84,17 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
     const save = db.prepare(`INSERT OR REPLACE INTO proactive_feedback
         (owner,subject,memory_id,score,hidden_until,notified_at,changed_at) VALUES (?,?,?,?,?,?,?)`)
     const prune = db.prepare('DELETE FROM proactive_feedback WHERE changed_at < ?')
-    const scheduled = db.prepare("SELECT payload_json FROM scheduled_tasks WHERE task_type='action_confirm' AND enabled=1")
+    const scheduled = db.prepare("SELECT id FROM scheduled_tasks WHERE task_type='action_confirm' AND enabled=1")
 
-    function activeCommands() {
+    function activeCommands(session, store) {
         const keys = new Set()
         for (const row of scheduled.all()) {
             try {
-                for (const item of JSON.parse(row.payload_json).actions) keys.add(commandKey(item))
+                const task = store.getSchedule(row.id)
+                // A retired rule or another member's private confirmation
+                // must not hide the original member's opportunity to rebind.
+                if (store.commands.scheduleState([session.owner, session.site?.origin], task) !== 'own') continue
+                for (const item of task.payload.actions) keys.add(commandKey(item))
             } catch { /* An incomplete legacy task does not represent an active command. */ }
         }
         return keys
@@ -100,7 +104,7 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
         if (!snapshot) return []
         const memories = memory.forSuggestions()
         const sources = new Map(memories.map(row => [row.id, row]))
-        const existing = activeCommands()
+        const existing = activeCommands(session, store)
         const proposals = suggest({
             snapshot, memories, now: date,
             audits: store.listActionAudit(100), events: store.listPatrolEvents({ limit: 100 }),
