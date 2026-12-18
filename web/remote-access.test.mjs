@@ -97,6 +97,18 @@ test('default remote policy excludes device control, media, HA, maintenance and 
   assert.equal(trial.allows('POST', '/api/robot-video/vacuum.a', new Map()), true)
 })
 
+test('chat recognition and synthesis are POST-only and require an explicit remote voice grant', () => {
+  const assets = new Map()
+  for (const media of ['', 'camera.trial', 'voice', 'voice,camera.trial']) {
+    const policy = createRemotePolicy({ HOUSEHOLD_REMOTE_MEDIA: media })
+    for (const path of ['/api/voice/recognize', '/api/voice/synthesize']) {
+      assert.equal(policy.allows('POST', path, assets), media.split(',').includes('voice'), path)
+      for (const method of ['GET', 'HEAD', 'PUT']) assert.equal(policy.allows(method, path, assets), false)
+      assert.equal(policy.allows('POST', path + '/other', assets), false)
+    }
+  }
+})
+
 test('remote polling does not prolong a session, use resets idle time only, expiry aborts work', async t => {
   const onEnd = t.mock.fn()
   const logins = createSessions({ onEnd })
@@ -395,6 +407,8 @@ async function exerciseRemote(t, remote, startProxy) {
     const data = (await phone(session, { cookie })).data
     assert.ok(data.remote && data.authenticated && data.sessionStamp)
     assert.ok(!data.daemon && !data.plugins && !data.remoteSetup && !data.visionConfigured)
+    assert.equal(data.asrConfigured, false)
+    assert.equal(data.ttsConfigured, false)
     return { cookie, stamp: data.sessionStamp }
   }
   const first = await signIn(2)
@@ -407,7 +421,8 @@ async function exerciseRemote(t, remote, startProxy) {
   const post = (who, path, input) => phone('/api/' + path, {
     cookie: who.cookie, body: { sessionStamp: who.stamp, ...input },
   })
-  for (const path of ['plugins/action', 'remote/start', 'remote/unlink', 'schedules', 'vision', 'proactive']) {
+  for (const path of ['plugins/action', 'remote/start', 'remote/unlink', 'schedules', 'vision', 'proactive',
+    'voice/recognize', 'voice/synthesize']) {
     assert.equal((await post(first, path, {})).status, 404, path)
   }
   const reply = await post(first, 'chat', { message: '你好' })

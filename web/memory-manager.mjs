@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { declinesMemory, extractMemories, forgetRequest, isSensitiveMemory, summarizeTurns } from './memory-extractor.mjs'
+import { conversationTopics, declinesMemory, extractMemories, forgetRequest, isSensitiveMemory } from './memory-extractor.mjs'
 import { createMemoryRetriever, formatMemoryContext } from './memory-retriever.mjs'
 import { createLearningStore } from './learning-store.mjs'
 
@@ -45,7 +45,7 @@ function repeatsFact(answer, row) {
     return measurement && reply.includes(canonical(measurement[0]))
 }
 
-function transaction(db, fn) {
+export function transaction(db, fn) {
     db.exec('BEGIN IMMEDIATE')
     try {
         const result = fn()
@@ -114,7 +114,27 @@ function present(row, isAdmin = false) {
     }
 }
 
-export function createMemoryManager(db, { habitClock } = {}) {
+// Count a topic at most once per completed exchange, even when the user
+// adds several follow-up messages while the assistant is answering.
+function topicSummary(turns, complete) {
+    const counts = new Map()
+    const exchange = new Set()
+    for (const turn of turns) {
+        if (turn.role === 'user' && /[?？]|吗|呢|多少|怎么|几[点度号月]|什么|如何|是否|查一?下|帮我查/.test(turn.content)) {
+            for (const topic of conversationTopics([turn])) exchange.add(topic)
+        }
+        if (turn.role === 'assistant') {
+            for (const topic of exchange) counts.set(topic, (counts.get(topic) || 0) + 1)
+            exchange.clear()
+        }
+    }
+    const frequent = [...counts.keys()].filter(topic => counts.get(topic) >= 2).slice(-10)
+    const others = complete ? conversationTopics(turns).filter(topic => !frequent.includes(topic)).slice(-10) : []
+    return (frequent.length ? '近期多次问到' + frequent.join('、') + '。' : '') +
+        (others.length ? '讨论过' + others.join('、') + '。' : '')
+}
+
+export function createMemoryManager(db, { habitClock, recentTurns } = {}) {
     db.exec('PRAGMA foreign_keys = ON')
     const retriever = transaction(db, () => {
         migrate(db)
@@ -141,17 +161,22 @@ export function createMemoryManager(db, { habitClock } = {}) {
         history_floor=excluded.history_floor,summarized_until=excluded.summarized_until`)
     const lastTurn = db.prepare('SELECT coalesce(max(id),0) AS id FROM conversation_turns')
     const clearOrigin = db.prepare('DELETE FROM conversation_turns WHERE id IN (SELECT turn_id FROM memory_origins WHERE memory_id=?)')
+    const clearContextSummary = db.prepare('DELETE FROM chat_context_summaries WHERE session_key=?')
     const clearSummaries = db.prepare(`DELETE FROM household_memory WHERE category='summary' AND source IN ('summary','voice') AND id IN
         (SELECT summary_id FROM memory_summary_facts WHERE fact_id=?)`)
     const learning = createLearningStore(db, { saveCandidate: save, topicOf: canonical, now: habitClock })
+    const resumed = new Set()
 
-    function invalidate(row) {
+    function invalidate(row, { eraseSource = false } = {}) {
         voiceVersion++
         // Old messages may paraphrase the fact. Keep unrelated visible history, but never
         // replay pre-edit transcripts to a new model instance, including after restart.
         const floor = lastTurn.get().id
         resetContext.run(row.owner, floor, floor)
-        clearOrigin.run(row.id)
+        if (row.owner === shared) db.exec('DELETE FROM chat_context_summaries')
+        else clearContextSummary.run(row.owner)
+        // Correcting or expiring a learned preference must not prune the archive.
+        if (eraseSource) clearOrigin.run(row.id)
         clearSummaries.run(row.id)
     }
 
@@ -275,7 +300,7 @@ export function createMemoryManager(db, { habitClock } = {}) {
                     if (['confirm', 'ignore'].includes(action) && row.status !== 'pending') fail('该条记忆已确认。', 409)
                     learning.feedback(row, action)
                     if (action === 'delete' || action === 'ignore') {
-                        if (row.source !== 'habit' || row.status === 'confirmed') invalidate(row)
+                        if (row.source !== 'habit' || row.status === 'confirmed') invalidate(row, { eraseSource: true })
                         remove.run(row.id)
                     } else if (action === 'pin') {
                         if (typeof input.pinned !== 'boolean') fail('固定状态无效。')
@@ -307,7 +332,7 @@ export function createMemoryManager(db, { habitClock } = {}) {
             transaction(db, () => {
                 for (const row of rows) {
                     learning.feedback(row, 'delete')
-                    invalidate(row)
+                    invalidate(row, { eraseSource: true })
                     remove.run(row.id)
                 }
             })
@@ -378,14 +403,18 @@ export function createMemoryManager(db, { habitClock } = {}) {
 
         function summarize(turns) {
             const prefs = settings.get(owner)
-            const floor = Math.max(prefs?.summarized_until || 0, settings.get(shared)?.history_floor || 0)
+            const floor = Math.max(prefs?.summarized_until || 0, prefs?.history_floor || 0, settings.get(shared)?.history_floor || 0)
             const recent = turns.filter(turn => turn.id > floor)
-            if (recent.length < 12) return
-            const value = summarizeTurns(recent)
-            if (value) {
-                const first = recent[0]
-                const key = '对话摘要 ' + first.createdAt.slice(0, 10) + ' · ' + first.id
-                const summary = save(owner, { key, value, category: 'summary', importance: 1 }, { source: 'summary', confidence: 0.8 })
+            if (recent.length < 4 || recent.at(-1).role !== 'assistant') return
+            const complete = recent.length >= 12
+            const value = topicSummary(recent, complete)
+            const first = recent[0]
+            const key = '对话摘要 ' + first.createdAt.slice(0, 10) + ' · ' + first.id
+            const previous = find.get(owner, canonical(key), 'confirmed')
+            const writable = !previous || (previous.source === 'summary' && !previous.pinned)
+            if (value && writable && previous?.value !== value) {
+                const summary = save(owner, { key, value, category: 'summary', importance: 1 },
+                    { previous, source: 'summary', confidence: 0.8 })
                 db.prepare(`INSERT OR IGNORE INTO memory_summary_facts(fact_id, summary_id)
                     SELECT m.id,? FROM household_memory m JOIN memory_origins o ON o.memory_id=m.id
                     WHERE m.owner=? AND o.turn_id BETWEEN ? AND ?`).run(summary.id, owner, first.id, recent.at(-1).id)
@@ -398,6 +427,8 @@ export function createMemoryManager(db, { habitClock } = {}) {
                     SELECT id FROM household_memory WHERE owner=? AND source='summary' AND pinned=0
                     ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET 8)`).run(owner)
             }
+            // Keep the same card open for this batch until the ordinary cutoff.
+            if (!complete) return
             db.prepare(`INSERT INTO memory_settings(owner,summarized_until) VALUES (?,?)
                 ON CONFLICT(owner) DO UPDATE SET summarized_until=excluded.summarized_until`).run(owner, recent.at(-1).id)
         }
@@ -425,6 +456,12 @@ export function createMemoryManager(db, { habitClock } = {}) {
             })
         }
 
+        // Resume an unfinished summary once, on the member's first use after
+        // startup. Only use topic labels, never replay old messages as facts.
+        if (recentTurns && !resumed.has(owner)) {
+            if (autoRemember()) transaction(db, () => summarize(recentTurns(owner, 50)))
+            resumed.add(owner)
+        }
         return {
             list, manage, remember, forget, afterTurn, contextState, finishVoice,
             forSuggestions() {
@@ -492,7 +529,7 @@ export function createMemoryManager(db, { habitClock } = {}) {
             const row = find.get(shared, canonical(key), 'confirmed')
             if (!row) return false
             transaction(db, () => {
-                invalidate(row)
+                invalidate(row, { eraseSource: true })
                 remove.run(row.id)
             })
             return true

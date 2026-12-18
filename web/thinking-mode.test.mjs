@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import test from 'node:test'
 import { agentStatus } from './agent.mjs'
+import { memberKey } from './habit-events.mjs'
 
 const dashboard = 'http://127.0.0.1:18765'
 const provider = 'http://127.0.0.1:19876/chat/completions'
@@ -199,10 +200,17 @@ test('chat switches reasoning per message and streams it ahead of the device ans
     const cookie = callback.headers.getSetCookie().find((item) => item.startsWith('household_session=')).split(';')[0]
     const chat = (body, accept) => send('/api/chat', { cookie, body, accept })
     const events = ({ text }) => text.trim().split('\n').map((line) => JSON.parse(line))
+    const savedIds = async () => {
+        const response = await send('/api/chat/history', { cookie }).complete
+        const { turns, memberAvailable } = JSON.parse(response.text)
+        assert.equal(memberAvailable, true)
+        assert.deepEqual(turns.slice(-2).map(turn => turn.role), ['user', 'assistant'])
+        return turns.slice(-2).map(turn => turn.id)
+    }
 
     const ordinary = await chat({ message: '你好' }).complete
     assert.equal(ordinary.status, 200)
-    assert.deepEqual(JSON.parse(ordinary.text), { answer: '你好。', tools: [] })
+    assert.deepEqual(JSON.parse(ordinary.text), { answer: '你好。', tools: [], turnIds: await savedIds() })
 
     await t.test('capabilities require login and expose only display metadata for the registered tools and skills', async () => {
         assert.equal((await send('/api/capabilities').complete).status, 401)
@@ -236,7 +244,9 @@ test('chat switches reasoning per message and streams it ahead of the device ans
     const streamedEvents = events(streamed)
     assert.equal(streamedEvents.filter(({ type }) => type === 'reasoning').map(({ text }) => text).join(''),
         '先查主卧的除湿机。\n\n设备返回了湿度。')
-    assert.deepEqual(streamedEvents.at(-1), { type: 'result', answer: '主卧湿度 51%。', tools: ['read_home_device'] })
+    assert.deepEqual(streamedEvents.at(-1), {
+        type: 'result', answer: '主卧湿度 51%。', tools: ['read_home_device'], turnIds: await savedIds(),
+    })
     assert.equal(requests[2].messages.find(({ tool_calls }) => tool_calls?.length).reasoning_content, '先查主卧的除湿机。')
     const readback = JSON.parse(requests[2].messages.find(({ role }) => role === 'tool').content)
     assert.equal(readback.status, 'ok')
@@ -247,7 +257,7 @@ test('chat switches reasoning per message and streams it ahead of the device ans
     assert.ok(requests[3].messages.some(({ content }) => content?.includes('主卧湿度 51%。')))
 
     const off = await chat({ message: '关闭思考后继续', thinking: false }).complete
-    assert.deepEqual(JSON.parse(off.text), { answer: '好的。', tools: [] })
+    assert.deepEqual(JSON.parse(off.text), { answer: '好的。', tools: [], turnIds: await savedIds() })
     assert.deepEqual(requests.map(({ thinking }) => thinking.type), ['disabled', 'enabled', 'enabled', 'enabled', 'disabled'])
 
     const truncated = events(await chat({ message: '模拟中途截断', thinking: true }, ndjson).complete)
@@ -442,7 +452,9 @@ test('memory HTTP endpoints and agent isolate HA users across reconnects and ide
     assert.match(completions.at(-1).messages[0].content, /45度/)
     ha.unavailable = true
     assert.equal((await again()).memberAvailable, false)
-    assert.deepEqual((await again('/api/chat/history')).turns, [])
+    const unavailable = await again('/api/chat/history')
+    assert.equal(unavailable.memberAvailable, false)
+    assert.deepEqual(unavailable.turns, [])
     await again('/api/memories', { action: 'create', memory: shared }, 503)
     await again('/api/chat', { message: '水温呢？' })
     assert.doesNotMatch(JSON.stringify(completions.at(-1).messages), /45度|茶水间/)
@@ -454,6 +466,64 @@ test('memory HTTP endpoints and agent isolate HA users across reconnects and ide
     await again('/api/chat', { message: '水温呢？' })
     assert.doesNotMatch(JSON.stringify(completions.at(-1).messages), /45度/)
     assert.equal((await again()).memories.length, 1)
+})
+
+test('chat history pages keep their order across logins and new replies, scoped to the verified member', async t => {
+    const { login, ha } = await memoryDashboard(t, './server.mjs?history-pages')
+    const path = '/api/chat/history'
+    const alice = await login('alpha')
+    const bob = await login('beta')
+    const ids = []
+    const ask = async index => {
+        const reply = await alice('/api/chat', { message: `折纸练习第 ${index} 步。` })
+        ids.push(...reply.turnIds)
+    }
+    await ask(1)
+    const other = await bob('/api/chat', { message: '另一位成员的谜题。' })
+    for (let i = 2; i <= 25; i++) await ask(i)
+    const full = await alice(path)
+    assert.equal(full.hasMore, false)
+    assert.deepEqual(full.turns.map(turn => turn.id), ids)
+
+    await ask(26)
+    await ask(27)
+    const phone = await login('alpha')
+    const latest = await phone(path)
+    assert.equal(latest.sessionStamp, (await phone('/api/session')).sessionStamp)
+    assert.equal(latest.memberAvailable, true)
+    assert.equal(typeof latest.voiceMemory, 'boolean')
+    assert.ok(latest.revision)
+    assert.equal(latest.hasMore, true)
+    assert.deepEqual(latest.turns.map(turn => turn.id), ids.slice(-50))
+    const older = path + '?before=' + latest.turns[0].id
+    const extra = await alice('/api/chat', { message: '电脑上又发来一条。' })
+    const previous = await phone(older)
+    assert.equal(previous.hasMore, false)
+    assert.equal(previous.revision, latest.revision)
+    assert.deepEqual([...previous.turns, ...latest.turns].map(turn => turn.id), ids)
+    assert.deepEqual((await phone(path)).turns.slice(-2).map(turn => turn.id), extra.turnIds)
+    assert.deepEqual((await phone(path + '?before=' + ids[0])).turns, [])
+
+    // Even a real cursor and the other member's owner key cannot select their archive.
+    const owner = encodeURIComponent(memberKey('alpha'))
+    const scoped = await bob(older + '&owner=' + owner + '&sessionKey=' + owner)
+    assert.equal(scoped.hasMore, false)
+    assert.deepEqual(scoped.turns.map(turn => turn.id), other.turnIds)
+    ha.unavailable = true
+    const unavailable = await phone(older)
+    assert.equal(unavailable.memberAvailable, false)
+    assert.equal(unavailable.hasMore, false)
+    assert.deepEqual(unavailable.turns, [])
+})
+
+test('chat history requires a login and accepts only a single positive safe integer cursor', async t => {
+    const { login, send } = await memoryDashboard(t, './server.mjs?history-cursor')
+    const path = '/api/chat/history?before='
+    assert.equal((await send(path + '42').complete).status, 401)
+    const member = await login('beta')
+    for (const cursor of ['', '0', '-1', '1.5', '1e3', 'NaN', '9007199254740992', '1&before=2']) {
+        await member(path + cursor, undefined, 400)
+    }
 })
 
 test('three verified weekday dashboard controls teach only their owner after review', async t => {

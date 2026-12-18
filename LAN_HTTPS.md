@@ -1,4 +1,4 @@
-# 家庭 Wi-Fi 下的 HTTPS 和实时通话
+# 家庭 Wi-Fi 下的 HTTPS 和按住说话
 
 先按 [README](README.md) 配置 `HOUSEHOLD_LAN_IPV4`，在路由器上为电脑保留这个地址。为同一个家庭网段额外开启看板 HTTPS 端口 8766 和 Home Assistant 登录端口 8124。两者只绑定配置的网卡地址，无需在路由器做端口转发。原有 HTTP 入口继续工作，HTTPS 使用独立的安全登录 Cookie。首次切换入口时需要重新登录。
 

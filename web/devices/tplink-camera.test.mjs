@@ -1,0 +1,371 @@
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
+import { PassThrough, Readable } from 'node:stream'
+import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
+import sharp from 'sharp'
+import { maxImageBytes } from '../aliyun-omni.mjs'
+import { createTplinkCamera } from './tplink-camera.mjs'
+
+const session = (sessionStamp = 'first', site = { secure: true }) => ({
+    sessionStamp, site, isBound: () => true, idleUntil: Date.now() + 30_000, mustEndAt: Date.now() + 60_000,
+})
+const packet = Buffer.concat([
+    Buffer.from('--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n'),
+    Buffer.from([0xff, 0xd8, 0xff, 0xd9, 13, 10]),
+])
+
+function fixture(t) {
+    const children = []
+    const provider = {
+        version: () => 'v1',
+        async stream(channel, version) {
+            const child = Object.assign(new EventEmitter(), {
+                channel, version, stdout: new PassThrough(), killed: false,
+                kill() { this.killed = true; this.stdout.end() },
+            })
+            children.push(child)
+            return child
+        },
+    }
+    const service = createTplinkCamera({ provider })
+    t.after(() => service.close())
+    async function request(actor, path, { data, headers, method } = {}) {
+        const req = Readable.from(data ? [Buffer.from(JSON.stringify(data))] : [])
+        req.method = method ?? (data ? 'POST' : 'GET')
+        req.headers = { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin',
+            'x-dashboard-session': actor?.sessionStamp, ...headers }
+        const res = Object.assign(new EventEmitter(), {
+            output: Buffer.alloc(0),
+            writeHead(status, fields) { this.status = status; this.headers = fields; this.headersSent = true },
+            write(chunk) { this.output = Buffer.concat([this.output, Buffer.from(chunk)]) },
+            end(chunk) { if (chunk) this.write(chunk); this.ended = true },
+            disconnect() { this.destroyed = true; this.emit('close') },
+        })
+        await service.route(req, res, actor, new URL('/api/direct/tplink/' + path, 'https://home.invalid'))
+        return res
+    }
+    const play = (actor, channel = 1, options) => request(actor, channel + '/live.mjpeg', options)
+    return { service, provider, children, request, play }
+}
+
+test('a local HTTPS or loopback login can play immediately, without a background stream or extra credential', async t => {
+    const { service, provider, children, play } = fixture(t)
+    assert.deepEqual(service.describe(null), {})
+    for (const actor of [session(), session('loopback', { setup: true })]) {
+        assert.deepEqual(service.describe(actor), { tplinkCamera: true })
+        assert.equal(service.authorization(actor), 'v1')
+        assert.equal(children.length, 0)
+    }
+    const first = await play(session())
+    const second = await play(session('loopback', { setup: true }), 2)
+    for (const child of children) child.stdout.write(packet)
+    await setImmediate()
+    assert.deepEqual(first.output, packet)
+    assert.deepEqual(second.output, packet)
+    provider.version = () => null
+    const actor = session()
+    assert.deepEqual(service.describe(actor), {})
+    assert.equal(service.authorization(actor), null)
+    assert.equal((await play(actor)).status, 404)
+    await assert.rejects(service.capture(actor, new AbortController().signal), { status: 403 })
+    assert.equal(children.length, 2)
+})
+
+test('remote, expired, malformed, cross-origin and mismatched requests cannot open a lens', async t => {
+    const { service, children, play, request } = fixture(t)
+    for (const site of [{ remote: true, secure: true }, { secure: false }]) {
+        const user = session('blocked', site)
+        assert.deepEqual(service.describe(user), {})
+        assert.equal(service.authorization(user), null)
+        assert.equal((await play(user)).status, 403)
+        await assert.rejects(service.capture(user, new AbortController().signal), { status: 403 })
+    }
+    await assert.rejects(play(null), { status: 401 })
+    await assert.rejects(service.capture(null, new AbortController().signal), { status: 401 })
+    const actor = session()
+    assert.equal((await request(actor, 'unlock', { data: { sessionStamp: actor.sessionStamp } })).status, 403)
+    assert.equal((await play(actor, 1, { method: 'POST' })).status, 403)
+    for (const path of ['0/live.mjpeg', '3/live.mjpeg', '1/live.mjpeg?extra=1', '1/snapshot.jpg']) {
+        assert.equal((await request(actor, path)).status, 403)
+    }
+    for (const headers of [{ 'sec-fetch-site': 'cross-site' }, { 'x-dashboard-session': 'old' }, { 'x-dashboard-session': undefined }]) {
+        assert.equal((await play(actor, 1, { headers })).status, 403)
+    }
+    actor.mustEndAt = Date.now() - 1
+    assert.deepEqual(service.describe(actor), {})
+    assert.equal(service.authorization(actor), null)
+    await assert.rejects(play(actor), { status: 401 })
+    assert.equal(children.length, 0)
+})
+
+test('revoked members lose access to both preview and sampling in the same session', async t => {
+    const { service, children, play } = fixture(t)
+    const actor = { ...session(), owner: 'member', memberAllowed: () => true }
+    const preview = await play(actor)
+    children[0].stdout.write(packet)
+    await setImmediate()
+    actor.memberAllowed = () => false
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.equal(preview.ended, true)
+    assert.deepEqual(preview.output, packet)
+    assert.equal(children[0].killed, true)
+    assert.equal(service.authorization(actor), null)
+    await assert.rejects(service.capture(actor, new AbortController().signal), { status: 401 })
+})
+
+test('one worker per lens, frame-boundary joins, independent cancellation and slow clients', async t => {
+    const { service, children, play } = fixture(t)
+    const alice = session()
+    const bob = session('second')
+    const a = await play(alice)
+    children[0].stdout.write(packet.subarray(0, 12))
+    await setImmediate()
+    const b = await play(bob)
+    const other = await play(alice, 2)
+    assert.deepEqual(children.map(child => child.channel), [1, 2])
+    children[0].stdout.write(packet.subarray(12))
+    await setImmediate()
+    for (const res of [a, b]) {
+        assert.equal(res.status, 200)
+        assert.equal(res.headers['Cache-Control'], 'no-store')
+        assert.equal(res.headers['Cross-Origin-Resource-Policy'], 'same-origin')
+        assert.equal(res.headers['Content-Type'], 'multipart/x-mixed-replace; boundary=frame')
+        assert.deepEqual(res.output, packet)
+    }
+    assert.equal(other.output.length, 0)
+    b.writableNeedDrain = true
+    children[0].stdout.write(packet)
+    children[1].stdout.write(packet)
+    await setImmediate()
+    assert.deepEqual(a.output, Buffer.concat([packet, packet]))
+    assert.deepEqual(b.output, packet)
+    assert.deepEqual(other.output, packet)
+    service.cancel(alice)
+    assert.equal(a.ended, true)
+    assert.equal(other.ended, true)
+    assert.equal((await play(alice)).status, 403)
+    assert.equal(children[1].killed, true)
+    assert.equal(children[0].killed, false)
+    b.writableNeedDrain = false
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.deepEqual(b.output, Buffer.concat([packet, packet]))
+    b.disconnect()
+    assert.equal(children[0].killed, true)
+})
+
+test('camera replacement stops the old stream and the next request uses the new version', async t => {
+    const { service, provider, children, play } = fixture(t)
+    const actor = session()
+    const before = await play(actor)
+    children[0].stdout.write(packet)
+    await setImmediate()
+    provider.version = () => 'v2'
+    assert.deepEqual(service.describe(actor), { tplinkCamera: true })
+    assert.equal(service.authorization(actor), 'v2')
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.deepEqual(before.output, packet)
+    assert.equal(before.ended, true)
+    assert.equal(children[0].killed, true)
+    const fresh = await play(actor)
+    assert.equal(children[1].version, 'v2')
+    service.close()
+    assert.equal(fresh.status, 503)
+    assert.equal(children[1].killed, true)
+    assert.deepEqual(service.describe(actor), {})
+})
+
+test('disconnect during startup kills a late worker without closing its replacement', async t => {
+    const { provider, children, play } = fixture(t)
+    const actor = session()
+    const start = provider.stream
+    const gate = Promise.withResolvers()
+    provider.stream = async (...args) => { await gate.promise; return start(...args) }
+    const first = await play(actor)
+    first.disconnect()
+    provider.stream = start
+    const replacement = await play(actor)
+    gate.resolve()
+    await setImmediate()
+    assert.deepEqual(children.map(c => c.killed), [false, true])
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.deepEqual(replacement.output, packet)
+})
+
+test('expiry removes only its own viewer and a stalled decoder times out even with no more frames', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const { children, play } = fixture(t)
+    const first = session()
+    first.mustEndAt = Date.now() + 500
+    const second = session('second')
+    const a = await play(first)
+    const b = await play(second)
+    children[0].stdout.write(packet)
+    await setImmediate()
+    t.mock.timers.tick(501)
+    assert.equal(a.ended, true)
+    assert.equal(children[0].killed, false)
+    t.mock.timers.tick(15_000)
+    assert.equal(b.ended, true)
+    assert.equal(children[0].killed, true)
+})
+
+test('decoder startup errors are sanitized and leave the channel available for a retry', async t => {
+    const { provider, play, children } = fixture(t)
+    const actor = session()
+    const start = provider.stream
+    provider.stream = async () => { throw new Error('private-connection-details') }
+    const res = await play(actor)
+    await setImmediate()
+    assert.equal(res.status, 503)
+    assert.doesNotMatch(res.output.toString(), /private-connection-details/)
+    provider.stream = start
+    const retry = await play(actor)
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.deepEqual(retry.output, packet)
+})
+
+async function solid(background) {
+    return sharp({ create: { width: 160, height: 90, channels: 3, background } }).jpeg().toBuffer()
+}
+
+async function frame(worker, bytes) {
+    worker.stdout.write(Buffer.concat([
+        Buffer.from('--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + bytes.length + '\r\n\r\n'),
+        bytes, Buffer.from('\r\n'),
+    ]))
+    await setImmediate()
+}
+
+async function colors({ jpeg, channels }) {
+    assert.ok(jpeg.length <= maxImageBytes)
+    const { info, data } = await sharp(jpeg).raw().toBuffer({ resolveWithObject: true })
+    assert.equal(info.width * 9, info.height * 8 * channels.length)
+    const result = []
+    for (const y of [info.height / 4, info.height * 3 / 4]) {
+        for (let i = 0; i < channels.length; i++) {
+            const x = info.width * (i + 0.5) / channels.length
+            const offset = (y * info.width + x) * 3
+            result.push([...data.subarray(offset, offset + 3)].map(v => Math.round(v / 255)).join(''))
+        }
+    }
+    return result
+}
+
+test('fresh observations share preview workers, align both columns and sample again one second later', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const { service, children, play } = fixture(t)
+    const actor = session()
+    const [white, red, green, blue, yellow] = await Promise.all(['white', 'red', 'lime', 'blue', 'yellow'].map(solid))
+    const preview = await play(actor)
+    await frame(children[0], white)
+    const capture = service.capture(actor, new AbortController().signal)
+    assert.deepEqual(children.map(c => c.channel), [1, 2])
+    await frame(children[0], white)
+    t.mock.timers.tick(1200)
+    await frame(children[0], red)
+    await frame(children[1], green)
+    t.mock.timers.tick(900)
+    await frame(children[0], white)
+    await frame(children[1], white)
+    t.mock.timers.tick(100)
+    await frame(children[1], yellow)
+    await frame(children[0], blue)
+    const result = await capture
+    assert.deepEqual(result.channels, [1, 2])
+    assert.deepEqual(await colors(result), ['100', '010', '001', '110'])
+    assert.deepEqual(children.map(c => c.killed), [false, true])
+    const before = preview.output.length
+    await frame(children[0], red)
+    assert.ok(preview.output.length > before)
+    preview.disconnect()
+    assert.equal(children[0].killed, true)
+})
+
+test('a single surviving lens is labelled by its channel, missing temporal samples remain black', async t => {
+    const { service, children } = fixture(t)
+    const actor = session()
+    const capture = service.capture(actor, new AbortController().signal)
+    await frame(children[0], Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+    await frame(children[1], await solid('blue'))
+    for (const child of children) child.stdout.end()
+    const result = await capture
+    assert.deepEqual(result.channels, [2])
+    assert.deepEqual(await colors(result), ['001', '000'])
+    assert.ok(children.every(c => c.killed))
+})
+
+test('a stalled lens has a bounded wait and busy imagery is re-encoded under the model budget', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const { service, children } = fixture(t)
+    const actor = session()
+    const image = await sharp(randomBytes(640 * 360 * 3), { raw: { width: 640, height: 360, channels: 3 } })
+        .withMetadata().jpeg({ quality: 99 }).toBuffer()
+    assert.ok(image.length > maxImageBytes)
+    const capture = service.capture(actor, new AbortController().signal)
+    await frame(children[0], image)
+    t.mock.timers.tick(4000)
+    t.mock.timers.tick(1001)
+    await frame(children[0], image)
+    const result = await capture
+    assert.deepEqual(result.channels, [1])
+    assert.ok(result.jpeg.length <= maxImageBytes)
+    assert.equal((await sharp(result.jpeg).metadata()).exif, undefined)
+    assert.ok(children.every(c => c.killed))
+})
+
+test('sampling requires a current local session, can be cancelled independently and stops on camera replacement', async t => {
+    const { service, children, play, provider } = fixture(t)
+    const actor = session()
+    const active = new AbortController()
+    assert.equal(service.authorization(actor), 'v1')
+    await assert.rejects(service.capture(actor, AbortSignal.abort()), { name: 'AbortError' })
+    actor.site.remote = true
+    await assert.rejects(service.capture(actor, active.signal), { status: 403 })
+    delete actor.site.remote
+    assert.equal(children.length, 0)
+    const preview = await play(actor, 1)
+    const capture = service.capture(actor, active.signal)
+    const image = await solid('red')
+    await frame(children[0], image)
+    active.abort()
+    await assert.rejects(capture, { name: 'AbortError' })
+    assert.deepEqual(children.map(c => c.killed), [false, true])
+    assert.equal(preview.ended, undefined)
+    const next = service.capture(actor, new AbortController().signal)
+    await frame(children[0], image)
+    service.cancel(actor)
+    await assert.rejects(next, { status: 403 })
+    assert.equal(service.authorization(actor), null)
+    await assert.rejects(service.capture(actor, new AbortController().signal), { status: 403 })
+    const fresh = session('another')
+    const last = service.capture(fresh, new AbortController().signal)
+    await frame(children.at(-2), image)
+    provider.version = () => 'v2'
+    children.at(-2).stdout.end()
+    children.at(-1).stdout.end()
+    await assert.rejects(last, { status: 403 })
+    assert.equal(service.authorization(fresh), 'v2')
+    assert.ok(children.every(c => c.killed))
+})
+
+test('expired sessions and empty decoders never yield a collage', async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+    const { service, children } = fixture(t)
+    const actor = session()
+    const failed = service.capture(actor, new AbortController().signal)
+    t.mock.timers.tick(15_001)
+    await assert.rejects(failed, { status: 503 })
+    actor.mustEndAt = Date.now() + 500
+    const expired = service.capture(actor, new AbortController().signal)
+    await frame(children.at(-1), await solid('red'))
+    t.mock.timers.tick(501)
+    await assert.rejects(expired, { status: 401 })
+    assert.ok(children.every(c => c.killed))
+})

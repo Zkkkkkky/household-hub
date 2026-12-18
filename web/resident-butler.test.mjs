@@ -164,6 +164,7 @@ test('resident butler persists conversation, supports mid-flight steer, and enfo
     toolGate.resolve()
     const reply = await firstTurn
     assert.equal(reply.answer, '已收到插话，改为查看客厅状态。')
+    assert.equal(reply.turnIds, undefined)
     for (const request of requests.slice(0, 2)) {
         assert.match(request.messages[0].content, /小满/)
         assert.match(request.messages[0].content, /俏皮/)
@@ -225,6 +226,122 @@ test('a late reply about a deleted shared fact cannot reintroduce it into person
     assert.equal((await butler.send({ message: '名字呢？' })).answer, '未找到。')
 })
 
+test('long chat automatically sends an older summary plus complete recent turns without extra model calls', async t => {
+    withAgentEnv(t)
+    const store = createMemoryStore(':memory:')
+    t.after(() => store.close())
+    const sessionKey = 'member:summary'
+    const login = () => createResidentButler({
+        memoryStore: store, sessionKey, memberMemory: store.manager.forMember(sessionKey), maxContextChars: 4000,
+    })
+    const requests = []
+    const longAnswer = '计划先画出草图。' + '接着上色。'.repeat(930) + '很长的回复结尾。'
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages)
+        return streamCompletion({ content: requests.length === 1 ? longAnswer : '我们用浅蓝色吧。' })
+    })
+    const desktop = login()
+    await desktop.send({ message: '我们决定给木船画一只海鸥。' })
+    await desktop.send({ message: '先选一种颜色。' })
+    await login().send({ message: '继续画刚才的图案。' })
+    assert.equal(requests.length, 3)
+    for (const messages of requests.slice(1)) {
+        assert.equal(messages[0].role, 'system')
+        assert.doesNotMatch(messages[0].content, /木船|海鸥/)
+        assert.equal(messages[1].role, 'user')
+        assert.match(JSON.stringify(messages[1]), /较早对话摘要.*海鸥.*画出草图/)
+        assert.doesNotMatch(JSON.stringify(messages), /很长的回复结尾/)
+        assert.ok(JSON.stringify(messages.slice(1)).length < 4000)
+    }
+    assert.match(JSON.stringify(requests[2].slice(2)), /先选一种颜色.*浅蓝色.*继续画刚才的图案/)
+    assert.equal(desktop.historyPage().turns[1].content, longAnswer)
+})
+
+test('separate logins and a reopened database restore the latest member transcript and inject recalled facts', async t => {
+    withAgentEnv(t)
+    const dir = mkdtempSync(join(tmpdir(), 'household-resume-'))
+    const file = join(dir, 'butler.sqlite')
+    let store = createMemoryStore(file)
+    t.after(() => {
+        store.close()
+        rmSync(dir, { recursive: true, force: true })
+    })
+    const login = (sessionKey = 'member:first') => createResidentButler({
+        memoryStore: store, sessionKey, memberMemory: store.manager.forMember(sessionKey),
+    })
+    const requests = []
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages)
+        return streamCompletion({ content: '第' + requests.length + '次答复。' })
+    })
+    const desktop = login()
+    const phone = login()
+    const first = await desktop.send({ message: '今天想聊折纸。' })
+    assert.deepEqual(first.turnIds, desktop.history().map(turn => turn.id))
+    assert.equal(first.turnIds.length, 2)
+    await phone.send({ message: '先折一只小船。' })
+    assert.match(JSON.stringify(requests.at(-1)), /今天想聊折纸.*第1次答复/)
+    await login('member:second').send({ message: '另一个人的画板。' })
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /折纸|小船/)
+    await desktop.send({ message: '继续刚才的话题。' })
+    const resumed = JSON.stringify(requests.at(-1).slice(1))
+    assert.match(resumed, /今天想聊折纸.*先折一只小船.*第2次答复.*继续刚才的话题/)
+    assert.doesNotMatch(resumed, /另一个人的画板|第3次答复/)
+    await phone.send({ message: '我平时喜欢喝45度的水。' })
+    assert.match(JSON.stringify(requests.at(-1)), /第4次答复/)
+    store.close()
+    store = createMemoryStore(file)
+    const restored = login()
+    await restored.send({ message: '饮水温度有什么偏好？' })
+    const afterRestart = requests.at(-1)
+    assert.match(afterRestart[0].content, /45度/)
+    assert.match(JSON.stringify(afterRestart.slice(1)), /折纸.*小船.*第5次答复/)
+    assert.doesNotMatch(JSON.stringify(afterRestart), /另一个人的画板/)
+    await login().send({ message: '忘掉我的饮水偏好' })
+    await restored.send({ message: '我们改聊天气吧。' })
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /45度|小船|折纸/)
+    assert.ok(restored.history().some(turn => turn.content.includes('小船')))
+    store.close()
+    store = createMemoryStore(file)
+    await login().send({ message: '继续。' })
+    assert.match(JSON.stringify(requests.at(-1)), /我们改聊天气/)
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /45度|小船|折纸/)
+})
+
+test('a simultaneous reply from another login is included in the next prompt, without reviving forgotten history', async t => {
+    withAgentEnv(t)
+    const memoryStore = createMemoryStore(':memory:')
+    t.after(() => memoryStore.close())
+    const sessionKey = 'member:one'
+    const memberMemory = memoryStore.manager.forMember(sessionKey)
+    const desktop = createResidentButler({ memoryStore, sessionKey, memberMemory })
+    const phone = createResidentButler({ memoryStore, sessionKey, memberMemory })
+    const requests = []
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        requests.push(JSON.parse(options.body).messages)
+        if (requests.length === 1) {
+            await phone.send({ message: '手机上说了纸船。' })
+            return streamCompletion({ content: '电脑上收到。' })
+        }
+        if (requests.length === 4) {
+            await phone.send({ message: '忘掉我的饮水偏好' })
+            return streamCompletion({ content: '你喜欢喝45度的水。' })
+        }
+        return streamCompletion({ content: '好的。' })
+    })
+    const desktopReply = await desktop.send({ message: '电脑上问好。' })
+    assert.equal(desktopReply.historyChanged, true)
+    assert.deepEqual(desktopReply.turnIds, desktop.history().slice(-2).map(turn => turn.id))
+    await desktop.send({ message: '我平时喜欢喝45度的水。' })
+    assert.match(JSON.stringify(requests.at(-1)), /手机上说了纸船.*电脑上收到/)
+    const late = await desktop.send({ message: '水温呢？' })
+    assert.match(late.memoryWarning, /未保存/)
+    assert.equal(late.turnIds, undefined)
+    assert.doesNotMatch(JSON.stringify(desktop.history()), /45度/)
+    await desktop.send({ message: '你好。' })
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /45度|纸船/)
+})
+
 test('explicit memory tools use the same personal scope, do not persist credentials, and forget without a provider', async t => {
     withAgentEnv(t)
     const store = createMemoryStore(':memory:')
@@ -261,7 +378,9 @@ test('explicit memory tools use the same personal scope, do not persist credenti
     assert.equal(requests.length, 4)
     assert.equal(memberMemory.list().memories.length, 0)
     assert.doesNotMatch(JSON.stringify(butler.history()), /45度/)
-    await butler.send({ message: '密码是测试字符，请记住' })
+    const privateReply = await butler.send({ message: '密码是测试字符，请记住' })
+    assert.equal(privateReply.turnIds, undefined)
+    assert.match(privateReply.memoryWarning, /未保存/)
     assert.doesNotMatch(JSON.stringify(requests.at(-1)), /45度/)
     assert.doesNotMatch(JSON.stringify(butler.history()), /测试字符/)
     await butler.send({ message: '你好' })

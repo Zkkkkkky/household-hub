@@ -7,15 +7,17 @@ import { watchWindowsStop } from './windows-stop.mjs'
 import { pipeline } from 'node:stream/promises'
 import { agentStatus, classifyControlTargets, resolveAgentConfig, sanitizeControlParams } from './agent.mjs'
 import { WebSocketServer } from 'ws'
-import { createOmniRealtime } from './aliyun-voice.mjs'
+import { createVoiceCall } from './aliyun-voice.mjs'
 import { createOmniVision } from './aliyun-vision.mjs'
-import { knownVoice, omniVoices, selectedVoice, serveVoicePreview } from './omni-voices.mjs'
+import { omniVoices, selectedVoice, serveVoicePreview } from './omni-voices.mjs'
 import { executeDeviceControl, matchesReadback, prepareDeviceControl } from './dashboard-control.mjs'
 import { createHomeAssistantDaemon } from './ha-daemon.mjs'
 import { createHabitEvents, memberKey } from './habit-events.mjs'
 import { confirmationText, reviewControl } from './proactive-butler.mjs'
 import { createProvider } from './devices/provider.mjs'
 import { createDirectService } from './devices/direct.mjs'
+import { createTplinkCamera } from './devices/tplink-camera.mjs'
+import { createChildActivity } from './child-activity.mjs'
 import { haOrigin, HomeAssistantError, openCameraStream, readCurrentMember, readDeviceDiagnostics, readDevices } from './home-assistant.mjs'
 import { listenDashboard, localSites, remoteSite, startLocal } from './network/sites.mjs'
 import { remoteSettings } from './network/remote-settings.mjs'
@@ -39,10 +41,19 @@ import { createScheduler } from './scheduler.mjs'
 import { createSelfInspectTools } from './self-inspect.mjs'
 import { createSkillRegistry } from './skill-loader.mjs'
 import { createVoiceInput } from './voice.mjs'
+import { createPushToTalkInput } from './voice-asr.mjs'
+import { createSpeechOutput } from './voice-tts.mjs'
+import { createChatVoice } from './chat-voice.mjs'
 import { createVoiceMemory } from './voice-memory.mjs'
 
 const runtimeMode = process.env.HOUSEHOLD_RUNTIME_MODE || 'compat'
 if (!['compat', 'hybrid'].includes(runtimeMode)) throw new Error('当前支持 compat 或 hybrid 运行模式。')
+// The control panel checks imports and model settings before retiring a healthy
+// dashboard. Exit before opening the database or starting any services.
+if (process.argv[2] === '--check-dashboard-startup') {
+  resolveAgentConfig()
+  process.exit(0)
+}
 const metrics = createMetrics()
 const local = localSites(process.env)
 const { origin } = local
@@ -51,6 +62,7 @@ const streams = createEventStreams()
 const broadcastEvent = streams.emit
 const logins = createSessions({ onEnd })
 const { sessions, sessionFor, endSession } = logins
+const tplinkCamera = runtimeMode === 'hybrid' ? createTplinkCamera() : null
 const oauth = createOAuth({
   ...logins,
   enroll: (...args) => remote.auth.enroll(...args),
@@ -84,10 +96,12 @@ const assets = new Map([
   ['/proactive.css', ['proactive.css', 'text/css; charset=utf-8']],
   ['/omni.js', ['omni.js', 'text/javascript; charset=utf-8']],
   ['/vision.js', ['vision.js', 'text/javascript; charset=utf-8']],
+  ['/child-activity.js', ['child-activity.js', 'text/javascript; charset=utf-8']],
   ['/omni-picker.js', ['omni-picker.js', 'text/javascript; charset=utf-8']],
   ['/omni-audio.js', ['omni-audio.js', 'text/javascript; charset=utf-8']],
   ['/omni-capture.js', ['omni-capture.js', 'text/javascript; charset=utf-8']],
   ['/voice.js', ['voice.js', 'text/javascript; charset=utf-8']],
+  ['/chat-speech.js', ['chat-speech.js', 'text/javascript; charset=utf-8']],
   ['/voice-capture.js', ['voice-capture.js', 'text/javascript; charset=utf-8']],
   ['/robot-video.js', ['robot-video.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
@@ -105,6 +119,7 @@ const deviceState = createDeviceState({
     delete session.cameraPlayback
     session.cameraStreams?.clear()
     delete session.voiceGrant
+    if (reason !== 'offline') chatVoice.clear(session)
     if (reason !== 'offline') session.omni?.stop('设备授权已变化，请重新拨打。')
   },
   mode: process.env.HOUSEHOLD_DEVICE_SYNC || (runtimeMode === 'hybrid' ? 'events' : 'poll'),
@@ -128,10 +143,25 @@ const personas = createPersonaStore(process.env.HOUSEHOLD_PERSONA_DIR?.trim() ||
 const habits = createHabitEvents(memoryStore.manager)
 const memberAgents = new Map()
 const voiceInput = createVoiceInput()
-const omni = createOmniRealtime({ getPersona: personas.current })
+const voiceCall = createVoiceCall({ getPersona: personas.current })
+const pushInput = createPushToTalkInput()
+const speechOutput = createSpeechOutput()
+const chatVoice = createChatVoice({ input: pushInput, output: speechOutput, defaultVoice: voiceCall.defaultVoice })
+const voiceStatus = {
+  configured: pushInput.configured, recognition: pushInput.model,
+  ttsConfigured: speechOutput.configured, playback: speechOutput.model,
+}
 const vision = createOmniVision({ getPersona: personas.current })
+const childActivity = createChildActivity({ camera: tplinkCamera, vision, emit: streams.emit })
+
+function canUseVoice(site) {
+  return (!site.remote || remote.policy.voice) && (site.secure || site.origin === origin)
+}
 
 function onEnd(id, session) {
+  chatVoice.clear(session)
+  childActivity.cancel(session)
+  tplinkCamera?.cancel(session)
   direct.cancel(session)
   deviceState.close(session)
   streams.close(session)
@@ -214,10 +244,12 @@ async function buildRuntimeSummary(current, sessionKey) {
     checkedAt: new Date().toISOString(),
     nodeVersion: process.version,
     agent: agentInfo,
-    vision: { configured: vision.configured, model: omni.model, modes: ['对话中按需查看单帧', '通话中手动持续共享'] },
+    vision: { configured: vision.configured, model: vision.model, modes: ['对话中按需查看单帧'] },
     voice: {
-      configured: voiceInput.configured(), recognition: 'SenseVoice INT8 (local)', playback: 'browser local Chinese voice',
-      realtime: { configured: omni.configured, model: omni.model },
+      ...voiceStatus,
+      input: '按住录音，松开后识别为文字',
+      chat: '与打字共用对话模型、历史、记忆和工具',
+      output: '默认文字，勾选语音回复后朗读新回复',
     },
     butler: current.status(),
     daemon: daemon.status(),
@@ -394,6 +426,11 @@ async function* visionFrames(session, entityId, signal, snapshot) {
 async function viewOnce(session, context, question, interrupted) {
   if (session.looking) throw new HomeAssistantError('管家正在看图，请稍后再试。', 409)
   if (session.ended) throw new HomeAssistantError('登录已结束，请重新连接。', 401)
+  if (question.childActivity) {
+    session.looking = true
+    try { return await childActivity.inspect(session, question.message, interrupted) }
+    finally { session.looking = false }
+  }
   session.cameraPlayback ??= new AbortController()
   const signal = AbortSignal.any([
     interrupted, session.cameraPlayback.signal,
@@ -639,10 +676,13 @@ async function respondToChat(request, response, session, site, url) {
   if (mode !== undefined && mode !== 'steer' && mode !== 'followUp') {
     return send(response, 400, { error: '无效的消息插入模式。' })
   }
-  const question = !mode && cameraRequest(session, message)
+  const question = !mode && (childActivity.question(session, session, message) ?? cameraRequest(session, message))
   const secure = site.secure || site.origin === origin
   const samePage = !url.search && (!request.headers['sec-fetch-site'] || request.headers['sec-fetch-site'] === 'same-origin')
   const canInspect = (!site.remote || remote.policy.vision) && secure && samePage && vision.configured && input.sessionStamp === session.sessionStamp
+  const speak = input.speak === true && !mode && samePage && canUseVoice(site) &&
+    speechOutput.configured && input.sessionStamp === session.sessionStamp
+  const finalReply = result => speak && isCurrent(session) ? chatVoice.prepareReply(session, result) : result
   // Clear requests can go straight to Qwen, even with no text model. For
   // ambiguous wording the resident can elect the same zero-argument tool.
   if (question?.intent === 'direct') {
@@ -651,7 +691,7 @@ async function respondToChat(request, response, session, site, url) {
     if (!vision.configured) return send(response, 503, { error: '请先配置阿里云百炼。' })
     if (!canInspect) return send(response, 401, { error: '登录已切换，请刷新页面。' })
     const result = await viewFromChat(response, session, question)
-    if (!response.destroyed) send(response, 200, result)
+    if (!response.destroyed) send(response, 200, finalReply(result))
     return
   }
   const thinking = input.thinking === true
@@ -704,8 +744,10 @@ async function respondToChat(request, response, session, site, url) {
       return send(response, 202, result)
     }
     if (!memory && !result.tools?.includes(cameraTool.name)) result.memoryWarning = '暂时无法确认家庭成员身份，本次仅使用临时对话，未读取或写入记忆。'
-    if (stream) writeEvent({ type: 'result', ...result })
-    else if (!response.destroyed) send(response, 200, result)
+    if (response.destroyed) return
+    const reply = finalReply(result)
+    if (stream) writeEvent({ type: 'result', ...reply })
+    else send(response, 200, reply)
   } catch (error) {
     if (!response.headersSent) throw error
     writeEvent({ type: 'error', ...errorResponse(error) })
@@ -965,6 +1007,12 @@ async function route(request, response, site) {
   }
   if (url.pathname.startsWith('/api/trusted/')) return trusted.route(request, response, site, url, id, session)
   const catalogAvailable = runtimeMode === 'hybrid' && !site.remote && (site.secure || site.origin === origin)
+  if (catalogAvailable && url.pathname === '/api/direct/tplink/activity') {
+    return childActivity.route(request, response, session, url)
+  }
+  if (catalogAvailable && url.pathname.startsWith('/api/direct/tplink/')) {
+    return tplinkCamera.route(request, response, session, url)
+  }
   if (catalogAvailable && ['/api/catalog', '/api/direct'].includes(url.pathname)) {
     return direct.route(request, response, session, url)
   }
@@ -978,6 +1026,7 @@ async function route(request, response, site) {
     return send(response, 200, {
       ...metrics.summary(), mode: runtimeMode, login: trusted.stats(), devices: deviceState.status(session), rules: memoryStore.controlInventory(),
       patrol: daemon.status(), controls: commands.status(),
+      voice: voiceStatus,
       media: { calls: [...sessions.values()].filter(s => s.omni).length, holdSeconds: 0 },
     })
   }
@@ -1022,15 +1071,20 @@ async function route(request, response, site) {
         authenticated: true,
         dashboardVersion: 3,
         ...(catalogAvailable && { catalog: true }),
+        ...(catalogAvailable && tplinkCamera.describe(session)),
+        ...(catalogAvailable && { childActivity: childActivity.describe(session) }),
         ...access,
         persona: { name, greeting },
         sessionStamp: session.sessionStamp,
         ...agentStatus(),
         voiceConfigured: (!site.remote || remote.policy.voice) && voiceInput.configured(),
-        omniConfigured: (!site.remote || remote.policy.voice) && omni.configured && (site.secure || site.origin === origin),
+        asrConfigured: canUseVoice(site) && pushInput.configured,
+        ttsConfigured: canUseVoice(site) && speechOutput.configured,
+        omniConfigured: canUseVoice(site) && voiceCall.configured,
+        callModel: voiceCall.model,
         visionConfigured: (!site.remote || remote.policy.vision) && vision.configured && (site.secure || site.origin === origin),
         omniVoices,
-        omniDefaultVoice: knownVoice(omni.defaultVoice) ? omni.defaultVoice : null,
+        omniDefaultVoice: voiceCall.defaultVoice,
         ...(site.remote ? { pendingActionsCount: approvals(session).store.listPendingActions().length } : {
           butler: (memberAgents.get(session.owner) || session.ephemeral || butler).status(),
           daemon: daemon.status(),
@@ -1048,10 +1102,16 @@ async function route(request, response, site) {
     }
     if (url.pathname === '/api/proactive' && session && method === 'GET') return handleProactive(request, response, session)
     if (url.pathname === '/api/chat/history' && session) {
+      const cursors = url.searchParams.getAll('before')
+      const before = cursors.length ? Number(cursors[0]) : undefined
+      if (cursors.length && (cursors.length !== 1 || !Number.isSafeInteger(before) || before <= 0 || String(before) !== cursors[0])) {
+        return send(response, 400, { error: '无效的聊天记录位置。' })
+      }
       const { chat, memory } = await memberContext(session)
-      memoryStore.manager.expire()
+      const state = memory?.contextState()
       return send(response, 200, {
-        sessionStamp: session.sessionStamp, turns: chat.history(24),
+        sessionStamp: session.sessionStamp, memberAvailable: Boolean(memory), revision: state?.revision || '',
+        ...(memory ? chat.historyPage(before) : { turns: [], hasMore: false }),
         voiceMemory: memory?.preferences().voiceMemory === true,
       })
     }
@@ -1154,10 +1214,22 @@ async function route(request, response, site) {
     stopOutdatedCalls()
     return send(response, 200, result)
   }
+  if (method === 'POST' && (url.pathname === '/api/voice/recognize' || url.pathname === '/api/voice/synthesize')) {
+    if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
+    if (!canUseVoice(site) || url.search || (request.headers['sec-fetch-site'] && request.headers['sec-fetch-site'] !== 'same-origin')) {
+      return send(response, 403, { error: '请通过 HTTPS 或本机回环地址的管家对话页使用语音。' })
+    }
+    const recognize = url.pathname === '/api/voice/recognize'
+    const input = recognize ? null : await body(request, 512)
+    const ownerStamp = recognize ? stamp : input?.sessionStamp
+    if (ownerStamp !== session.sessionStamp) return send(response, 401, { error: '登录已切换，请刷新页面。' })
+    await verifyMember(session)
+    return recognize ? chatVoice.recognize(session, request, response) : chatVoice.synthesize(session, input, response)
+  }
   if (method === 'POST' && (url.pathname === '/api/voice/memory-access' || url.pathname === '/api/voice/access')) {
     if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
     if (!site.secure && site.origin !== origin) return send(response, 403, { error: '请通过 HTTPS 或本机回环地址通话。' })
-    if (!omni.configured) return send(response, 503, { error: '实时语音未配置。' })
+    if (!voiceCall.configured) return send(response, 503, { error: '请配置文字管家和百炼语音服务。' })
     const input = await body(request, 512)
     if (input?.sessionStamp !== session.sessionStamp) return send(response, 401, { error: '登录已切换，请刷新页面。' })
     const personal = url.pathname === '/api/voice/memory-access'
@@ -1232,7 +1304,7 @@ function handleUpgrade(request, socket, head, site) {
   const reject = status => socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
   let access
   try {
-    access = voiceUpgrade(request, site, { origin, sessionFor, configured: omni.configured, allowRemoteVoice: remote?.policy.voice })
+    access = voiceUpgrade(request, site, { origin, sessionFor, configured: voiceCall.configured, allowRemoteVoice: remote?.policy.voice })
   } catch {
     return reject('503 Service Unavailable')
   }
@@ -1252,16 +1324,16 @@ function handleUpgrade(request, socket, head, site) {
     const call = { personal, memory }
     const controls = controlRuntime(session, member)
     session.omni = call
-    call.stop = omni.start(client, {
+    const canView = (!site.remote || remote.policy.vision) && vision.configured
+    call.stop = voiceCall.start(client, {
       recordTiming: metrics.record,
       voice,
       memory,
       toolPolicy: site.remote ? remote.policy.tools : undefined,
-      cameraFrames: site.remote && !remote.policy.vision ? undefined : (entityId, signal) => visionFrames(session, entityId, signal),
-      inspectCamera: (!site.remote || remote.policy.vision) && vision.configured ? (transcript, signal) => {
-        const question = cameraRequest(call, transcript)
-        return question ? viewOnce(session, call, question, signal) : null
-      } : undefined,
+      cameraFrames: canView ? (entityId, signal) => visionFrames(session, entityId, signal) : undefined,
+      askFrame: canView ? vision.ask : undefined,
+      cameraQuestion: text => childActivity.question(session, call, text) ?? cameraRequest(call, text),
+      inspectCamera: canView ? (question, signal) => viewOnce(session, call, question, signal) : undefined,
       getDevices: options => getDevices(session, options),
       controls: {
         callService: controls.callService,
@@ -1292,6 +1364,8 @@ function stop() {
   remote?.server.close()
   daemon.stop()
   scheduler.stop()
+  childActivity.close()
+  tplinkCamera?.close()
   streams.close()
   butler.abort()
   for (const agent of memberAgents.values()) agent.abort()

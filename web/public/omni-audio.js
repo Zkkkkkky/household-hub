@@ -33,7 +33,7 @@ export function prepareOmniAudio() {
     }
 }
 
-export function createOmniAudio({ onFrame, onError, prepared }) {
+export function createOmniAudio({ onFrame, onError, onDrain, prepared }) {
     let current = null
 
     function interrupt() {
@@ -156,6 +156,7 @@ export function createOmniAudio({ onFrame, onError, prepared }) {
             source.onended = () => {
                 job.sources.delete(source)
                 source.disconnect()
+                if (current === job && !job.sources.size) onDrain?.()
             }
             // Absorb short gaps in network delivery without accumulating delay per packet.
             const at = job.next > context.currentTime ? job.next : context.currentTime + 0.04
@@ -171,5 +172,5 @@ export function createOmniAudio({ onFrame, onError, prepared }) {
         for (const track of current?.stream?.getAudioTracks() ?? []) track.enabled = !muted
     }
 
-    return { start, play, interrupt, stop, setMuted }
+    return { start, play, interrupt, stop, setMuted, get playing() { return Boolean(current?.sources.size) } }
 }

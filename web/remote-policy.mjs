@@ -7,7 +7,10 @@ export const robotPath = /^\/api\/robot-video\/(vacuum\.[a-z0-9_]+)$/
 const authentication = /^\/api\/remote\/(login|register)\/(options|verify)$/
 const read = new Set(['/api/session', '/api/devices', '/api/events', '/api/chat/history', '/api/actions/pending'])
 const post = new Set(['/api/logout', '/api/chat', '/api/devices/control', '/api/actions/decision'])
-const voicePost = new Set(['/api/voice/access', '/api/voice/memory-access', '/api/voice/transcribe'])
+const voicePost = new Set([
+  '/api/voice/recognize', '/api/voice/synthesize',
+  '/api/voice/access', '/api/voice/memory-access', '/api/voice/transcribe',
+])
 
 function parseList(value, pattern, key) {
   if (!value?.trim()) return new Set()

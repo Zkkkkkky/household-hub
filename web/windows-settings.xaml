@@ -1,0 +1,410 @@
+<UserControl xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14" Foreground="#182E2C">
+    <UserControl.Resources>
+        <Style x:Key="PanelField" TargetType="Control">
+            <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="Padding" Value="11,0"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="Foreground" Value="#192F2C"/>
+            <Setter Property="BorderBrush" Value="#DCE4E3"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True"><Setter Property="BorderBrush" Value="#95B8AE"/></Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter Property="BorderBrush" Value="#138068"/></Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Background" Value="#F2F5F4"/>
+                    <Setter Property="Foreground" Value="#81918D"/>
+                    <Setter Property="BorderBrush" Value="#E3E9E7"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <ControlTemplate x:Key="PanelEntry" TargetType="Control">
+            <Border CornerRadius="8" Background="{TemplateBinding Background}" BorderThickness="{TemplateBinding BorderThickness}"
+                    BorderBrush="{TemplateBinding BorderBrush}" SnapsToDevicePixels="True">
+                <ScrollViewer x:Name="PART_ContentHost" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+            </Border>
+        </ControlTemplate>
+        <Style TargetType="TextBox" BasedOn="{StaticResource PanelField}">
+            <Setter Property="Template" Value="{StaticResource PanelEntry}"/>
+            <Setter Property="CaretBrush" Value="#138068"/>
+            <Setter Property="SelectionBrush" Value="#61BEA7"/>
+        </Style>
+        <Style TargetType="PasswordBox" BasedOn="{StaticResource PanelField}">
+            <Setter Property="Template" Value="{StaticResource PanelEntry}"/>
+            <Setter Property="CaretBrush" Value="#138068"/>
+            <Setter Property="SelectionBrush" Value="#61BEA7"/>
+        </Style>
+        <Style x:Key="PanelOptionText" TargetType="TextBlock">
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+            <Setter Property="TextWrapping" Value="NoWrap"/>
+        </Style>
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#192F2C"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border CornerRadius="6" MinHeight="34" Padding="8,4" Background="{TemplateBinding Background}">
+                            <Grid>
+                                <ContentPresenter Margin="0,0,22,0" VerticalAlignment="Center">
+                                    <ContentPresenter.Resources><Style TargetType="TextBlock" BasedOn="{StaticResource PanelOptionText}"/></ContentPresenter.Resources>
+                                </ContentPresenter>
+                                <Path x:Name="Tick" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Hidden"
+                                      Stroke="#138068" StrokeThickness="1.7" StrokeLineJoin="Round" Data="M 0,5 L 4,9 L 12,1"/>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter Property="Background" Value="#E4F4EE"/>
+                                <Setter Property="Foreground" Value="#126954"/>
+                                <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True"><Setter Property="Background" Value="#D7ECE6"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="#81918D"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="ComboBox" BasedOn="{StaticResource PanelField}">
+            <Setter Property="MaxDropDownHeight" Value="270"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border CornerRadius="8" Background="{TemplateBinding Background}" BorderThickness="{TemplateBinding BorderThickness}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"/>
+                            <ContentPresenter IsHitTestVisible="False" Margin="12,0,36,0" VerticalAlignment="Center"
+                                              Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}">
+                                <ContentPresenter.Resources><Style TargetType="TextBlock" BasedOn="{StaticResource PanelOptionText}"/></ContentPresenter.Resources>
+                            </ContentPresenter>
+                            <ToggleButton Focusable="False" IsTabStop="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Background="Transparent"/></ControlTemplate></ToggleButton.Template>
+                            </ToggleButton>
+                            <Path x:Name="Arrow" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0" IsHitTestVisible="False"
+                                  Data="M 0,0 L 5,5 L 10,0" Stroke="{TemplateBinding Foreground}" StrokeThickness="1.6" StrokeLineJoin="Round"/>
+                            <Popup x:Name="PART_Popup" Placement="Bottom" VerticalOffset="4" AllowsTransparency="True"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}" Focusable="False" PopupAnimation="Fade">
+                                <Border CornerRadius="8" Padding="4" Background="White" BorderBrush="#DCE4E3" BorderThickness="1"
+                                        Width="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                                    <ScrollViewer CanContentScroll="True" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained" KeyboardNavigation.TabNavigation="Cycle"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsDropDownOpen" Value="True">
+                                <Setter Property="BorderBrush" Value="#138068"/>
+                                <Setter TargetName="Arrow" Property="Data" Value="M 0,5 L 5,0 L 10,5"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI"/>
+            <Setter Property="Foreground" Value="#192F2C"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <DockPanel Background="Transparent" MinHeight="22">
+                            <Border x:Name="Ring" Width="22" Height="22" BorderBrush="Transparent" BorderThickness="1" CornerRadius="7" Padding="2">
+                                <Border x:Name="Box" CornerRadius="4" Background="White" BorderBrush="#B8CCC6" BorderThickness="1">
+                                    <Path x:Name="Mark" Visibility="Hidden" Data="M 0,4 L 3,7 L 10,0" Stroke="White" StrokeThickness="1.8"
+                                          StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                            </Border>
+                            <ContentPresenter RecognizesAccessKey="True" Margin="4,0,0,0" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#95B8AE"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#138068"/></Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="#138068"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="#138068"/>
+                                <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.48"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Help" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Foreground" Value="#607370"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="Label" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,0,0,7"/>
+        </Style>
+        <Style x:Key="Section" TargetType="Border">
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="#E1E8E6"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="14"/>
+            <Setter Property="Padding" Value="20,18"/>
+        </Style>
+        <Style TargetType="Expander">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Expander">
+                        <StackPanel>
+                            <ToggleButton Cursor="Hand" Content="{TemplateBinding Header}"
+                                          IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <DockPanel Background="Transparent" Height="28" TextElement.Foreground="#106B56">
+                                            <Path x:Name="Arrow" VerticalAlignment="Center" Stroke="#106B56" StrokeThickness="1.6" Data="M1,1 L6,6 L1,11" Margin="2,0,10,0"/>
+                                            <ContentPresenter VerticalAlignment="Center"/>
+                                        </DockPanel>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="Arrow" Property="Data" Value="M0,1 L5,6 L10,1"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter x:Name="Body" Visibility="Collapsed" Margin="0,12,0,0"/>
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsExpanded" Value="True"><Setter TargetName="Body" Property="Visibility" Value="Visible"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <ScrollViewer x:Name="FormViewport" Template="{DynamicResource PaneScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <!-- The left navigation selects the page. Keep all fields alive in the same draft. -->
+            <TabControl x:Name="Pages" Margin="26,0,26,12" VerticalAlignment="Top" Foreground="#182E2C">
+                <TabControl.Template>
+                    <ControlTemplate TargetType="TabControl">
+                        <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"/>
+                    </ControlTemplate>
+                </TabControl.Template>
+                <TabItem Header="对话模型">
+                    <StackPanel>
+                        <Border Style="{StaticResource Section}">
+                            <StackPanel>
+                                <TextBlock Style="{StaticResource Help}" Text="打字和按住说话共用同一个对话模型。" FontSize="13" Margin="0,0,0,16"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="2*"/>
+                                        <ColumnDefinition Width="3*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Margin="0,0,8,0">
+                                        <TextBlock Text="服务商" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="Provider" SelectedValuePath="id" DisplayMemberPath="name" AutomationProperties.Name="模型服务商"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Margin="8,0,0,0">
+                                        <TextBlock Text="模型 ID" Style="{StaticResource Label}"/>
+                                        <TextBox x:Name="Model" AutomationProperties.Name="模型 ID" MaxLength="256"/>
+                                    </StackPanel>
+                                </Grid>
+                                <DockPanel Margin="0,15,0,6">
+                                    <CheckBox x:Name="AgentClear" Content="清除密钥" FontSize="12" VerticalAlignment="Center" DockPanel.Dock="Right"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="模型 API Key" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="AgentMask" Margin="12,0,0,0" Style="{StaticResource Help}" Foreground="#18715D"/>
+                                    </StackPanel>
+                                </DockPanel>
+                                <DockPanel>
+                                    <Button x:Name="AgentShow" Width="74" Margin="9,0,0,0" DockPanel.Dock="Right" Content="显示"/>
+                                    <Grid>
+                                        <PasswordBox x:Name="AgentKey" AutomationProperties.Name="模型 API Key" MaxLength="4096"/>
+                                        <TextBlock x:Name="AgentHint" Text="填写新密钥，留空保留原值" Margin="12,0,0,0"
+                                                   IsHitTestVisible="False" Style="{StaticResource Help}" Foreground="#788A86"/>
+                                        <TextBox x:Name="AgentVisible" AutomationProperties.Name="模型密钥预览" IsReadOnly="True" IsUndoEnabled="False" Visibility="Collapsed"/>
+                                    </Grid>
+                                </DockPanel>
+                                <TextBlock x:Name="ProviderTip" Style="{StaticResource Help}" Margin="0,6,0,0" Text="更换服务商或接口地址后，请重新填写密钥。"/>
+                                <Border Height="1" Background="#E7EDEB" Margin="0,16,0,10"/>
+                                <Expander x:Name="Advanced" Header="接口地址与协议">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="211"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Margin="0,0,16,0">
+                                            <TextBlock Text="接口地址（Base URL）" Style="{StaticResource Label}"/>
+                                            <TextBox x:Name="BaseUrl" AutomationProperties.Name="接口地址" MaxLength="2048"/>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1">
+                                            <TextBlock Text="协议" Style="{StaticResource Label}"/>
+                                            <ComboBox x:Name="Api" SelectedValuePath="Content" AutomationProperties.Name="接口协议">
+                                                <ComboBoxItem Content="openai-completions"/>
+                                                <ComboBoxItem Content="openai-responses"/>
+                                                <ComboBoxItem Content="anthropic-messages"/>
+                                                <ComboBoxItem Content="google-generative-ai"/>
+                                            </ComboBox>
+                                        </StackPanel>
+                                    </Grid>
+                                </Expander>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Section}" Margin="0,14,0,0" Padding="20,14">
+                            <StackPanel>
+                                <DockPanel>
+                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                        <Button x:Name="OpenMemory" Content="管理自动记忆" Height="32" FontSize="13" Padding="10,0"/>
+                                        <Button x:Name="OpenHistory" Content="查看聊天记录" Height="32" FontSize="13" Padding="10,0" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                    <TextBlock Text="个人记忆与聊天记录" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,8,0,0" Text="聊天原文按账号完整保存。用同一账号登录看板即可查看，记忆开关立即生效。"/>
+                                <DockPanel Margin="0,14,0,0">
+                                    <TextBlock Text="上下文压缩阈值（字符）" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="ContextChars" AutomationProperties.Name="上下文压缩阈值（字符）" Width="110" HorizontalAlignment="Right"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19" Text="发给模型的对话原文超过阈值时，管家会自动将较早的对话压缩成摘要。可填 4000 至 64000，留空恢复默认值 16000。重启看板后生效。"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </TabItem>
+                <TabItem Header="语音服务">
+                    <Border Style="{StaticResource Section}">
+                        <StackPanel>
+                            <TextBlock Style="{StaticResource Help}" Text="语音识别、朗读、单帧看图和双摄行为识别共用百炼的密钥和业务空间。" FontSize="13" Margin="0,0,0,16"/>
+                            <UniformGrid Columns="2">
+                                <StackPanel Margin="0,0,8,0">
+                                    <TextBlock Text="服务地域" Style="{StaticResource Label}"/>
+                                    <ComboBox x:Name="Region" SelectedValuePath="Tag" AutomationProperties.Name="服务地域">
+                                        <ComboBoxItem Tag="cn-beijing" Content="北京 · cn-beijing"/>
+                                        <ComboBoxItem Tag="ap-southeast-1" Content="新加坡 · ap-southeast-1"/>
+                                    </ComboBox>
+                                </StackPanel>
+                                <StackPanel Margin="8,0,0,0">
+                                    <TextBlock Text="业务空间 ID" Style="{StaticResource Label}"/>
+                                    <TextBox x:Name="Workspace" AutomationProperties.Name="业务空间 ID" MaxLength="63"/>
+                                </StackPanel>
+                            </UniformGrid>
+                            <DockPanel Margin="0,15,0,6">
+                                <CheckBox x:Name="VoiceClear" Content="清除密钥" FontSize="12" VerticalAlignment="Center" DockPanel.Dock="Right"/>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="语音 API Key" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="VoiceMask" Margin="12,0,0,0" Style="{StaticResource Help}" Foreground="#18715D"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <DockPanel>
+                                <Button x:Name="VoiceShow" Width="74" Margin="9,0,0,0" DockPanel.Dock="Right" Content="显示"/>
+                                <Grid>
+                                    <PasswordBox x:Name="VoiceKey" AutomationProperties.Name="语音 API Key" MaxLength="4096"/>
+                                    <TextBlock x:Name="VoiceHint" Text="填写新密钥，留空保留原值" Margin="12,0,0,0"
+                                               IsHitTestVisible="False" Style="{StaticResource Help}" Foreground="#788A86"/>
+                                    <TextBox x:Name="VoiceVisible" AutomationProperties.Name="语音密钥预览" IsReadOnly="True" IsUndoEnabled="False" Visibility="Collapsed"/>
+                                </Grid>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource Label}" Text="默认音色" Margin="0,16,0,7"/>
+                            <ComboBox x:Name="Voice" SelectedValuePath="id" DisplayMemberPath="name" AutomationProperties.Name="默认音色" MaxDropDownHeight="225"/>
+                            <TextBlock Style="{StaticResource Help}" Margin="0,6,0,0" Text="浏览器中单独选择的音色优先。"/>
+                            <Border Background="#F3F8F7" CornerRadius="8" Padding="14,7" Margin="0,14,0,0">
+                                <TextBlock x:Name="AudioModels" Style="{StaticResource Help}" LineHeight="22" FontSize="13" Foreground="#3C645B"/>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </TabItem>
+                <TabItem Header="基础设置">
+                    <StackPanel>
+                        <Border Style="{StaticResource Section}">
+                            <StackPanel>
+                                <TextBlock Text="默认天气城市" Style="{StaticResource Label}"/>
+                                <TextBox x:Name="City" AutomationProperties.Name="默认天气城市" MaxLength="64"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,6,0,0" Text="留空时，查天气需要说出城市名。"/>
+                                <UniformGrid Columns="2" Margin="0,16,0,0">
+                                    <StackPanel Margin="0,0,8,0">
+                                        <TextBlock Text="运行模式" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="Mode" SelectedValuePath="Tag" AutomationProperties.Name="运行模式">
+                                            <ComboBoxItem Tag="hybrid" Content="混合模式 · 支持设备直连" ToolTip="看板可独立启动，支持设备直连"/>
+                                            <ComboBoxItem Tag="compat" Content="兼容模式 · Home Assistant" ToolTip="通过 Home Assistant 接入设备"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Margin="8,0,0,0">
+                                        <TextBlock Text="设备状态同步" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="Sync" SelectedValuePath="Tag" AutomationProperties.Name="设备状态同步">
+                                            <ComboBoxItem Tag="auto" Content="跟随运行模式"/>
+                                            <ComboBoxItem Tag="events" Content="实时更新 · 事件订阅"/>
+                                            <ComboBoxItem Tag="poll" Content="定时刷新 · 轮询"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                </UniformGrid>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <UniformGrid Columns="2">
+                                <StackPanel Margin="0,0,8,0">
+                                    <TextBlock Text="摄像头空闲保留时间（秒）" Style="{StaticResource Label}"/>
+                                    <TextBox x:Name="CameraIdle" AutomationProperties.Name="摄像头空闲保留秒数" MaxLength="3"/>
+                                    <TextBlock Text="0 至 60 秒。设为 0 时，结束观看后立即释放视频流。" Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"/>
+                                </StackPanel>
+                                <StackPanel Margin="8,0,0,0">
+                                    <TextBlock Text="可信设备有效期（天）" Style="{StaticResource Label}"/>
+                                    <TextBox x:Name="TrustedDays" AutomationProperties.Name="可信设备有效天数" MaxLength="3"/>
+                                    <TextBlock Text="1 至 365 天，设为 0 关闭。仅适用于家庭 HTTPS 域名入口。" Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"/>
+                                </StackPanel>
+                            </UniformGrid>
+                        </Border>
+                        <Border Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <DockPanel>
+                                    <Button x:Name="OpenActivity" DockPanel.Dock="Right" Content="打开设备页" Height="32" FontSize="13" Padding="10,0"/>
+                                    <TextBlock Text="小朋友行为识别" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="ActivityStatus" Style="{StaticResource Help}" Foreground="#18715D" Margin="0,6,0,0" LineHeight="19"/>
+                                <UniformGrid Columns="2" Margin="0,14,0,0">
+                                    <StackPanel Margin="0,0,8,0">
+                                        <TextBlock Text="允许的识别方式" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="ActivityMode" SelectedValuePath="Tag" AutomationProperties.Name="小朋友行为识别方式">
+                                            <ComboBoxItem Tag="off" Content="关闭识别"/>
+                                            <ComboBoxItem Tag="manual" Content="仅按需询问"/>
+                                            <ComboBoxItem Tag="ask-auto" Content="按需询问，可开提醒"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Margin="8,0,0,0">
+                                        <TextBlock Text="自动查看间隔（分钟）" Style="{StaticResource Label}"/>
+                                        <TextBox x:Name="ActivityMinutes" AutomationProperties.Name="自动查看间隔，1 至 60 分钟" MaxLength="2"/>
+                                    </StackPanel>
+                                </UniformGrid>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"
+                                           Text="每次识别都会把双摄画面拼图发给阿里云百炼的千问模型，按用量计费。间隔可设为 1 至 60 分钟。"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="登录本机或家庭 HTTPS 看板后可直接预览双摄。自动提醒默认关闭，在设备页开启后仅本次登录有效，重启看板后需重新开启。"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </TabItem>
+            </TabControl>
+        </ScrollViewer>
+        <Border Grid.Row="1" BorderBrush="#E1E8E6" BorderThickness="0,1,0,0" Background="White" Padding="26,14">
+            <StackPanel>
+                <TextBlock x:Name="Feedback" TextWrapping="Wrap" FontSize="13" Margin="0,0,0,10" Foreground="#A54525" Visibility="Collapsed"/>
+                <DockPanel>
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                        <Button x:Name="Cancel" Background="Transparent" BorderThickness="0" Content="取消"/>
+                        <Button x:Name="Save" Margin="6,0,10,0" Content="保存配置"/>
+                        <Button x:Name="Apply" Content="保存并重启看板" Foreground="White" Background="#116D59" BorderBrush="#116D59"/>
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource Help}" Margin="0,0,8,0" Text="重启看板后生效" ToolTip="只重启管家看板，Home Assistant 会继续运行。"/>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

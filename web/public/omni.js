@@ -10,6 +10,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
     const personal = byId('omni-personal')
     let enabled = false
     let configured = false
+    let callModel
     let memoryStamp = null
     let remoteStamp = null
     let login = null
@@ -52,9 +53,11 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         if (memory.hidden) personal.checked = false
         mute.setAttribute('aria-pressed', String(Boolean(call?.muted)))
         mute.textContent = call?.muted ? '取消静音' : '静音'
-        const disclosure = personal.checked ? '通话可直接控制设备，语音、相关记忆和近期话题会发送至阿里云百炼。'
-            : '通话可直接控制设备，语音和相关共享记忆会发送至阿里云百炼。'
-        const statusText = call?.muted ? '麦克风已静音' : picker?.notice || message || disclosure
+        const context = personal.checked ? '相关记忆和近期话题' : '相关共享记忆'
+        const disclosure = '通话可直接控制设备。阿里云百炼接收语音和回复文本，用于识别和朗读。转写和' +
+            context + '会发给' + (callModel ? '文字模型 ' + callModel : '文字模型') + '。'
+        const statusText = call?.muted ? ['麦克风已静音', call.notice].filter(Boolean).join(' · ')
+            : call?.notice || picker?.notice || message || disclosure
         const text = call?.personal && call.ready ? '个人记忆已启用 · ' + statusText : statusText
         if (status.textContent !== text) status.textContent = text
     }
@@ -62,6 +65,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
     function render(options) {
         enabled = Boolean(options.enabled)
         configured = Boolean(options.configured)
+        callModel = options.callModel
         remoteStamp = options.remote ? options.sessionStamp : null
         if (options.sessionStamp !== login) {
             prepared?.release()
@@ -118,30 +122,44 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         stop('上次通话已结束，可重新拨打。个人记忆和画面共享需重新选择。', true)
     }
 
+    function sendCommand(job, command) {
+        try {
+            if (job.socket.readyState !== WebSocket.OPEN || job.socket.bufferedAmount > 32000) {
+                return stop('网络异常，通话已断开。')
+            }
+            job.socket.send(JSON.stringify(command))
+            return true
+        } catch {
+            stop('通话状态同步失败，已断开通话。')
+        }
+    }
+
     // Only request a known HA camera by ID. The browser never relays image data.
     function shareCamera(entityId) {
         if (!call?.ready || call.vision?.state === 'stopping') return
         if (entityId === null ? !call.vision?.entityId
             : call.muted || call.vision?.entityId || !/^camera\.[a-z0-9_]+$/.test(entityId)) return
         const job = call
-        try {
-            if (job.socket.readyState !== WebSocket.OPEN || job.socket.bufferedAmount > 32000) {
-                return stop('网络异常，通话已断开。')
-            }
-            job.socket.send(JSON.stringify({ type: 'vision', entityId }))
-            if (entityId === null) {
-                job.vision.state = 'stopping'
-                job.visionTimer = setTimeout(() => {
-                    if (job === call) stop('未能确认停止共享，已断开通话。')
-                }, 5000)
-            } else {
-                job.vision = { state: 'starting', entityId }
-                message = '正在连接摄像头…'
-            }
-        } catch {
-            return stop('无法切换画面共享，已断开通话。')
+        if (!sendCommand(job, { type: 'vision', entityId })) return
+        if (entityId === null) {
+            job.vision.state = 'stopping'
+            job.visionTimer = setTimeout(() => {
+                if (job === call) stop('未能确认停止共享，已断开通话。')
+            }, 5000)
+        } else {
+            job.vision = { state: 'starting', entityId }
+            message = '正在连接摄像头…'
         }
         onChange()
+    }
+
+    function finishPlayback(job) {
+        // Synthesis may finish well before the final scheduled PCM buffer.
+        if (call !== job || !job.done || job.audio.playing) return
+        job.playing = false
+        job.done = false
+        message = '可以继续说话'
+        display()
     }
 
     function receive(job, data) {
@@ -179,6 +197,8 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
             case 'speech':
                 job.audio.interrupt()
                 job.playing = false
+                job.done = false
+                job.notice = ''
                 message = '正在听…'
                 break
             case 'waiting':
@@ -186,6 +206,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
                 break
             case 'lookup':
                 message = ({
+                    inspect_camera: '正在查看摄像头…',
                     get_weather: '正在查询天气…',
                     get_current_time: '正在查询时间…',
                     calculate: '正在计算…',
@@ -199,10 +220,17 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
                 onControlResult(event)
                 break
             case 'done':
-                job.playing = false
-                message = '可以继续说话'
+                job.done = true
+                return finishPlayback(job)
+            case 'notice':
+                // Retain a failed turn's explanation across the following done event.
+                job.notice = event.message
                 break
             case 'transcript':
+                if (event.role === 'assistant' && event.final && !job.playing) {
+                    message = '正在合成语音…'
+                    display()
+                }
                 return onTranscript(event)
             case 'error':
                 return stop(event.message || '通话中断，请重试。', job.ready)
@@ -230,7 +258,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         picker?.stop()
         if (!window.isSecureContext || !configured) {
             message = !window.isSecureContext ? '请用 HTTPS 或本机 127.0.0.1 打开看板。'
-                : '请配置百炼 API Key 和业务空间 ID 后重启看板'
+                : '请配置文字模型和百炼语音服务后重启看板。'
             return display()
         }
         if (!login) {
@@ -248,6 +276,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         job.audio = createAudio({
             prepared,
             onFrame: frame => send(job, frame),
+            onDrain: () => finishPlayback(job),
             onError: error => { if (call === job) stop(error.message) },
         })
         call = job
@@ -311,7 +340,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
             socket.onopen = () => {
                 if (call !== job || job.ready) return
                 milestone(job, null)
-                message = '正在连接千问…'
+                message = '正在连接百炼语音识别…'
                 display()
             }
             job.timer = setTimeout(() => {
@@ -347,6 +376,8 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         if (!call) return
         call.muted = !call.muted
         call.audio.setMuted?.(call.muted)
+        // A cutoff can precede the provider's speech-start event. Discard unfinished input either way.
+        if (call.muted && call.ready && !sendCommand(call, { type: 'mute' })) return
         if (call.muted && call.vision?.entityId && call.vision.state !== 'stopping') return shareCamera(null)
         onChange()
     })

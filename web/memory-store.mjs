@@ -5,7 +5,8 @@ import { createCatalog } from './devices/catalog.mjs'
 import { indexHistory } from './devices/history.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { createMemoryManager } from './memory-manager.mjs'
+import { createMemoryManager, transaction } from './memory-manager.mjs'
+import { createChatContext } from './chat-context.mjs'
 import { createHouseholdReports } from './household-reports.mjs'
 import { createProactiveButler } from './proactive-butler.mjs'
 import { isSensitiveMemory } from './memory-extractor.mjs'
@@ -114,24 +115,35 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         INSERT INTO conversation_turns (session_key, role, content, tools_json, created_at)
         VALUES (?, ?, ?, ?, ?)
     `)
+    function appendTurn(sessionKey, { role, content, tools = [] }) {
+        if (role !== 'user' && role !== 'assistant') return
+        if (isSensitiveMemory(content)) return
+        const text = sanitizeText(content)
+        if (!text) return
+        const now = new Date().toISOString()
+        const serializedTools = Array.isArray(tools) && tools.length ? JSON.stringify(tools.slice(0, 12)) : null
+        return insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now).lastInsertRowid
+    }
     const selectRecentTurns = db.prepare(`
         SELECT id, role, content, tools_json, created_at
         FROM conversation_turns
-        WHERE session_key = ?
+        WHERE session_key = ? AND id < ?
         ORDER BY id DESC
         LIMIT ?
     `)
-    const deleteOldTurns = db.prepare(`
-        DELETE FROM conversation_turns
-        WHERE session_key = ?
-          AND id NOT IN (
-              SELECT id FROM conversation_turns
-              WHERE session_key = ?
-              ORDER BY id DESC
-              LIMIT ?
-          )
-    `)
-    const manager = createMemoryManager(db, { habitClock })
+    function presentTurn(row) {
+        return {
+            id: row.id, role: row.role, content: row.content,
+            tools: parseJson(row.tools_json, []), createdAt: row.created_at,
+        }
+    }
+    function recentTurns(sessionKey = 'household', limit = 12) {
+        const safeLimit = Math.max(1, Math.min(50, Number(limit) || 12))
+        return selectRecentTurns.all(String(sessionKey || 'household'), Number.MAX_SAFE_INTEGER, safeLimit)
+            .reverse().map(presentTurn)
+    }
+    const conversationContext = createChatContext(db)
+    const manager = createMemoryManager(db, { habitClock, recentTurns })
     const reports = createHouseholdReports(db)
     const proactive = createProactiveButler(db)
     const insertPatrol = db.prepare(`
@@ -279,31 +291,21 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         manager,
         reports,
         proactive,
-        appendTurn(sessionKey, { role, content, tools = [] }) {
-            if (role !== 'user' && role !== 'assistant') return
-            if (isSensitiveMemory(content)) return
-            const text = sanitizeText(content, 4000)
-            if (!text) return
-            const now = new Date().toISOString()
-            const serializedTools = Array.isArray(tools) && tools.length ? JSON.stringify(tools.slice(0, 12)) : null
-            return insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now).lastInsertRowid
+        appendTurn,
+        appendExchange(sessionKey, messages, answer, tools) {
+            return transaction(db, () => {
+                const ids = messages.map(content => appendTurn(sessionKey, { role: 'user', content }))
+                ids.push(appendTurn(sessionKey, { role: 'assistant', content: answer, tools }))
+                if (!ids.every(Number.isSafeInteger)) throw new Error('未能完整保存本轮对话。')
+                return ids
+            })
         },
-        recentTurns(sessionKey = 'household', limit = 12) {
-            const safeLimit = Math.max(1, Math.min(50, Number(limit) || 12))
-            return selectRecentTurns.all(String(sessionKey || 'household'), safeLimit)
-                .reverse()
-                .map((row) => ({
-                    id: row.id,
-                    role: row.role,
-                    content: row.content,
-                    tools: parseJson(row.tools_json, []),
-                    createdAt: row.created_at,
-                }))
-        },
-        compactTurns(sessionKey = 'household', keep = 24) {
-            const key = String(sessionKey || 'household')
-            const safeKeep = Math.max(4, Math.min(100, Number(keep) || 24))
-            deleteOldTurns.run(key, key, safeKeep)
+        recentTurns,
+        conversationContext,
+        historyPage(sessionKey, before = Number.MAX_SAFE_INTEGER) {
+            const pageSize = 50
+            const rows = selectRecentTurns.all(sessionKey, before, pageSize + 1)
+            return { turns: rows.slice(0, pageSize).reverse().map(presentTurn), hasMore: rows.length > pageSize }
         },
         // Compatibility for household-only callers (plugins and background patrol).
         setMemory: manager.setShared,

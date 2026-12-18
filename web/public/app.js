@@ -1,5 +1,4 @@
 import { createRobotVideo, jpegFrames } from './robot-video.js'
-import { createVision } from './vision.js'
 import { createVoice } from './voice.js'
 import { createPersona } from './persona.js'
 
@@ -22,6 +21,7 @@ const submittingEntities = new Set()
 const decidingActions = new Set()
 const homeCamera = cameraControls('home-camera')
 const detailCamera = cameraControls('camera')
+const tplinkCamera = cameraControls('tplink-camera')
 const robotVideo = createRobotVideo(byId, () => {
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
@@ -31,16 +31,39 @@ const agentWelcome = byId('agent-welcome')
 const agentNotice = byId('agent-notice')
 const thinkingMode = byId('thinking-mode')
 const messageInput = byId('message')
-const chatDock = byId('chat-dock')
 const chatSettings = byId('chat-settings')
-const callOpen = byId('call-open')
+const autoSpeak = byId('voice-auto')
+const stopSpeechButton = byId('speech-stop')
+let speech
+let picker
+let playbackRevision = 0
+const getSessionStamp = () => !state.signingOut && state.session?.sessionStamp
+const voiceExpired = () => clearConnection('授权已失效，请重新连接。')
+
+function stopSpeech() {
+    playbackRevision++
+    speech?.stop()
+}
+
+function stopChatAudio() {
+    voice.stop()
+    picker?.stop()
+    stopSpeech()
+}
+
+function enableSpeech() {
+    if (autoSpeak.checked && !speech?.enableGesture()) autoSpeak.checked = false
+}
+
 const voice = createVoice({
-    byId, jsonRequest, renderSession, lineIcon,
-    onExpired: () => clearConnection('授权已失效，请重新连接。'),
+    byId, jsonRequest, renderSession, getSessionStamp, onExpired: voiceExpired,
+    beforeStart() {
+        stopSpeech()
+        picker?.stop()
+    },
+    onRelease: enableSpeech,
+    onText: text => void sendMessage(text),
 })
-let omni
-const vision = createVision({ byId, isAvailable, cameraProfileLabel, onChange: renderSession })
-const callMessages = new Map()
 const sendButton = byId('send-message')
 const prompts = agentWelcome.querySelectorAll('.prompt')
 const toolsToggle = byId('tools-toggle')
@@ -71,6 +94,12 @@ const memoryPanel = byId('memory')
 let memoryCenter
 let proactive
 let historyRevision = 0
+let archiveRevision
+let historyLoading = false
+let historyRequested = false
+let sendingQuestions = []
+const historyError = byId('history-error')
+const earlierButton = byId('history-earlier')
 const accountEvents = typeof BroadcastChannel === 'function' ? new BroadcastChannel('household-login') : null
 const singlePanelLayout = window.matchMedia('(max-width: 900px)')
 const deviceBoard = byId('devices')
@@ -262,11 +291,11 @@ async function jsonRequest(path, options) {
     return jsonResponse(await request(path, options))
 }
 
-async function requestChat(message, thinking, onReasoning) {
+async function requestChat(message, thinking, speak, onReasoning) {
     const response = await request('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: thinking ? 'application/x-ndjson' : 'application/json' },
-        body: JSON.stringify({ message, thinking, sessionStamp: state.session?.sessionStamp }),
+        body: JSON.stringify({ message, thinking, speak, sessionStamp: state.session?.sessionStamp }),
     })
     if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/x-ndjson')) {
         return jsonResponse(response)
@@ -303,20 +332,14 @@ async function requestChat(message, thinking, onReasoning) {
 }
 
 function renderComposer(canChat) {
-    const live = Boolean(omni?.active)
-    const dock = chatDock.dataset
-    const available = state.session?.authenticated && !state.signingOut
-    if (!available || (dock.mode === 'call' && !omni)) dock.mode = 'text'
-    if (dock.mode === 'live' && !live) dock.mode = omni?.notice ? 'call' : 'text'
-    if (live) dock.mode = 'live'
-    const canCompose = canChat && dock.mode === 'text'
-    callOpen.hidden = !available || !omni || !state.session.omniConfigured
-    callOpen.disabled = state.sending || voice.busy
-    callOpen.setAttribute('aria-expanded', String(dock.mode === 'call'))
-    voice.render(canCompose, state.session?.voiceConfigured)
-    for (const prompt of prompts) prompt.disabled = !canChat || state.sending || voice.busy || dock.mode !== 'text'
-    messageInput.disabled = !canCompose
-    sendButton.disabled = !canChat || voice.busy || dock.mode !== 'text'
+    const canSpeak = Boolean(canChat && state.session?.ttsConfigured && speech)
+    byId('reply-options').hidden = !canSpeak
+    autoSpeak.disabled = !canSpeak
+    voice.render(canChat, state.session?.asrConfigured)
+    byId('omni-choose').disabled = !canSpeak || voice.busy
+    for (const prompt of prompts) prompt.disabled = !canChat || state.sending || voice.busy
+    messageInput.disabled = !canChat
+    sendButton.disabled = !canChat || voice.busy
     sendButton.title = state.sending ? '插话' : '发送'
     sendButton.setAttribute('aria-label', sendButton.title)
     sendButton.querySelector('svg').toggleAttribute('hidden', state.sending)
@@ -326,6 +349,7 @@ function renderComposer(canChat) {
 
 function renderSession() {
     const authenticated = Boolean(state.session?.authenticated)
+    renderTplinkCamera()
     remoteAccess?.render(state.session, state.sessionError)
     connectionLabel.classList.toggle('connected', authenticated)
     if (!authenticated && state.sessionError) {
@@ -351,13 +375,9 @@ function renderSession() {
 
     const configured = state.session?.agentConfigured
     const canInspect = authenticated && !state.signingOut && state.session.visionConfigured
-    byId('voice-mic').hidden = state.session?.remote && !state.session.voiceConfigured
+    byId('voice-mic').hidden = state.session?.remote && !state.session.asrConfigured
     byId('vision-notice').hidden = state.session?.remote && !canInspect
-    byId('sharing-notice').hidden = byId('call-notice').hidden = state.session?.remote && !state.session.omniConfigured
-    vision.render({
-        sessionStamp: canInspect && state.session.sessionStamp,
-        devices: state.snapshot?.devices, omni,
-    })
+    byId('speech-notice').hidden = state.session?.remote && !state.session.asrConfigured && !state.session.ttsConfigured
     let agentStatus = '正在连接管家'
     let notice = ''
     if (state.session) {
@@ -373,27 +393,16 @@ function renderSession() {
     } else if (state.sessionError) {
         agentStatus = '服务不可用'
     }
-    if (omni?.active) agentStatus = 'Qwen Omni Realtime'
-    else if (canInspect && !configured) {
-        agentStatus = '千问看图已就绪'
+    if (canInspect && !configured) {
+        agentStatus = '摄像头看图已就绪'
         notice = '普通对话未配置，可以直接说“帮我看看摄像头”。'
-    } else if (authenticated && !configured && state.session.omniConfigured) {
-        agentStatus = '实时通话已就绪'
-        notice = '实时通话可直接控制设备。文字对话需要配置 Agent 模型。'
     }
-    byId('agent-status').textContent = agentStatus + (configured && thinkingMode.checked && !omni?.active ? ' · 思考' : '')
+    byId('agent-status').textContent = agentStatus + (configured && thinkingMode.checked ? ' · 思考' : '')
     showNotice(agentNotice, notice)
 
-    omni?.render({
-        enabled: authenticated && !state.signingOut && !state.sending && !voice.busy,
-        configured: state.session?.omniConfigured,
-        remote: state.session?.remote,
-        voiceMemory: state.session?.voiceMemory,
-        sessionStamp: state.session?.sessionStamp,
-    })
-    const canChooseMode = authenticated && configured && !state.signingOut && !omni?.active
+    const canChooseMode = authenticated && configured && !state.signingOut
     thinkingMode.disabled = !canChooseMode
-    renderComposer(canChooseMode || (canInspect && !omni?.active))
+    renderComposer(canChooseMode || canInspect)
     byId('system-open').hidden = !authenticated || !systemPanel || state.session.remote
     trustedAccess?.render()
 }
@@ -647,6 +656,24 @@ function setCameraState(view, status, button, message = '') {
     showNotice(view.status, message)
 }
 
+function tplinkAvailable() {
+    return state.session?.authenticated && !state.signingOut && !state.session.remote &&
+        state.session.tplinkCamera === true && Boolean(state.session.sessionStamp)
+}
+
+function renderTplinkCamera() {
+    tplinkCamera.activity?.render()
+    tplinkCamera.section.hidden = !tplinkAvailable()
+    if (tplinkCamera.section.hidden && cameraFeed?.view === tplinkCamera) stopCamera(tplinkCamera)
+}
+
+function removeTplinkCamera() {
+    if (!state.session) return
+    state.session.tplinkCamera = false
+    delete state.session.childActivity
+    renderTplinkCamera()
+}
+
 function cameraTiming(name) {
     const start = Date.now()
     let finished = false
@@ -752,7 +779,7 @@ function mountCameraPlayer(view, deadline = Date.now() + 36_000, timing = camera
     return feed
 }
 
-async function playCompatibleCamera(view, entityId) {
+async function playCompatibleCamera(view, source) {
     const timing = cameraTiming('camera_mjpeg_first')
     const canvas = element('canvas')
     const context = canvas.getContext('2d')
@@ -774,12 +801,18 @@ async function playCompatibleCamera(view, entityId) {
     view.frame.replaceChildren(canvas)
     watchFrames(true)
     try {
-        const response = await fetch(`/api/cameras/${encodeURIComponent(entityId)}/stream/live.mjpeg`, {
+        const response = await fetch(source, {
             method: 'GET', mode: 'same-origin', credentials: 'same-origin', redirect: 'error',
+            ...(view === tplinkCamera && { headers: { 'X-Dashboard-Session': state.session.sessionStamp } }),
             cache: 'no-store', signal: feed.controller.signal,
         })
         if (cameraFeed !== feed) return
         if (response.status !== 200) {
+            if (view === tplinkCamera) {
+                if (response.status === 403 || response.status === 404) return removeTplinkCamera()
+                stopCamera(view, response.status === 401 ? '登录已变化，请重新登录管家。' : '直连失败，请检查摄像头或切换通道。')
+                return
+            }
             stopCamera(view, cameraLoadError({ response: { code: response.status } }))
             return
         }
@@ -813,12 +846,18 @@ async function playCompatibleCamera(view, entityId) {
 
 async function playCamera(view) {
     const selection = view.profiles.value
+    if (view === tplinkCamera) {
+        if (!tplinkAvailable() || document.hidden || !['1', '2'].includes(selection)) return
+        robotVideo.stop()
+        stopCamera(cameraFeed?.view)
+        return playCompatibleCamera(view, `/api/direct/tplink/${selection}/live.mjpeg`)
+    }
     const compatible = selection.startsWith('mjpeg:')
     const entityId = compatible ? selection.slice(6) : selection
     if (!/^camera\.[a-z0-9_]+$/.test(entityId)) return
     robotVideo.stop()
     stopCamera(cameraFeed?.view)
-    if (compatible) return playCompatibleCamera(view, entityId)
+    if (compatible) return playCompatibleCamera(view, `/api/cameras/${encodeURIComponent(entityId)}/stream/live.mjpeg`)
     const feed = mountCameraPlayer(view)
     const source = `/api/cameras/${encodeURIComponent(entityId)}/stream/master_playlist.m3u8`
 
@@ -1198,6 +1237,7 @@ function renderDetails(device) {
 }
 
 function openDetails(device) {
+    if (cameraFeed?.view === tplinkCamera) stopCamera(tplinkCamera)
     stopCamera(detailCamera)
     state.detailId = device.id
     renderDetails(device)
@@ -1212,10 +1252,9 @@ function clearConnection(error = '') {
     systemPanel?.close()
     resumeCheck.close()
     missedDeviceEvent = null
-    omni?.stop()
-    callMessages.clear()
-    voice.stop()
-    byId('voice-auto').setAttribute('aria-pressed', 'false')
+    stopChatAudio()
+    speech?.dispose()
+    autoSpeak.checked = false
     state.generation += 1
     state.session = { authenticated: false, remote: state.session?.remote, agentConfigured: state.session?.agentConfigured }
     state.sessionError = error
@@ -1249,7 +1288,11 @@ function clearConnection(error = '') {
     renderSkills()
     renderHomeCamera([])
     if (detailDialog.open) detailDialog.close()
-    if (agentWelcome) thread.replaceChildren(agentWelcome)
+    historyRevision++
+    historyLoading = historyRequested = false
+    sendingQuestions = []
+    historyError.hidden = true
+    resetThread()
     thinkingMode.checked = false
     messageInput.value = ''
     deviceSearch.value = ''
@@ -1267,7 +1310,8 @@ function resetDeviceView(message) {
     pendingActions = []
     renderPendingActions()
     robotVideo.render(null)
-    stopCamera(cameraFeed?.view)
+    // HA inventory resets do not revoke a separate direct preview.
+    if (cameraFeed?.view !== tplinkCamera) stopCamera(cameraFeed?.view)
     if (detailDialog.open) detailDialog.close()
     renderHomeCamera([])
     renderSession()
@@ -1307,6 +1351,7 @@ async function loadDevices(force = false) {
         if (generation !== state.generation || version !== deviceGeneration) return
         if (!snapshot || !Array.isArray(snapshot.devices)) throw new Error('服务返回的设备数据无法识别。')
         if (state.session.dashboardVersion === 3 && snapshot.sessionStamp !== state.session.sessionStamp) {
+            stopCamera(tplinkCamera)
             resetDeviceView('登录已变化，请重新验证。')
             await verifySession()
             return
@@ -1344,13 +1389,18 @@ async function loadDevices(force = false) {
     }
 }
 
-function appendMessage(role, content, author = role === 'user' ? '你' : state.session?.persona?.name || '家庭管家') {
-    agentWelcome.remove()
+function messageNode(role, content, author = role === 'user' ? '你' : state.session?.persona?.name || '家庭管家') {
     const item = element('article', `chat-message ${role}`)
     item.append(element('p', 'chat-role', author))
     const bubble = element('div', 'chat-content')
     bubble.append(element('p', 'chat-answer', content))
     item.append(bubble)
+    return item
+}
+
+function appendMessage(role, content) {
+    agentWelcome.remove()
+    const item = messageNode(role, content)
     thread.append(item)
     followThread = true
     thread.scrollTop = thread.scrollHeight
@@ -1360,25 +1410,6 @@ function appendMessage(role, content, author = role === 'user' ? '你' : state.s
 function updateThread(update) {
     update()
     if (followThread) thread.scrollTop = thread.scrollHeight
-}
-
-function renderCallTranscript({ id, role, text }) {
-    const key = role + '/' + id
-    updateThread(() => {
-        let item = callMessages.get(key)
-        if (!item) {
-            item = appendMessage(role, '', role === 'user' ? '你 · 通话' : '管家 · 实时通话')
-            callMessages.set(key, item)
-        }
-        item.querySelector('.chat-answer').textContent = text
-    })
-}
-
-function renderCallControlResult(result) {
-    const feedback = controlResult(result)
-    appendMessage(feedback.error ? 'device-operation error' : 'device-operation', feedback.message, '设备操作')
-    if (result.status === 'pending_confirmation') void refreshPendingActions()
-    else refreshAfterControl()
 }
 
 // A hidden tab has no scroll height. Resume following only if the reader was at the end.
@@ -1746,12 +1777,6 @@ async function refreshProactive() {
     await proactive.load()
 }
 
-function setVoiceMemory(enabled) {
-    if (!state.session?.authenticated || state.session.voiceMemory === enabled) return
-    state.session.voiceMemory = enabled
-    renderSession()
-}
-
 async function showMemory() {
     if (memoryPanel.hidden || state.session?.remote) return
     if (!memoryCenter) {
@@ -1762,8 +1787,7 @@ async function showMemory() {
                 formatTime: value => formatTime(value, calendar),
                 sessionStamp: () => state.session?.sessionStamp,
                 onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
-                onChanged: () => void refreshHistory(),
-                onVoiceMemory: setVoiceMemory,
+                onChanged: () => void refreshHistory({ reset: true }),
             })
         } catch {
             byId('memory-status').textContent = '无法加载记忆中心，请刷新页面。'
@@ -1812,60 +1836,150 @@ function renderSkills() {
     }))
 }
 
-function renderHistory(history, reply) {
-    if (history && history.sessionStamp !== state.session?.sessionStamp) {
-        clearConnection('登录状态已变化，请重新连接。')
-        return
-    }
-    if (history) setVoiceMemory(history.voiceMemory === true)
-    if (!thread.contains(agentWelcome)) return
-    const turns = Array.isArray(history?.turns) ? history.turns : []
-    for (const turn of turns) {
-        const item = appendMessage(turn.role, turn.content)
-        if (turn.role === 'assistant') voice.addReply(item, turn.content)
-        if (turn.role === 'assistant' && turn.tools?.length) {
-            completeMessage(item, { answer: turn.content, tools: turn.tools })
+function resetThread() {
+    archiveRevision = undefined
+    earlierButton.hidden = true
+    thread.replaceChildren(earlierButton, agentWelcome)
+    followThread = true
+}
+
+function storedMessage(turn) {
+    const item = messageNode(turn.role, turn.content)
+    item.dataset.turnId = turn.id
+    if (turn.role === 'assistant' && turn.tools?.length) completeMessage(item, { answer: turn.content, tools: turn.tools })
+    return item
+}
+
+function renderHistory({ turns, hasMore, revision }, reply) {
+    // Reuse live bubbles (including tool results) by database id. Repeated
+    // questions can have identical text, so comparing the content loses turns.
+    const current = Array.from(thread.children).filter(item => item !== earlierButton)
+    // Keep the pages already read only when the latest page overlaps and
+    // the server has not invalidated history (e.g. after forgetting a fact).
+    const overlap = hasMore && turns.length && revision != null && revision === archiveRevision
+        ? current.findIndex(item => item.dataset.turnId === String(turns[0].id)) : -1
+    archiveRevision = revision
+    if (overlap < 0) earlierButton.hidden = !hasMore || !turns.length
+    const ids = new Set(turns.map(turn => String(turn.id)))
+    const stored = new Map()
+    const items = current.slice(0, Math.max(0, overlap))
+    // Keep transient camera replies and errors next to the preceding turn.
+    let group = items
+    for (const item of current.slice(items.length)) {
+        if (item === agentWelcome) continue
+        const id = item.dataset.turnId
+        if (!id) group.push(item)
+        else if (ids.has(id)) {
+            group = [item]
+            stored.set(id, group)
         }
     }
-    if (reply && turns.at(-1)?.content !== reply.answer) {
-        const item = appendMessage('assistant', reply.answer)
+    for (const turn of turns) {
+        const previous = stored.get(String(turn.id))
+        if (previous) items.push(...previous)
+        else items.push(storedMessage(turn))
+    }
+    if (reply && !reply.turnIds?.length) {
+        const item = messageNode('assistant', reply.answer)
         completeMessage(item, reply)
-        voice.addReply(item, reply.answer, true)
+        items.push(item)
+    }
+    if (!items.length) items.push(agentWelcome)
+    if (current.length === items.length && current.every((item, i) => item === items[i])) return
+    updateThread(() => thread.replaceChildren(earlierButton, ...items))
+}
+
+async function readHistory(before) {
+    const path = before ? '/api/chat/history?before=' + before : '/api/chat/history'
+    const history = await jsonRequest(path, { signal: AbortSignal.timeout(15000) })
+    if (!Array.isArray(history?.turns)) throw new Error('对话记录格式无效。')
+    if (history.sessionStamp !== getSessionStamp()) throw requestError(401, '登录状态已变化，请重新连接。')
+    if (history.memberAvailable === false) throw requestError(503, '暂时无法确认成员身份，当前仅支持临时对话。')
+    return history
+}
+
+async function loadEarlierHistory() {
+    const before = Number(thread.querySelector('[data-turn-id]')?.dataset.turnId)
+    if (!getSessionStamp() || !before || earlierButton.disabled || earlierButton.hidden) return
+    const revision = historyRevision
+    earlierButton.disabled = true
+    earlierButton.textContent = '正在加载…'
+    try {
+        const history = await readHistory(before)
+        if (revision !== historyRevision) return
+        if (history.revision !== archiveRevision) return refreshHistory({ reset: true })
+        const earlier = history.turns.filter(turn => turn.id < before).map(storedMessage)
+        // Preserve the visible bubble's position, including on the last page
+        // where the button itself disappears.
+        const anchor = earlierButton.nextElementSibling
+        const top = anchor.getBoundingClientRect().top
+        earlierButton.hidden = !history.hasMore || !earlier.length
+        earlierButton.after(...earlier)
+        thread.scrollTop += anchor.getBoundingClientRect().top - top
+        earlierButton.textContent = '加载更早的消息'
+    } catch (error) {
+        if (revision !== historyRevision) return
+        if (error.status === 401) return clearConnection('登录状态已变化，请重新连接。')
+        earlierButton.textContent = '加载更早的消息失败，点击重试'
+    } finally {
+        if (revision === historyRevision) earlierButton.disabled = false
     }
 }
 
-async function refreshHistory(reply) {
+async function refreshHistory({ reset = false, reply } = {}) {
+    if (!getSessionStamp()) return
+    if (reset) resetThread()
+    if (state.sending && !reply) {
+        historyRequested = true
+        return
+    }
     const generation = state.generation
     const revision = ++historyRevision
-    thread.replaceChildren(agentWelcome)
-    callMessages.clear()
+    historyLoading = true
+    historyRequested = false
+    earlierButton.disabled = true
+    earlierButton.textContent = '加载更早的消息'
+    byId('history-retry').disabled = true
     try {
-        const history = await jsonRequest('/api/chat/history')
-        if (generation === state.generation && revision === historyRevision) renderHistory(history, reply)
+        const history = await readHistory()
+        if (generation !== state.generation || revision !== historyRevision) return
+        renderHistory(history, reply)
+        historyError.hidden = true
     } catch (error) {
         if (generation !== state.generation || revision !== historyRevision) return
         if (error.status === 401) return clearConnection('登录状态已变化，请重新连接。')
-        renderHistory(null, reply)
-        showNotice(agentNotice, '对话记录刷新失败，请稍后重新加载页面。')
+        if (reply) {
+            const item = appendMessage('assistant', reply.answer)
+            if (reply.turnIds?.length) item.dataset.turnId = reply.turnIds.at(-1)
+            completeMessage(item, reply)
+        }
+        byId('history-status').textContent = error.status === 503 ? error.message : '聊天记录暂时加载失败。'
+        historyError.hidden = false
+    } finally {
+        if (revision === historyRevision) {
+            historyLoading = false
+            earlierButton.disabled = false
+            byId('history-retry').disabled = false
+        }
     }
 }
+
+byId('history-retry').addEventListener('click', () => void refreshHistory())
+earlierButton.addEventListener('click', loadEarlierHistory)
 
 async function loadResidentState() {
     if (!state.session?.authenticated) return
     const generation = state.generation
-    const revision = historyRevision
+    void refreshHistory()
     const local = path => state.session.remote ? null : jsonRequest(path).catch(() => null)
     try {
-        const [historyData, patrolData, pluginData, pendingData, scheduleData, skillData] = await Promise.all([
-            jsonRequest('/api/chat/history').catch(() => null),
+        const [patrolData, pluginData, pendingData, scheduleData, skillData] = await Promise.all([
             local('/api/patrol'),
             local('/api/plugins'),
             jsonRequest('/api/actions/pending').catch(() => null),
             local('/api/schedules'),
             local('/api/skills'),
         ])
-        if (generation !== state.generation) return
-        if (revision === historyRevision) renderHistory(historyData)
         if (generation !== state.generation) return
         if (Array.isArray(patrolData?.events)) {
             patrolEvents = patrolData.events
@@ -1924,6 +2038,15 @@ async function loadResidentState() {
                 if (!attachDeviceEvents) eventSource.addEventListener('error', verifySession)
                 return
             }
+            if (tplinkCamera.activity) {
+                stream.addEventListener('child_activity', event => {
+                    if (stream !== eventSource || generation !== state.generation) return
+                    try { tplinkCamera.activity.accept(JSON.parse(event.data)) } catch {}
+                })
+                stream.addEventListener('ready', () => {
+                    if (stream === eventSource && generation === state.generation) void tplinkCamera.activity.refresh()
+                })
+            }
             eventSource.addEventListener('patrol', (event) => handleAlertEvent(event, false))
             eventSource.addEventListener('reminder', (event) => handleAlertEvent(event, true))
             eventSource.addEventListener('schedule_updated', async () => {
@@ -1947,14 +2070,20 @@ async function loadResidentState() {
     }
 }
 
-async function sendMessage() {
-    const message = messageInput.value.trim()
+async function sendMessage(transcript) {
+    const dictated = typeof transcript === 'string'
+    const message = (dictated ? transcript : messageInput.value).trim()
     if (!message || sendButton.disabled) return
     voice.stop()
+    picker?.stop()
+    if (!dictated) {
+        messageInput.value = ''
+        enableSpeech()
+    }
     const generation = state.generation
     if (state.sending) {
-        messageInput.value = ''
-        appendMessage('user', `（插话）${message}`)
+        const extra = appendMessage('user', `（插话）${message}`)
+        sendingQuestions.push(extra)
         try {
             await jsonRequest('/api/chat', {
                 method: 'POST',
@@ -1964,19 +2093,27 @@ async function sendMessage() {
         } catch (error) {
             if (generation !== state.generation) return
             if (error.status === 401) return clearConnection('登录状态已变化，请重新连接。')
+            sendingQuestions = sendingQuestions.filter(item => item !== extra)
             showNotice(agentNotice, error.message)
         }
         return
     }
     const thinking = thinkingMode.checked
+    stopSpeech()
+    const revision = playbackRevision
+    const speak = autoSpeak.checked && !autoSpeak.disabled
     state.sending = true
-    messageInput.value = ''
-    appendMessage('user', message)
+    if (historyLoading) {
+        historyRevision++
+        historyLoading = false
+        historyRequested = true
+    }
+    sendingQuestions = [appendMessage('user', message)]
     const pending = appendMessage('assistant', thinking ? '正在思考…' : '正在查询…')
     let reasoning
     renderSession()
     try {
-        const reply = await requestChat(message, thinking, (text) => {
+        const reply = await requestChat(message, thinking, speak, (text) => {
             if (generation !== state.generation) return
             updateThread(() => {
                 reasoning ??= showReasoning(pending)
@@ -1986,14 +2123,22 @@ async function sendMessage() {
         })
         if (generation !== state.generation) return
         if (typeof reply?.answer !== 'string' || !reply.answer.trim()) throw new Error('家庭管家没有返回可展示的回答。')
-        if (reply.historyChanged || !thread.contains(pending)) {
-            await refreshHistory(reply)
+        if (speak && revision === playbackRevision && autoSpeak.checked && !voice.busy && reply.speechId) {
+            void speech.speak(reply.speechId)
+        }
+        if (reply.historyChanged || !thread.contains(pending) ||
+            (reply.turnIds && reply.turnIds.length !== sendingQuestions.length + 1)) {
+            await refreshHistory({ reset: true, reply })
             return
+        }
+        if (reply.turnIds?.length) {
+            sendingQuestions.forEach((item, i) => { item.dataset.turnId = reply.turnIds[i] })
+            if (sendingQuestions.length > 1) thread.append(pending)
+            pending.dataset.turnId = reply.turnIds.at(-1)
         }
         updateThread(() => {
             if (reasoning) reasoning.summary.textContent = '思考过程'
             completeMessage(pending, reply)
-            voice.addReply(pending, reply.answer, true)
         })
         if (!state.session.remote && Array.isArray(reply.tools) && reply.tools.includes('propose_plugin')) {
             const latest = await jsonRequest('/api/plugins').catch(() => null)
@@ -2027,7 +2172,9 @@ async function sendMessage() {
     } finally {
         if (generation === state.generation) {
             state.sending = false
+            sendingQuestions = []
             renderSession()
+            if (historyRequested) void refreshHistory()
             if (!memoryPanel.hidden) void memoryCenter?.load()
         }
     }
@@ -2037,12 +2184,18 @@ async function sendMessage() {
 async function verifySession() {
     const stamp = state.session?.sessionStamp
     const previous = state.session?.persona
+    const activity = state.session?.childActivity
     if (!stamp || state.signingOut) return
     try {
         const current = await jsonRequest('/api/session')
         if (stamp !== state.session?.sessionStamp) return
         if (stamp === current?.sessionStamp) {
             state.session.trusted = current.trusted
+            if (!current.tplinkCamera || state.session.childActivity === activity) {
+                state.session.tplinkCamera = current.tplinkCamera
+                state.session.childActivity = current.childActivity
+            }
+            renderTplinkCamera()
             trustedAccess?.render()
             if (previous === state.session.persona) {
                 state.session.persona = current.persona
@@ -2083,10 +2236,29 @@ async function start() {
     }
     if (state.session?.dashboardVersion === 3) {
         const modules = await Promise.allSettled([import('./device-view.js'), !state.session.remote && import('./system.js'),
-            state.session.catalog && !state.session.remote && import('./catalog.js')])
+            state.session.catalog && !state.session.remote && import('./catalog.js'),
+            tplinkAvailable() && state.session.childActivity && import('./child-activity.js')])
         attachDeviceEvents = modules[0].value?.attachDeviceEvents
         const createSystem = modules[1].value?.createSystem
         const createCatalog = modules[2].value?.createCatalog
+        const createChildActivity = modules[3].value?.createChildActivity
+        if (createChildActivity) tplinkCamera.activity = createChildActivity({
+            byId, jsonRequest, session: () => !state.signingOut && state.session,
+            busy: () => state.sending || voice.busy,
+            ask(message) {
+                location.hash = '#agent'
+                void sendMessage(message)
+            },
+            manage() {
+                location.hash = '#devices'
+                window.requestAnimationFrame(() => {
+                    tplinkCamera.section.scrollIntoView({ block: 'start' })
+                    tplinkCamera.profiles.focus({ preventScroll: true })
+                })
+            },
+            onUnavailable: removeTplinkCamera,
+            onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
+        })
         if (createCatalog) catalog = createCatalog({ byId, jsonRequest, session: () => !state.signingOut && state.session })
         if (createSystem) systemPanel = createSystem({ byId, jsonRequest, session: () => state.session, catalog })
         if (!state.session.remote && window.isSecureContext && 'serviceWorker' in navigator) {
@@ -2105,31 +2277,25 @@ async function start() {
     void refreshProactive()
     if (!document.hidden) void catalog?.load()
     const loading = Promise.all([!workbench.hidden && loadDevices(), loadResidentState()])
-    if (state.session?.authenticated && 'omniConfigured' in state.session) {
+    if (state.session?.authenticated && state.session.ttsConfigured && !speech) {
+        const stamp = getSessionStamp()
         try {
-            const { createOmni } = await import('./omni.js')
-            let picker
-            if (state.session.omniVoices?.length) {
-                const { createOmniPicker } = await import('./omni-picker.js')
+            const [{ createChatSpeech }, { createOmniPicker }] = await Promise.all([
+                import('./chat-speech.js'), import('./omni-picker.js'),
+            ])
+            if (stamp && stamp === getSessionStamp() && !speech) {
+                speech = createChatSpeech({
+                    getVoice: () => picker?.voice, getSessionStamp, onExpired: voiceExpired,
+                    onError: voice.notice, onChange: playing => { stopSpeechButton.hidden = !playing },
+                })
                 picker = createOmniPicker({
                     byId, voices: state.session.omniVoices, defaultVoice: state.session.omniDefaultVoice,
-                    beforePreview: () => voice.stop(), onChange: renderSession,
+                    beforePreview: stopSpeech, onChange: renderSession,
                 })
+                renderSession()
             }
-            omni = createOmni({
-                byId, picker, jsonRequest, recordTiming, legacy: state.session.dashboardVersion !== 3,
-                beforeStart() {
-                    voice.stop()
-                    callMessages.clear()
-                },
-                onTranscript: renderCallTranscript,
-                onControlResult: renderCallControlResult,
-                onChange: renderSession,
-                onExpired: () => clearConnection('授权已失效，请重新连接。'),
-            })
-            renderSession()
         } catch {
-            showNotice(agentNotice, '实时通话组件加载失败，请刷新页面。')
+            voice.notice('语音回复加载失败，仍可使用文字对话。')
         }
     }
     await loading
@@ -2137,8 +2303,7 @@ async function start() {
 
 async function disconnect() {
     if (state.signingOut) return
-    omni?.stop()
-    voice.stop()
+    stopChatAudio()
     state.signingOut = true
     robotVideo.stop()
     stopCamera(cameraFeed?.view)
@@ -2181,8 +2346,7 @@ function markNavigation() {
     memoryPanel.hidden = page !== 'memory'
     if (standalone || (singlePanel && page !== 'agent')) {
         proactive?.close()
-        omni?.interrupt()
-        voice.stop()
+        stopChatAudio()
     } else if (previous !== page) {
         void refreshProactive()
     }
@@ -2193,15 +2357,15 @@ function markNavigation() {
         else link.removeAttribute('aria-current')
     }
     if (previous !== page) {
-        if (!omni?.notice || chatDock.dataset.mode !== 'call') closeComposerPanel()
         chatSettings.close()
-        vision.cancel()
         if (singlePanel || standalone || leavingStandalone) window.scrollTo(0, pagePositions.get(page) || 0)
         if (previous === 'memory') memoryCenter?.reset()
+        if (page === 'agent' && state.session?.authenticated) void refreshHistory()
         if (page === 'memory' && (state.session || state.sessionError)) void showMemory()
         if (page === 'capabilities' && (state.session || state.sessionError)) void showCapabilities()
         if (leavingStandalone && !standalone) void loadDevices()
     }
+    if ((standalone || (singlePanel && page === 'agent')) && cameraFeed?.view === tplinkCamera) stopCamera(tplinkCamera)
     if ((standalone || (singlePanel && page === 'agent')) && cameraFeed?.view === homeCamera) {
         homeCameraAutoplay = true
         stopCamera(homeCamera)
@@ -2256,33 +2420,28 @@ detailDialog.addEventListener('close', () => {
     state.detailId = null
     autoplayHomeCamera()
 })
-for (const view of [homeCamera, detailCamera]) {
+for (const view of [homeCamera, detailCamera, tplinkCamera]) {
     view.profiles.addEventListener('change', () => {
-        if (cameraFeed?.view === view || view.section.dataset.state === 'error') void playCamera(view)
+        if (cameraFeed?.view === view || (view !== tplinkCamera && view.section.dataset.state === 'error')) void playCamera(view)
         else stopCamera(view)
     })
     view.toggle.addEventListener('click', () => {
-        if (view === homeCamera) homeCameraAutoplay = false
+        if (view === homeCamera || view === tplinkCamera) homeCameraAutoplay = false
         if (cameraFeed?.view !== view) void playCamera(view)
         else if (cameraFeed.needsTap) startVideo(cameraFeed)
         else stopCamera(view)
     })
 }
 document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-        omni?.interrupt()
-        vision.cancel()
-        voice.stop()
-    }
+    if (document.hidden) stopChatAudio()
+    if (document.hidden && cameraFeed?.view === tplinkCamera) stopCamera(tplinkCamera)
     if (document.hidden && singlePanelLayout.matches && cameraFeed?.view === homeCamera) {
         homeCameraAutoplay = true
         stopCamera(homeCamera)
     }
 })
 window.addEventListener('pagehide', () => {
-    omni?.interrupt()
-    vision.cancel()
-    voice.stop()
+    stopChatAudio()
     if (cameraFeed?.view === homeCamera) homeCameraAutoplay = true
     stopCamera(cameraFeed?.view)
 })
@@ -2299,6 +2458,7 @@ byId('resume-retry').addEventListener('click', () => void resumePage())
 window.addEventListener('pagehide', coverPage)
 window.addEventListener('offline', () => {
     catalog?.clear()
+    if (cameraFeed?.view === tplinkCamera) stopCamera(tplinkCamera)
     if (state.snapshot) resetDeviceView('网络已断开，连接恢复后将重新同步。')
 })
 async function resumePage() {
@@ -2315,6 +2475,7 @@ async function resumePage() {
         }
         if (document.hidden) return
         resumeCheck.close()
+        void refreshHistory()
         void catalog?.load()
         if (!workbench.hidden) await loadDevices()
         if (!document.hidden && state.session?.authenticated) {
@@ -2337,25 +2498,11 @@ for (const prompt of prompts) {
         messageInput.focus()
     })
 }
-function closeComposerPanel() {
-    if (chatDock.dataset.mode === 'live' || chatDock.dataset.mode === 'text') return
-    if (chatDock.dataset.mode === 'call') omni?.stop()
-    chatDock.dataset.mode = 'text'
-    renderSession()
-}
-callOpen.addEventListener('click', () => {
-    omni?.prepare()
-    chatDock.dataset.mode = 'call'
-    renderSession()
-    byId('call-close').focus({ preventScroll: true })
+autoSpeak.addEventListener('change', () => {
+    if (autoSpeak.checked) enableSpeech()
+    else stopSpeech()
 })
-byId('call-close').addEventListener('click', () => {
-    closeComposerPanel()
-    callOpen.focus({ preventScroll: true })
-})
-chatDock.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !event.isComposing) closeComposerPanel()
-})
+stopSpeechButton.addEventListener('click', stopSpeech)
 byId('chat-settings-open').addEventListener('click', () => chatSettings.showModal())
 byId('chat-settings-close').addEventListener('click', () => chatSettings.close())
 byId('chat-sign-out').addEventListener('click', () => {
@@ -2393,6 +2540,9 @@ window.setInterval(refreshProactive, 60_000)
 window.setInterval(() => {
     if (pendingActions.some((item) => Date.parse(item.expiresAt) <= Date.now())) renderPendingActions()
     if (document.hidden) return
+    // Recover missed private reminders if EventSource is unavailable. This
+    // only reads the latest status. It never starts a new camera inspection.
+    if (eventSource?.readyState !== 1) void tplinkCamera.activity?.refresh()
     if (!capabilityPanel.hidden) {
         if (state.session?.authenticated && !state.signingOut) void capabilities?.load()
     } else if (!memoryPanel.hidden) {

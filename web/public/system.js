@@ -4,8 +4,6 @@ const titles = {
     first_devices: '首屏设备', session: '登录检查', device_read: '设备清单', ha_fresh: 'HA 实时核验', control: '设备操作',
     camera_mjpeg_first: '兼容视频首帧', camera_mjpeg_warm: '短时返回首帧',
     camera_hls_first: '原画首帧', camera_hls_playlist: '播放列表', camera_hls_segment: '首段视频', camera_hls_decode: '原画解码',
-    omni_mic: '麦克风准备', omni_auth: '通话授权', omni_socket: '语音连接', omni_ready: '千问接通',
-    omni_redial: '再次拨打', omni_provider: '百炼就绪', omni_duration: '通话时长',
 }
 const modes = { enabled: '已开启', disabled: '未开启', invalidDays: '请检查天数', domainRequired: '需要家庭 HTTPS 域名',
     platformUnsupported: '当前环境不支持', unavailable: '授权存储异常' }
@@ -38,7 +36,7 @@ export function createSystem({ byId, jsonRequest, session, catalog }) {
                 body: JSON.stringify({ samples, sessionStamp }) }).catch(() => {})
         }, 600)
     }
-    function draw({ mode, batch, started, cpuPercent, rssMiB, login, devices, controls, timings, patrol, media, events, rules }) {
+    function draw({ mode, batch, started, cpuPercent, rssMiB, login, devices, controls, timings, patrol, voice, events, rules }) {
         const info = node('dl')
         const rows = [
             ['服务模式', mode === 'hybrid' ? '混合运行' : '兼容运行'],
@@ -56,10 +54,13 @@ export function createSystem({ byId, jsonRequest, session, catalog }) {
             ['会话到期 / 重启或未知', login.expired + login.idle + ' / ' + login.unknownOrRestart],
             ['登录恢复 / 委托拒绝', login.resumed + ' / ' + login.haRejected],
             ['重复请求 / 待核实', controls.duplicates + ' / ' + (controls.uncertain + controls.unfinishedAtStartup)],
-            ['语音通话', media.calls + ' 路 · 挂断即释放'],
             ['进程内存 / CPU', rssMiB + ' MB · ' + cpuPercent + '%'],
             ['启动时间 · ' + batch, new Date(started).toLocaleString('zh-CN')],
         ]
+        if (voice) rows.push(
+            ['语音识别', voice.configured ? voice.recognition : '未配置'],
+            ['语音合成', voice.ttsConfigured ? voice.playback : '未配置'],
+        )
         const inventory = devices.inventory
         if (inventory) rows.push(
             ['本账号设备 / 实体', inventory.devices + ' / ' + inventory.entities],
@@ -84,7 +85,9 @@ export function createSystem({ byId, jsonRequest, session, catalog }) {
             table.append(tr)
         }
         row(['耗时 · 毫秒', '次数', '中位数', 'P95', '失败'], 'th')
-        for (const [name, t] of Object.entries(timings)) row([titles[name], t.samples, t.p50, t.p95, t.failed], 'td')
+        for (const [name, t] of Object.entries(timings)) {
+            if (Object.hasOwn(titles, name)) row([titles[name], t.samples, t.p50, t.p95, t.failed], 'td')
+        }
         const details = node('details')
         details.append(node('summary', '最近的访问记录'))
         for (const event of events) details.append(node('p', [event.id, titles[event.name], event.entry, event.status, event.elapsed + ' ms'].join(' · ')))

@@ -8,7 +8,7 @@ const defaultPath = fileURLToPath(new URL('../../runtime/remote-access.dpapi', i
 
 // Only the fixed program is passed on the command line. Both pipes carry raw
 // bytes so neither PowerShell text encoding nor verbose errors can alter the data.
-function dpapi(method, input, household) {
+function dpapi(method, input, purpose) {
   const system = process.env.SystemRoot
   const executable = join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   const script = `
@@ -16,7 +16,7 @@ function dpapi(method, input, household) {
     Add-Type -AssemblyName System.Security
     $stream = [IO.MemoryStream]::new()
     [Console]::OpenStandardInput().CopyTo($stream)
-    $entropy = [Text.Encoding]::ASCII.GetBytes('${household ? 'household.trusted-access.v1' : 'household.remote-access.v1'}')
+    $entropy = [Text.Encoding]::ASCII.GetBytes('${purpose}')
     $outputBytes = [Security.Cryptography.ProtectedData]::${method}(
       $stream.ToArray(), $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser)
     [Console]::OpenStandardOutput().Write($outputBytes, 0, $outputBytes.Length)
@@ -40,8 +40,10 @@ function dpapi(method, input, household) {
   })
 }
 
-export function createVault(file = defaultPath, { household = false } = {}) {
+export function createVault(file = defaultPath, { household = false, camera = false } = {}) {
   if (process.platform !== 'win32') throw new Error('远程委托保管需要 Windows DPAPI。')
+  const purpose = camera ? 'household.tplink-camera.v1' :
+    household ? 'household.trusted-access.v1' : 'household.remote-access.v1'
   return {
     async load() {
       let encrypted
@@ -51,7 +53,7 @@ export function createVault(file = defaultPath, { household = false } = {}) {
         if (error.code === 'ENOENT') return null
         throw error
       }
-      const bytes = await dpapi('Unprotect', encrypted, household)
+      const bytes = await dpapi('Unprotect', encrypted, purpose)
       try {
         return JSON.parse(bytes.toString('utf8'))
       } catch {
@@ -62,7 +64,7 @@ export function createVault(file = defaultPath, { household = false } = {}) {
     },
     async save(snapshot) {
       const bytes = Buffer.from(JSON.stringify(snapshot))
-      const encrypted = await dpapi('Protect', bytes, household).finally(() => bytes.fill(0))
+      const encrypted = await dpapi('Protect', bytes, purpose).finally(() => bytes.fill(0))
       await mkdir(dirname(file), { recursive: true, mode: 0o700 })
       const temporary = `${file}.${randomUUID()}.tmp`
       try {

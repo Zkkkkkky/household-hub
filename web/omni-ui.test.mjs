@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { createOmni } from './public/omni.js'
+import { createOmniPicker } from './public/omni-picker.js'
+import { omniVoices } from './omni-voices.mjs'
 
 class Button extends EventTarget {
     dataset = {}
@@ -37,7 +39,7 @@ function fixture(t, { configured = true, start = async () => true, picker, voice
         if (!nodes.has(id)) nodes.set(id, new Button())
         return nodes.get(id)
     }
-    const options = { enabled: true, configured, voiceMemory, sessionStamp: 'demo-session' }
+    const options = { enabled: true, configured, voiceMemory, sessionStamp: 'demo-session', callModel: 'demo-model' }
     const beforeStart = t.mock.fn()
     const onTranscript = t.mock.fn()
     const onControlResult = t.mock.fn()
@@ -64,7 +66,7 @@ function fixture(t, { configured = true, start = async () => true, picker, voice
 test('unconfigured and insecure calls never request microphone access', t => {
     const ui = fixture(t, { configured: false })
     ui.toggle.click()
-    assert.match(ui.status.textContent, /百炼 API Key.*业务空间 ID/)
+    assert.match(ui.status.textContent, /文字模型.*百炼语音服务/)
     window.isSecureContext = false
     ui.omni.render({ enabled: true, configured: true })
     ui.toggle.click()
@@ -114,10 +116,10 @@ test('personal memory needs account opt-in, per-call consent, microphone access 
     ui.omni.render(ui.options)
     assert.equal(ui.memory.hidden, false)
     assert.equal(ui.personal.checked, false)
-    assert.match(ui.status.textContent, /共享记忆/)
+    assert.match(ui.status.textContent, /阿里云百炼接收语音和回复文本.*转写.*共享记忆.*文字模型 demo-model/)
     ui.personal.checked = true
     ui.personal.dispatchEvent(new Event('change'))
-    assert.match(ui.status.textContent, /近期话题/)
+    assert.match(ui.status.textContent, /近期话题.*文字模型 demo-model/)
     ui.toggle.click()
     assert.equal(ui.memory.hidden, true)
     assert.equal(ui.personal.checked, false)
@@ -159,7 +161,7 @@ test('passive interruptions offer an explicit new dial, do not resume recording 
     await setImmediate()
     const first = ui.sockets[0]
     first.onopen()
-    assert.match(ui.status.textContent, /正在连接千问/)
+    assert.match(ui.status.textContent, /正在连接百炼语音识别/)
     first.event('ready')
     ui.omni.shareCamera('camera.demo')
     ui.omni.interrupt()
@@ -235,8 +237,23 @@ test('failed, expired, cancelled and stale personal access cannot open a call or
     assert.equal(ui.personal.checked, false)
 })
 
+test('the voice picker keeps supported browser preferences and ignores retired Omni voices', t => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    const storage = { getItem: key => key === 'household.omni.voice' ? storage.voice : null }
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true })
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+        else delete globalThis.localStorage
+    })
+    for (const [saved, expected] of [['Sunny', 'Sunny'], ['Tina', 'Cherry'], ['Liora Mira', 'Cherry']]) {
+        storage.voice = saved
+        const picker = createOmniPicker({ byId: () => new Button(), voices: omniVoices, defaultVoice: 'Cherry' })
+        assert.equal(picker.voice, expected)
+    }
+})
+
 test('a call stops the preview before microphone access and only sends a selected voice', async t => {
-    let voice = 'Liora Mira'
+    let voice = 'Eldric Sage'
     const events = []
     const picker = { get voice() { return voice }, stop() { events.push('stop preview') } }
     const ui = fixture(t, {
@@ -252,7 +269,7 @@ test('a call stops the preview before microphone access and only sends a selecte
     assert.deepEqual(events, ['stop preview', 'start microphone'])
     const url = new URL(ui.sockets[0].url)
     assert.equal(url.pathname, '/api/voice/realtime')
-    assert.deepEqual([...url.searchParams], [['voice', 'Liora Mira']])
+    assert.deepEqual([...url.searchParams], [['voice', 'Eldric Sage']])
 
     ui.omni.stop()
     ui.toggle.click()
@@ -310,13 +327,14 @@ test('microphone sends only during a ready unmuted call, playback stays live and
     assert.equal(socket.send.mock.calls[0].arguments[0], frame)
     ui.mute.click()
     audio.onFrame(frame)
-    assert.equal(socket.send.mock.callCount(), 1)
+    assert.equal(socket.send.mock.callCount(), 2)
+    assert.deepEqual(JSON.parse(socket.send.mock.calls[1].arguments[0]), { type: 'mute' })
     socket.onmessage({ data: frame })
     assert.equal(audio.play.mock.calls[0].arguments[0], frame)
     assert.match(ui.status.textContent, /静音/)
     ui.mute.click()
     audio.onFrame(frame)
-    assert.equal(socket.send.mock.callCount(), 2)
+    assert.equal(socket.send.mock.callCount(), 3)
     socket.event('speech')
     assert.equal(audio.interrupt.mock.callCount(), 1)
     const transcript = { role: 'user', id: 'one', text: '你好', final: true }
@@ -327,16 +345,65 @@ test('microphone sends only during a ready unmuted call, playback stays live and
     assert.match(ui.status.textContent, /查询设备/)
     socket.event('lookup', { tool: 'get_weather' })
     assert.match(ui.status.textContent, /查询天气/)
+    socket.event('lookup', { tool: 'inspect_camera' })
+    assert.match(ui.status.textContent, /查看摄像头/)
     socket.event('done')
     ui.omni.stop()
     socket.onmessage({ data: frame })
     audio.onFrame(frame)
-    assert.equal(socket.send.mock.callCount(), 2)
+    assert.equal(socket.send.mock.callCount(), 3)
     assert.equal(audio.play.mock.callCount(), 1)
     assert.equal(audio.stop.mock.callCount(), 1)
     assert.equal(socket.close.mock.callCount(), 1)
     assert.equal(ui.mute.hidden, true)
     assert.equal(ui.label.textContent, '实时通话')
+})
+
+test('muting before ready never sends a premature command or a recorded frame', async t => {
+    const ui = fixture(t)
+    ui.toggle.click()
+    await setImmediate()
+    const [socket] = ui.sockets
+    ui.mute.click()
+    socket.event('ready')
+    ui.devices[0].onFrame(new ArrayBuffer(2560))
+    assert.equal(socket.send.mock.callCount(), 0)
+    ui.mute.click()
+    ui.devices[0].onFrame(new ArrayBuffer(2560))
+    assert.equal(socket.send.mock.callCount(), 1)
+})
+
+test('turn notices survive done and clear on the next speech without ending the call', async t => {
+    const ui = fixture(t)
+    ui.toggle.click()
+    await setImmediate()
+    const [socket] = ui.sockets
+    socket.event('ready')
+    socket.event('notice', { message: '朗读失败，请查看字幕。' })
+    socket.event('done')
+    assert.match(ui.status.textContent, /朗读失败/)
+    assert.ok(ui.omni.active)
+    socket.event('speech')
+    assert.equal(ui.status.textContent, '正在听…')
+})
+
+test('done waits for the last TTS buffer and a stale drain never overwrites speech', async t => {
+    const ui = fixture(t)
+    ui.toggle.click()
+    await setImmediate()
+    const [socket] = ui.sockets
+    const [audio] = ui.devices
+    socket.event('ready')
+    for (const interrupt of [false, true]) {
+        audio.playing = true
+        socket.onmessage({ data: new ArrayBuffer(4800) })
+        socket.event('done')
+        assert.match(ui.status.textContent, /管家正在说话/)
+        if (interrupt) socket.event('speech')
+        audio.playing = false
+        audio.onDrain()
+        assert.equal(ui.status.textContent, interrupt ? '正在听…' : '可以继续说话')
+    }
 })
 
 test('device operations stay separate from both speakers and survive a later transcript or mute', async t => {
@@ -355,6 +422,7 @@ test('device operations stay separate from both speakers and survive a later tra
     socket.event('control_result', { status: 'updated', message: '灯已开启。' })
     assert.equal(ui.status.textContent, '灯已开启。')
     socket.event('transcript', reply)
+    assert.match(ui.status.textContent, /正在合成语音/)
     socket.event('done')
     ui.mute.click()
     socket.event('control_result', { status: 'pending_confirmation', message: '等待审批。' })
@@ -367,7 +435,7 @@ test('device operations stay separate from both speakers and survive a later tra
     assert.deepEqual(ui.onTranscript.mock.calls.map(call => call.arguments[0]), [
         { type: 'transcript', ...user }, { type: 'transcript', ...reply },
     ])
-    assert.equal(socket.send.mock.callCount(), 0)
+    assert.deepEqual(socket.send.mock.calls.map(call => JSON.parse(call.arguments[0])), [{ type: 'mute' }])
     ui.omni.stop()
     socket.event('control_result', { status: 'failed', message: '迟到的消息' })
     assert.equal(ui.onControlResult.mock.callCount(), 3)
@@ -415,7 +483,7 @@ test('camera sharing requires a ready call, stops on mute, never restarts and ig
     ui.mute.click()
     assert.equal(ui.omni.vision.state, 'off')
     assert.deepEqual(socket.send.mock.calls.map(call => JSON.parse(call.arguments[0])), [
-        { type: 'vision', entityId: camera }, { type: 'vision', entityId: null },
+        { type: 'vision', entityId: camera }, { type: 'mute' }, { type: 'vision', entityId: null },
     ])
     ui.omni.shareCamera(camera)
     socket.event('vision', { state: 'error', message: '画面不可用' })

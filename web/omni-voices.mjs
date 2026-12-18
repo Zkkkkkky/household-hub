@@ -1,61 +1,54 @@
-// Qwen3.8-Omni-Flash-Realtime voices with official playback samples.
-// https://help.aliyun.com/zh/model-studio/omni-voice-list
+// qwen3-tts-flash-realtime voices and WAV samples from the realtime table only.
+// https://help.aliyun.com/zh/model-studio/qwen-tts-voice-list
 const catalog = [
-    ['Tina', '甜甜', '暖甜亲切', '日常', '6a4b3c2d1e0f9f79.mp3'],
-    ['Maia', '四月', '知性自然', '日常', '6a4b3c2d1e0f9f76.mp3'],
-    ['Serena', '苏瑶', '温柔女声', '日常', '6a4b3c2d1e0f9f77.mp3'],
-    ['Katerina', '卡捷琳娜', '成熟御姐', '日常', '6a4b3c2d1e0f9f7c.mp3'],
-    ['Liora Mira', '清欢', '柔和日常', '日常', '6a4b3c2d1e0f9f7f.mp3'],
-    ['Zane', '泽恩', '低沉磁性', '日常', '6a4b3c2d1e0f9f7d.mp3'],
-    ['Theo Calm', '予安', '沉稳平和', '日常', '6a4b3c2d1e0f9f70.mp3'],
-    ['Raymond', '林川野', '清亮男声', '日常', '6a4b3c2d1e0f9f7e.mp3'],
-    ['Mia', '舒然', '轻柔舒缓', '日常', '6a4b3c2d1e0f9f72.mp3'],
-    ['Ryan', '甜茶', '节奏鲜明', '日常', '6a4b3c2d1e0f9f73.mp3'],
-    ['Cici', '绵绵', '活泼软糯', '日常', '6a4b3c2d1e0f9f71.mp3'],
-    ['Evan', '江晨', '青春男声', '日常', '6a4b3c2d1e0f9f75.mp3'],
-    ['Qiao', '小乔妹', '俏皮灵动', '日常', '6a4b3c2d1e0f9f74.mp3'],
-    ['Momo', '茉兔', '活泼逗趣', '日常', '6a4b3c2d1e0f9c8b.mp3'],
-    ['Sunny', '四川晴儿', '四川话 · 甜美', '方言与口音', '6a4b3c2d1e0f9c82.mp3'],
-    ['Eric', '四川程川', '四川话 · 爽朗', '方言与口音', '6a4b3c2d1e0f9c80.mp3'],
-    ['Dylan', '北京晓东', '北京话', '方言与口音', '6a4b3c2d1e0f9c81.mp3'],
-    ['Peter', '天津李彼得', '天津话', '方言与口音', '6a4b3c2d1e0f9c87.mp3'],
-    ['Marcus', '陕西秦川', '陕西话', '方言与口音', '6a4b3c2d1e0f9c85.mp3'],
-    ['Li', '南京老李', '南京话', '方言与口音', '6a4b3c2d1e0f9c84.mp3'],
-    ['Rocky', '粤语阿强', '粤语 · 爽朗', '方言与口音', '6a4b3c2d1e0f9c9b.mp3'],
-    ['Kiki', '粤语阿清', '粤语 · 甜美', '方言与口音', '6a4b3c2d1e0f9c9a.mp3'],
-    ['Cindy', '林欣宜', '台湾口音', '方言与口音', '6a4b3c2d1e0f9f78.mp3'],
-    ['Angel', '安琪', '台湾口音', '方言与口音', '6a4b3c2d1e0f9c89.mp3'],
-    ['Wil', '伟伦', '港台口音', '方言与口音', '6a4b3c2d1e0f9c8a.mp3'],
-    ['Li Cassian', '李公公', '戏剧感', '更多', '6a4b3c2d1e0f9c88.mp3'],
-    ['Joyner', '阿逗', '喜剧感', '更多', '6a4b3c2d1e0f9c8f.mp3'],
-    ['Gold', '金爷', '说唱风格', '更多', '6a4b3c2d1e0f9c8e.mp3'],
-    ['Jennifer', '詹妮弗', '美式女声', '更多', '6a4b3c2d1e0f9c8d.mp3'],
-    ['Aiden', '艾登', '美式男声', '更多', '6a4b3c2d1e0f9c8c.mp3'],
-    ['Mione', '敏儿', '英式风格', '更多', '6a4b3c2d1e0f9c83.mp3'],
-    ['Joseph Chen', '阿樸伯', '南洋风格', '更多', '6a4b3c2d1e0f9c86.mp3'],
-    ['Sohee', '素熙', '温柔开朗', '更多', '6a4b3c2d1e0f9c99.mp3'],
-    ['Eliška', '艾莉卡', '细腻柔和', '更多', '6a4b3c2d1e0f9c98.mp3'],
-    ['Alek', '阿列克', '个性鲜明', '更多', '6a4b3c2d1e0f9c9f.mp3'],
-    ['Arda', '阿尔达', '自然温暖', '更多', '6a4b3c2d1e0f9c9e.mp3'],
-    ['Dolce', '多尔切', '意式风格', '更多', '6a4b3c2d1e0f9c9d.mp3'],
-    ['Lenn', '莱恩', '冷静理性', '更多', '6a4b3c2d1e0f9c9c.mp3'],
-    ['Ono Anna', '小野杏', '俏皮自然', '更多', '6a4b3c2d1e0f9c93.mp3'],
-    ['Sonrisa', '索尼莎', '热情明快', '更多', '6a4b3c2d1e0f9c92.mp3'],
-    ['Bodega', '博德加', '热情男声', '更多', '6a4b3c2d1e0f9c91.mp3'],
-    ['Andre', '安德雷', '沉稳男声', '更多', '6a4b3c2d1e0f9c90.mp3'],
-    ['Radio Gol', '拉迪奥·戈尔', '赛事解说', '更多', '6a4b3c2d1e0f9c97.mp3'],
-    ['Rizky', '阿力', '青年男声', '更多', '6a4b3c2d1e0f9c96.mp3'],
-    ['Roya', '萝雅', '轻快自在', '更多', '6a4b3c2d1e0f9c95.mp3'],
-    ['Hana', '阿幸', '成熟亲和', '更多', '6a4b3c2d1e0f9c94.mp3'],
-    ['Jakub', '雅克', '文艺男声', '更多', '6a4b3c2d1e0f9cab.mp3'],
-    ['Griet', '海娜·荷兰', '荷兰风格', '更多', '6a4b3c2d1e0f9caa.mp3'],
-    ['Marina', '玛丽娜', '年轻女声', '更多', '6a4b3c2d1e0f9ca9.mp3'],
-    ['Siiri', '西芮', '舒缓细腻', '更多', '6a4b3c2d1e0f9ca8.mp3'],
-    ['Ingrid', '林恩', '挪威风格', '更多', '6a4b3c2d1e0f9caf.mp3'],
-    ['Sigga', '海娜·冰岛', '冰岛风格', '更多', '6a4b3c2d1e0f9cae.mp3'],
-    ['Bea', '雅娜', '甜美女声', '更多', '6a4b3c2d1e0f9cad.mp3'],
-    ['Chloe', '思怡', '干练女声', '更多', '6a4b3c2d1e0f9cac.mp3'],
-    ['Emilien', '埃米尔安', '法式风格', '更多', '6a4b3c2d1e0f9ca3.mp3'],
+    ['Cherry', '芊悦', '阳光亲切', '日常', '20250211/tixcef/cherry.wav'],
+    ['Serena', '苏瑶', '温柔女声', '日常', '20250211/bxokea/serena.wav'],
+    ['Ethan', '晨煦', '温暖男声 · 北方口音', '日常', '20250211/emaqdp/ethan.wav'],
+    ['Chelsie', '千雪', '动漫风格', '日常', '20250211/vnpxgw/chelsie.wav'],
+    ['Momo', '茉兔', '活泼逗趣', '日常', '20251120/rvzrcx/Momo.wav'],
+    ['Vivian', '十三', '俏皮直爽', '日常', '20251120/eetwkj/Vivian.wav'],
+    ['Moon', '月白', '爽朗男声', '日常', '20251120/bcaqju/Moon.wav'],
+    ['Maia', '四月', '知性自然', '日常', '20251120/fewawx/Maia.wav'],
+    ['Kai', '凯', '舒缓男声', '日常', '20251120/maiqbf/Kai.wav'],
+    ['Nofish', '不吃鱼', '平舌音 · 随性', '日常', '20251120/xurcmx/Nofish.wav'],
+    ['Bella', '萌宝', '可爱童声', '日常', '20251120/optibu/Bella.wav'],
+    ['Jennifer', '詹妮弗', '美式女声', '日常', '20251120/fejjiv/Jennifer.wav'],
+    ['Ryan', '甜茶', '节奏鲜明', '日常', '20251120/wsytum/Ryan.wav'],
+    ['Katerina', '卡捷琳娜', '成熟御姐', '日常', '20251120/fschpb/Katerina.wav'],
+    ['Aiden', '艾登', '美式男声', '日常', '20251120/hgxtqi/Aiden.wav'],
+    ['Jada', '上海阿珍', '上海话', '方言与口音', '20250910/qjfmmi/Jada.wav'],
+    ['Dylan', '北京晓东', '北京话', '方言与口音', '20250910/ultaxm/Dylan.wav'],
+    ['Li', '南京老李', '南京话', '方言与口音', '20250916/frgdes/Li.wav'],
+    ['Marcus', '陕西秦川', '陕西话', '方言与口音', '20250910/dwnnrg/Marcus.wav'],
+    ['Roy', '闽南阿杰', '闽南语', '方言与口音', '20250910/stsfsz/Roy.wav'],
+    ['Peter', '天津李彼得', '天津话', '方言与口音', '20250910/twvnsp/Peter.wav'],
+    ['Sunny', '四川晴儿', '四川话 · 甜美', '方言与口音', '20250910/jtrktt/Sunny.wav'],
+    ['Eric', '四川程川', '四川话 · 爽朗', '方言与口音', '20250910/qhbznw/Eric.wav'],
+    ['Rocky', '粤语阿强', '粤语 · 爽朗', '方言与口音', '20250910/kfxxgp/Rocky.wav'],
+    ['Kiki', '粤语阿清', '粤语 · 甜美', '方言与口音', '20250910/qwinef/KiKi.wav'],
+    ['Eldric Sage', '沧明子', '沉稳长者', '更多', '20251120/hbvhwj/Eldric+Sage.wav'],
+    ['Mia', '乖小妹', '轻柔舒缓', '更多', '20251120/gpvlix/Mia.wav'],
+    ['Mochi', '沙小弥', '机灵童声', '更多', '20251120/zapcpe/Mochi.wav'],
+    ['Bellona', '燕铮莺', '洪亮清晰', '更多', '20251120/wztwli/Bellona.wav'],
+    ['Vincent', '田叔', '沙哑男声', '更多', '20251120/skfrkq/Vincent.wav'],
+    ['Bunny', '萌小姬', '甜美动漫风', '更多', '20251120/aswewm/Bunny.wav'],
+    ['Neil', '阿闻', '新闻播报', '更多', '20251120/ucmfkt/Neil.wav'],
+    ['Elias', '墨讲师', '讲师风格', '更多', '20251120/rhbvqx/Elias.wav'],
+    ['Arthur', '徐大爷', '乡间叙事', '更多', '20251120/ynqwyu/Arthur.wav'],
+    ['Nini', '邻家妹妹', '软糯女声', '更多', '20251120/lppeba/Nini.wav'],
+    ['Seren', '小婉', '轻声助眠', '更多', '20251120/xlksoe/Seren.wav'],
+    ['Pip', '顽屁小孩', '调皮童声', '更多', '20251120/gqxoub/Pip.wav'],
+    ['Stella', '少女阿月', '活泼少女', '更多', '20251120/azikxr/Stella.wav'],
+    ['Bodega', '博德加', '西班牙风格', '更多', '20251120/jxnuap/Bodega.wav'],
+    ['Sonrisa', '索尼莎', '拉美风格', '更多', '20251120/uywoxb/Sonrisa.wav'],
+    ['Alek', '阿列克', '俄式风格', '更多', '20251120/wtklus/Alek.wav'],
+    ['Dolce', '多尔切', '意式风格', '更多', '20251120/pirhim/Dolce.wav'],
+    ['Sohee', '素熙', '温柔韩风', '更多', '20251120/wwphft/Sohee.wav'],
+    ['Ono Anna', '小野杏', '俏皮日系', '更多', '20251120/mvfbxy/Ono+Anna.wav'],
+    ['Lenn', '莱恩', '德式风格', '更多', '20251120/arnzdt/Lenn.wav'],
+    ['Emilien', '埃米尔安', '法式风格', '更多', '20251120/qltlde/Emilien.wav'],
+    ['Andre', '安德雷', '沉稳男声', '更多', '20251120/hhfogy/Andre.wav'],
+    ['Radio Gol', '拉迪奥·戈尔', '赛事解说', '更多', '20251120/vnezxq/Radio+Gol.wav'],
 ]
 
 export const omniVoices = catalog.map(([id, name, style, group]) => ({ id, name, style, group }))
@@ -73,10 +66,11 @@ export function selectedVoice(params) {
 }
 
 async function loadSample(file) {
-    const res = await fetch('https://g-adoc.alcasset.com/media/maas_docs/sfm-cn/common/audios/' + file, {
+    const res = await fetch('https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/' + file, {
         redirect: 'error', signal: AbortSignal.timeout(10_000),
     })
-    if (!res.ok || res.headers.get('content-type')?.split(';')[0] !== 'audio/mpeg' ||
+    const mime = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+    if (!res.ok || !['audio/wav', 'audio/x-wav', 'audio/wave', 'application/octet-stream'].includes(mime) ||
         Number(res.headers.get('content-length')) > maxBytes) {
         await res.body?.cancel()
         throw new Error('Invalid preview response')
@@ -89,7 +83,7 @@ async function loadSample(file) {
         chunks.push(part)
     }
     const audio = Buffer.concat(chunks)
-    if (audio.toString('ascii', 0, 3) !== 'ID3' && !(audio[0] === 255 && (audio[1] & 224) === 224)) {
+    if (audio.toString('latin1', 0, 4) !== 'RIFF' || audio.toString('latin1', 8, 12) !== 'WAVE') {
         throw new Error('Invalid preview audio')
     }
     return audio
@@ -117,7 +111,7 @@ export async function serveVoicePreview(request, response, id) {
     if (response.destroyed) return
     const size = audio.length
     const range = request.headers.range
-    const headers = { 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=86400' }
+    const headers = { 'Content-Type': 'audio/wav', 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=86400' }
     if (range) {
         const parts = /^bytes=(\d*)-(\d*)$/.exec(range)
         const start = parts?.[1] ? Number(parts[1]) : Math.max(0, size - Number(parts?.[2] || 0))

@@ -85,10 +85,11 @@ function fixture(t) {
     }
     const onFrame = t.mock.fn()
     const onError = t.mock.fn()
-    const audio = createOmniAudio({ onFrame, onError })
+    const onDrain = t.mock.fn()
+    const audio = createOmniAudio({ onFrame, onError, onDrain })
     t.after(audio.stop)
     const allow = () => permission.resolve({ getTracks: () => [track], getAudioTracks: () => [track] })
-    return { audio, port, sources, track, close, onFrame, onError, allow, permission, load, mic }
+    return { audio, port, sources, track, close, onFrame, onError, onDrain, allow, permission, load, mic }
 }
 
 test('opening the panel prepares only the local worklet, transfers it once on dial and releases abandoned contexts', async t => {
@@ -152,6 +153,26 @@ test('24 kHz playback is contiguous and interrupt stops every queued source, lea
     assert.equal(ui.port.close.mock.callCount(), 1)
     assert.equal(ui.sources[2].stop.mock.callCount(), 1)
     assert.equal(ui.onError.mock.callCount(), 0)
+})
+
+test('the output drains after the final buffer, never on interrupted playback', async t => {
+    const ui = fixture(t)
+    ui.allow()
+    assert.ok(await ui.audio.start())
+    const frame = new ArrayBuffer(4800)
+    ui.audio.play(frame)
+    ui.audio.play(frame)
+    ui.sources[0].onended()
+    assert.equal(ui.audio.playing, true)
+    assert.equal(ui.onDrain.mock.callCount(), 0)
+    ui.sources[1].onended()
+    assert.equal(ui.audio.playing, false)
+    assert.equal(ui.onDrain.mock.callCount(), 1)
+    ui.audio.play(frame)
+    ui.audio.interrupt()
+    assert.equal(ui.sources[2].onended, null)
+    assert.equal(ui.audio.playing, false)
+    assert.equal(ui.onDrain.mock.callCount(), 1)
 })
 
 test('permission failures are sanitized and release the context', async t => {

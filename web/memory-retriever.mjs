@@ -37,6 +37,23 @@ function normalize(value) {
     return String(value ?? '').normalize('NFKC').toLowerCase().trim()
 }
 
+// Match complete questions before dropping words such as 我、什么 and 喜欢.
+// In particular, a question about a pet's name or a device's schedule must
+// not expand into a search for the member's own name or sleep habits.
+function questionTopic(text) {
+    const question = text.replace(/\s+/gu, '')
+        .replace(/^(?:请问(?:一下)?|你(?:还)?(?:记得|知道)(?:吗)?|告诉我)[,。?]?/u, '')
+        .replace(/[。!?,~]+$/u, '').replace(/(?:来着|吗|呢|呀|啊)$/u, '')
+    if (/^(?:我是谁|我叫(?:什么|啥)(?:名字)?|我的(?:姓名|名字)(?:是(?:什么|啥))?)$/.test(question)) return '姓名'
+    if (/^(?:(?:你(?:应该|该|平时)?)?(?:怎么|如何)称呼我|(?:我让)?你叫我什么|我的昵称(?:是什么)?)$/.test(question)) return '称呼偏好'
+    if (/^我(?:平时|一般|通常)?(?:(?:有什么|有哪些|有没有)忌口|(?:忌口|不吃|不能吃|不喜欢吃|不爱吃)(?:什么|啥))$/.test(question)) return '饮食忌口'
+    if (/^我(?:平时|一般|通常)?(?:最|更)?(?:喜欢|爱|常)吃(?:什么|啥)(?:菜|东西|食物)?$/.test(question)) return '饮食偏好'
+    if (/^我(?:平时|一般|通常|每天)?(?:晚上|早上)?(?:几点|什么时候)(?:睡觉?|起床?|入睡|上班|下班)$/.test(question)) return '作息习惯'
+    if (/^你(?:平时|通常)?(?:回复我|回答我|跟我说话)(?:时|的时候)?(?:用|是)?什么(?:风格|语气)$/.test(question)) return '回复风格'
+    if (/^(?:我[们俩]?)?(?:最近|近期|经常|平时)(?:都|经常|常)?(?:聊|问)(?:过|了)?(?:你)?(?:什么|哪些)(?:话题|问题)?$/.test(question)) return '对话摘要'
+    return ''
+}
+
 function conceptTags(text) {
     return Object.entries(concepts).filter(([, pattern]) => pattern.test(text)).map(([name]) => name)
 }
@@ -159,7 +176,11 @@ export function createMemoryRetriever(db) {
             args.push(until)
         }
         const input = analyze(normalize(query).slice(0, 512), { question: !list })
+        const topic = list ? '' : questionTopic(input.text)
         const tokens = tokensOf(input)
+        // Reuse an indexed title bigram solely to find candidates. Only the
+        // full title can earn a match, so 饮食偏好 never implies 饮食忌口.
+        if (topic) tokens.push(topic.slice(0, 2))
         if (tokens.length) {
             clauses.push(`(id IN (SELECT id FROM memory_fts_v1 WHERE memory_fts_v1 MATCH ?)${list || !includePinned ? '' : ' OR pinned = 1'})`)
             // Never interpret user text as FTS operators or column selectors.
@@ -169,16 +190,19 @@ export function createMemoryRetriever(db) {
         const rows = db.prepare(`SELECT * FROM household_memory WHERE ${clauses.join(' AND ')}`).all(...args)
         const ranked = []
         for (const row of rows) {
+            const direct = Boolean(topic) && row.owner === owner && (row.key === topic ||
+                (topic === '对话摘要' && row.category === 'summary' && row.key.startsWith('对话摘要 ')))
             let score = 0
             if (input.text || filters.length) {
                 const record = analyze(normalize(`${row.key} ${row.value}`))
                 if (!filters.every((filter) => matchesFilter(record, filter))) continue
                 score = relevance(input, record, list)
-                if (input.text && !score && (list || !row.pinned || !includePinned)) continue
+                if (input.text && !direct && !score && (list || !row.pinned || !includePinned)) continue
             }
-            ranked.push({ row, score: score + priority(row, now) })
+            ranked.push({ row, direct, score: score + priority(row, now) })
         }
-        ranked.sort((a, b) => b.score - a.score || b.row.updated_at.localeCompare(a.row.updated_at))
+        ranked.sort((a, b) => Number(b.direct) - Number(a.direct) ||
+            (a.direct ? 0 : b.score - a.score) || b.row.updated_at.localeCompare(a.row.updated_at))
         return ranked.slice(0, Math.max(0, Math.min(Number(limit) || 0, 10_000))).map(({ row }) => row)
     }
 

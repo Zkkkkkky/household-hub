@@ -3,6 +3,10 @@ const model = 'qwen3.8-omni-flash-realtime'
 export const maxImageBytes = 190 * 1024
 
 export function omniConnection(env) {
+    return realtimeConnection(env, model)
+}
+
+export function realtimeConnection(env, model) {
     const key = env.DASHSCOPE_API_KEY?.trim()
     const workspace = env.DASHSCOPE_WORKSPACE_ID?.trim() ?? ''
     const region = env.DASHSCOPE_REGION?.trim() || 'cn-beijing'

@@ -145,7 +145,7 @@ export async function executeVoiceControl({ call, args, transcript, getDevices, 
     }
     signal.throwIfAborted()
     if (call.name === 'control_home_device') {
-        // Resolve an appliance power request even if Omni supplied the generic
+        // Resolve an appliance power request even if the model supplied the generic
         // "switch" domain or only the domain and a room. Keep explicit sub-controls separate.
         if (['turn_on', 'turn_off'].includes(args.action) &&
             [undefined, '', 'switch', 'humidifier', 'dehumidifier'].includes(args.domain)) {
@@ -186,7 +186,7 @@ export async function executeVoiceControl({ call, args, transcript, getDevices, 
     }
     const tool = createHouseholdTools(runtime).find(item => item.name === call.name && controlTools.has(item.name))
     if (!tool) return { status: 'unsupported' }
-    const result = await tool.execute(call.call_id, args, signal)
+    const result = await tool.execute(call.id, args, signal)
     const output = JSON.parse(result.content[0].text)
     if (special) controls.recordAudit?.({ ...special, room: output.room, deviceName: output.name, outcomeStatus: output.status })
     // Service errors and raw HA attributes belong on the server, not in the model context.
