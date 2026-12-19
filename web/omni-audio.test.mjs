@@ -124,6 +124,35 @@ test('cancellation finishes before the permission prompt, and late tracks are re
     assert.equal(ui.onError.mock.callCount(), 0)
 })
 
+test('a suspended call resumes after the permission prompt without asking for the microphone again', async t => {
+    const ui = fixture(t)
+    const resume = t.mock.method(AudioContext.prototype, 'resume', async function () {
+        this.state = 'running'
+    })
+    const ready = ui.audio.start()
+    const context = resume.mock.calls[0].this
+    context.state = 'suspended'
+    ui.allow()
+    assert.ok(await ready)
+    assert.equal(resume.mock.callCount(), 2)
+    assert.equal(context.state, 'running')
+    assert.equal(ui.mic.mock.callCount(), 1)
+    assert.equal(ui.onError.mock.callCount(), 0)
+})
+
+test('a failed WebView worklet is distinguished from microphone denial and releases the stream', async t => {
+    const ui = fixture(t)
+    navigator.userAgent = 'Mobile HouseholdAndroid/1'
+    ui.load.mock.mockImplementation(async () => { throw new DOMException('private URL', 'AbortError') })
+    ui.allow()
+    assert.equal(await ui.audio.start(), false)
+    const error = ui.onError.mock.calls[0].arguments[0]
+    assert.match(error.message, /录音组件.*WebView/)
+    assert.doesNotMatch(error.message, /private|权限|其他通话/)
+    assert.equal(ui.track.stop.mock.callCount(), 1)
+    assert.equal(ui.close.mock.callCount(), 1)
+})
+
 test('24 kHz playback is contiguous and interrupt stops every queued source, leaving capture live', async t => {
     const ui = fixture(t)
     ui.allow()

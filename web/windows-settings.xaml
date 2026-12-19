@@ -157,6 +157,27 @@
             <Setter Property="CornerRadius" Value="14"/>
             <Setter Property="Padding" Value="20,18"/>
         </Style>
+        <Style x:Key="DirectoryRow" TargetType="ListBoxItem">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="Foreground" Value="#192F2C"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border CornerRadius="7" Padding="12,10" Background="{TemplateBinding Background}">
+                            <ContentPresenter/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#F2F6F5"/></Trigger>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="#DDF3EB"/>
+                    <Setter Property="Foreground" Value="#0C624D"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
         <Style TargetType="Expander">
             <Setter Property="Template">
                 <Setter.Value>
@@ -205,7 +226,7 @@
                     <StackPanel>
                         <Border Style="{StaticResource Section}">
                             <StackPanel>
-                                <TextBlock Style="{StaticResource Help}" Text="打字和按住说话共用同一个对话模型。" FontSize="13" Margin="0,0,0,16"/>
+                                <TextBlock Style="{StaticResource Help}" Text="打字、按住说话和实时通话共用同一个对话模型。" FontSize="13" Margin="0,0,0,16"/>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="2*"/>
@@ -265,12 +286,13 @@
                             <StackPanel>
                                 <DockPanel>
                                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
-                                        <Button x:Name="OpenMemory" Content="管理自动记忆" Height="32" FontSize="13" Padding="10,0"/>
+                                        <Button x:Name="OpenMemory" Content="管理自动记忆" Height="32" FontSize="13" Padding="10,0" Margin="8,0,0,0"/>
                                         <Button x:Name="OpenHistory" Content="查看聊天记录" Height="32" FontSize="13" Padding="10,0" Margin="8,0,0,0"/>
                                     </StackPanel>
-                                    <TextBlock Text="个人记忆与聊天记录" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    <TextBlock Text="对话与记忆" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                 </DockPanel>
-                                <TextBlock Style="{StaticResource Help}" Margin="0,8,0,0" Text="聊天原文按账号完整保存。用同一账号登录看板即可查看，记忆开关立即生效。"/>
+                                <TextBlock x:Name="MemoryInfo" Style="{StaticResource Help}" Margin="0,8,0,0" LineHeight="19"
+                                           Text="个人记忆、聊天记录和偏好按管家账号分开。家庭共享记忆和设备权限仍由 Home Assistant 身份决定。"/>
                                 <DockPanel Margin="0,14,0,0">
                                     <TextBlock Text="上下文压缩阈值（字符）" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                     <TextBox x:Name="ContextChars" AutomationProperties.Name="上下文压缩阈值（字符）" Width="110" HorizontalAlignment="Right"/>
@@ -315,10 +337,15 @@
                             </DockPanel>
                             <TextBlock Style="{StaticResource Label}" Text="默认音色" Margin="0,16,0,7"/>
                             <ComboBox x:Name="Voice" SelectedValuePath="id" DisplayMemberPath="name" AutomationProperties.Name="默认音色" MaxDropDownHeight="225"/>
-                            <TextBlock Style="{StaticResource Help}" Margin="0,6,0,0" Text="浏览器中单独选择的音色优先。"/>
+                            <TextBlock Style="{StaticResource Help}" Margin="0,6,0,0" Text="管家账号单独选择的音色优先。"/>
                             <Border Background="#F3F8F7" CornerRadius="8" Padding="14,7" Margin="0,14,0,0">
                                 <TextBlock x:Name="AudioModels" Style="{StaticResource Help}" LineHeight="22" FontSize="13" Foreground="#3C645B"/>
                             </Border>
+                            <Border Height="1" Background="#E7EDEB" Margin="0,16,0,14"/>
+                            <TextBlock Text="实时通话" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="VoiceMicInfo" Style="{StaticResource Help}" Margin="0,8,0,0" LineHeight="19"/>
+                            <TextBlock x:Name="VoiceHistoryInfo" Style="{StaticResource Help}" Margin="0,8,0,0" LineHeight="19"
+                                       Text="在「对话模型」页可管理自动记忆和查看聊天记录。个人通话会保存双方的问答文字，与打字共用上下文，不保存录音。共享通话不读写个人记录。"/>
                         </StackPanel>
                     </Border>
                 </TabItem>
@@ -346,6 +373,47 @@
                                         </ComboBox>
                                     </StackPanel>
                                 </UniformGrid>
+                                <DockPanel Margin="0,14,0,0">
+                                    <Button x:Name="OpenDevices" DockPanel.Dock="Right" Content="查看全屋设备"
+                                            Height="32" FontSize="13" Padding="10,0" Margin="10,0,0,0"/>
+                                    <TextBlock Style="{StaticResource Help}" LineHeight="19"
+                                               Text="按房间查看设备。有多台电视时，点「电视」可一起查看。"/>
+                                </DockPanel>
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="WaterPanel" Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <DockPanel>
+                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                        <Button x:Name="WaterCheck" Content="刷新状态" Height="32" FontSize="13" Padding="10,0"/>
+                                        <Button x:Name="WaterToggle" Content="启用直连" Height="32" FontSize="13" Padding="10,0" Margin="8,0,0,0" Visibility="Collapsed"/>
+                                        <Button x:Name="WaterForget" Content="解除授权" Height="32" FontSize="13" Padding="10,0" Margin="8,0,0,0" Visibility="Collapsed"/>
+                                    </StackPanel>
+                                    <TextBlock Text="飞利浦净水器" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="WaterStatus" Style="{StaticResource Help}" Foreground="#18715D" Margin="0,6,0,0" LineHeight="19"/>
+                                <DockPanel x:Name="WaterSelection" Margin="0,10,0,0" Visibility="Collapsed">
+                                    <Button x:Name="WaterSelect" DockPanel.Dock="Right" Width="102" Margin="8,0,0,0" FontSize="13" Padding="8,0" Content="选用设备"/>
+                                    <ComboBox x:Name="WaterDevice" SelectedValuePath="fingerprint" DisplayMemberPath="label" AutomationProperties.Name="飞利浦净水器设备"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"
+                                           Text="使用飞利浦水健康绑定的手机号。首次登录仅有一台时自动启用。登录可能让其他客户端退出。"/>
+                                <DockPanel Margin="0,10,0,0">
+                                    <Button x:Name="WaterSms" DockPanel.Dock="Right" Width="102" Margin="8,0,0,0" FontSize="13" Padding="8,0" Content="发送验证码"/>
+                                    <TextBlock Text="手机号" Width="84" VerticalAlignment="Center"/>
+                                    <PasswordBox x:Name="WaterPhone" MaxLength="20" InputMethod.IsInputMethodEnabled="False" AutomationProperties.Name="飞利浦水健康手机号"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,8,0,0">
+                                    <Button x:Name="WaterLogin" DockPanel.Dock="Right" Width="102" Margin="8,0,0,0" FontSize="13" Padding="8,0"
+                                            Content="登录并授权" Background="#116D59" BorderBrush="#116D59" Foreground="White"/>
+                                    <TextBlock Text="6 位验证码" Width="84" VerticalAlignment="Center"/>
+                                    <PasswordBox x:Name="WaterCode" MaxLength="6" InputMethod.IsInputMethodEnabled="False" AutomationProperties.Name="飞利浦水健康短信验证码"/>
+                                </DockPanel>
+                                <TextBlock x:Name="WaterMessage" Style="{StaticResource Help}" Margin="0,8,0,0" LineHeight="19" Visibility="Collapsed"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"
+                                           Text="启用后，本机和家庭 HTTPS 看板的已登录成员可查看读数、修改水温和水量预设。设置不会出水，公网入口不可用。"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="本栏操作立即生效，无需另存或重启。底部的“取消”不会撤销这些操作。"/>
                             </StackPanel>
                         </Border>
                         <Border Style="{StaticResource Section}" Margin="0,14,0,0">
@@ -353,7 +421,7 @@
                                 <StackPanel Margin="0,0,8,0">
                                     <TextBlock Text="摄像头空闲保留时间（秒）" Style="{StaticResource Label}"/>
                                     <TextBox x:Name="CameraIdle" AutomationProperties.Name="摄像头空闲保留秒数" MaxLength="3"/>
-                                    <TextBlock Text="0 至 60 秒。设为 0 时，结束观看后立即释放视频流。" Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"/>
+                                    <TextBlock Text="仅用于 Home Assistant 的「智能」策略。家庭网络内的「流畅」播放结束后继续解码 0 至 60 秒。设为 0 关闭智能保留。" Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"/>
                                 </StackPanel>
                                 <StackPanel Margin="8,0,0,0">
                                     <TextBlock Text="可信设备有效期（天）" Style="{StaticResource Label}"/>
@@ -364,18 +432,167 @@
                         </Border>
                         <Border Style="{StaticResource Section}" Margin="0,14,0,0">
                             <StackPanel>
-                                <DockPanel>
-                                    <Button x:Name="OpenActivity" DockPanel.Dock="Right" Content="打开设备页" Height="32" FontSize="13" Padding="10,0"/>
-                                    <TextBlock Text="小朋友行为识别" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Text="手机 App 连接" FontWeight="SemiBold"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,5,0,0" Text="在手机上填写以下地址。这里显示已保存的配置，重启看板后生效。"/>
+                                <Border Background="#F3F8F7" CornerRadius="8" Padding="12,7" Margin="0,8,0,0">
+                                    <StackPanel>
+                                        <TextBlock x:Name="PhoneLan" Style="{StaticResource Help}" Foreground="#116D59" FontSize="13" LineHeight="20"/>
+                                        <TextBlock x:Name="PhoneRemote" Style="{StaticResource Help}" Foreground="#116D59" FontSize="13" LineHeight="20"/>
+                                    </StackPanel>
+                                </Border>
+                                <Grid Margin="0,12,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="172"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Margin="0,0,12,0">
+                                        <TextBlock Text="本机局域网 IPv4" Style="{StaticResource Label}"/>
+                                        <TextBox x:Name="LanIp" AutomationProperties.Name="本机局域网 IPv4 地址，留空关闭"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1">
+                                        <TextBlock Text="HTTPS 证书目录（可选）" Style="{StaticResource Label}"/>
+                                        <TextBox x:Name="LanTlsDir" AutomationProperties.Name="局域网 HTTPS 证书目录的绝对路径"/>
+                                    </StackPanel>
+                                </Grid>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"
+                                           Text="填入 IPv4 会开启明文 HTTP，仅限可信家庭网络。建议配置 HTTPS 并在手机上信任家庭证书。HTTPS 不会关闭 HTTP，清空 IPv4 可关闭两个局域网入口。"/>
+                                <DockPanel Margin="0,12,0,7">
+                                    <TextBlock x:Name="AndroidStatus" DockPanel.Dock="Right" Style="{StaticResource Help}" Margin="8,0,0,0"/>
+                                    <TextBlock Text="APK 签名证书 SHA-256 指纹" FontWeight="SemiBold" TextWrapping="Wrap"/>
                                 </DockPanel>
+                                <TextBox x:Name="AndroidCert" AutomationProperties.Name="Android APK 签名证书 SHA-256 指纹"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"
+                                           Text="仅在已配置公网时生效。粘贴自有 APK 的公开指纹，留空关闭域名关联。公网域名须能通过 HTTPS 443 端口访问 /.well-known/assetlinks.json。"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="摄像头预览" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="CameraStatus" Style="{StaticResource Help}" Foreground="#18715D" Margin="0,6,0,0" LineHeight="19"/>
+                                <UniformGrid Columns="2" Margin="0,14,0,0">
+                                    <StackPanel Margin="0,0,8,0">
+                                        <TextBlock Text="显示方式" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="CameraLayout" SelectedValuePath="Tag" AutomationProperties.Name="摄像头显示方式">
+                                            <ComboBoxItem Tag="tabs" Content="标签页切换"/>
+                                            <ComboBoxItem Tag="all" Content="同时显示"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Margin="8,0,0,0">
+                                        <TextBlock Text="TP-LINK 双摄" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="TplinkAutoplay" SelectedValuePath="Tag" AutomationProperties.Name="进入管家时的 TP-LINK 双摄播放方式">
+                                            <ComboBoxItem Tag="1" Content="自动播放"/>
+                                            <ComboBoxItem Tag="0" Content="手动播放"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                </UniformGrid>
+                                <UniformGrid Columns="2" Margin="0,14,0,0">
+                                    <StackPanel Margin="0,0,8,0">
+                                        <TextBlock Text="TP-LINK 云台总开关" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="TplinkPtz" SelectedValuePath="Tag" AutomationProperties.Name="TP-LINK 云台总开关">
+                                            <ComboBoxItem Tag="1" Content="开启"/>
+                                            <ComboBoxItem Tag="0" Content="关闭"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Margin="8,0,0,0">
+                                        <TextBlock Text="酷豆丁云台总开关" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="KudoudingPtz" SelectedValuePath="Tag" AutomationProperties.Name="酷豆丁云台总开关">
+                                            <ComboBoxItem Tag="1" Content="开启"/>
+                                            <ComboBoxItem Tag="0" Content="关闭"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                </UniformGrid>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"
+                                           Text="选择自动播放后，进入管家时会同时打开两个镜头。已接入的酷豆丁和海马爸比可切换查看，也可与双摄同时显示。"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="酷豆丁的同一画面只显示「流畅」和「原画」两种播放方式，可在看板切换。"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="云台仅限混合模式下的本机或家庭 HTTPS 直连，公网不可用。显示画面并检测到云台支持点动后，方向按钮才可用。"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="各开关单独控制对应摄像头的手动和管家点动，保存并重启看板后生效。管家还需下方的「看图和云台点动」权限。"/>
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="KudoudingPanel" Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <DockPanel>
+                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                        <Button x:Name="KudoudingCheck" Content="刷新状态" Height="32" FontSize="13" Padding="10,0"/>
+                                        <Button x:Name="KudoudingForget" Content="停用并移除" Height="32" FontSize="13" Padding="10,0" Margin="8,0,0,0" Visibility="Collapsed"/>
+                                    </StackPanel>
+                                    <TextBlock Text="酷豆丁摄像头 · 直连" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="KudoudingStatus" Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,8,0,0" LineHeight="19"
+                                           Text="粘贴已授权的局域网 RTSP 地址。检测到两帧画面后才加密保存，更换失败会保留原地址。"/>
+                                <DockPanel Margin="0,10,0,0">
+                                    <Button x:Name="KudoudingPair" Content="检测并接入" DockPanel.Dock="Right" Width="102" Margin="8,0,0,0" FontSize="13" Padding="8,0"
+                                            Background="#116D59" BorderBrush="#116D59" Foreground="White"/>
+                                    <TextBlock Text="视频地址" Width="76" VerticalAlignment="Center"/>
+                                    <PasswordBox x:Name="KudoudingUrl" MaxLength="1537" InputMethod.IsInputMethodEnabled="False" AutomationProperties.Name="酷豆丁 RTSP 视频地址"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"
+                                           Text="混合模式下，已登录成员可在本机或家庭 HTTPS 看板直连预览。管家看图遵循下方权限。接入或移除立即生效，请刷新看板。移除直连会保留 Home Assistant 配置。"/>
+                            </StackPanel>
+                        </Border>
+                        <Border x:Name="HaimababiPanel" Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <DockPanel>
+                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                        <Button x:Name="HaimababiCheck" Content="刷新状态" Height="32" FontSize="13" Padding="10,0"/>
+                                        <Button x:Name="HaimababiForget" Content="停用并移除" Height="32" FontSize="13" Padding="10,0" Margin="8,0,0,0" Visibility="Collapsed"/>
+                                    </StackPanel>
+                                    <TextBlock Text="海马爸比智慧 · SC-AI28" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="HaimababiStatus" Style="{StaticResource Help}" Margin="0,6,0,0" LineHeight="19"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,8,0,0" LineHeight="19"
+                                           Text="请填厂商提供或已授权的本地 RTSP 地址，勿填 MAC 地址。读到两帧后才保存。"/>
+                                <DockPanel Margin="0,10,0,0">
+                                    <Button x:Name="HaimababiPair" Content="检测并接入" DockPanel.Dock="Right" Width="102" Margin="8,0,0,0" FontSize="13" Padding="8,0"
+                                            Background="#116D59" BorderBrush="#116D59" Foreground="White"/>
+                                    <TextBlock Text="视频地址" Width="76" VerticalAlignment="Center"/>
+                                    <PasswordBox x:Name="HaimababiUrl" MaxLength="1537" InputMethod.IsInputMethodEnabled="False" AutomationProperties.Name="海马爸比 RTSP 视频地址"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"
+                                           Text="混合模式下接入和停用立即生效，请刷新看板。成员需在本机或家庭 HTTPS 登录后预览。云端看图遵循下方的摄像头工具权限。"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="管家摄像头工具" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="VisionStatus" Style="{StaticResource Help}" Foreground="#18715D" Margin="0,6,0,0" LineHeight="19"/>
+                                <UniformGrid Columns="2" Margin="0,14,0,0">
+                                    <StackPanel Margin="0,0,8,0">
+                                        <TextBlock Text="对话中的使用权限" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="AgentCamera" SelectedValuePath="Tag" AutomationProperties.Name="管家摄像头工具权限">
+                                            <ComboBoxItem Tag="off" Content="关闭"/>
+                                            <ComboBoxItem Tag="read" Content="仅看图"/>
+                                            <ComboBoxItem Tag="ptz" Content="看图和云台点动"/>
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Margin="8,0,0,0">
+                                        <TextBlock Text="看图摘要保留时间（分钟）" Style="{StaticResource Label}"/>
+                                        <TextBox x:Name="VisionMinutes" AutomationProperties.Name="看图摘要保留时间，0 至 30 分钟" MaxLength="2"/>
+                                    </StackPanel>
+                                </UniformGrid>
+                                <TextBlock x:Name="AgentCameraHint" Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="在本机或家庭 HTTPS 看板对话时，管家按需把画面发给千问。当前对话模型根据千问返回的观察文字继续推理。两个模型都可能按次计费。"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="摘要仅在当前会话内存中保留 1 至 30 分钟，默认 5 分钟，到期自动清空，不保存图片。"/>
+                                <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
+                                           Text="设为 0 只关闭跨轮摘要，本轮仍可按权限使用工具。保存并重启看板后生效。新请求会重新核对权限，旧对话无需清除。可在看板回复下核对实际调用的工具。"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Section}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="小朋友行为识别" FontWeight="SemiBold"/>
                                 <TextBlock x:Name="ActivityStatus" Style="{StaticResource Help}" Foreground="#18715D" Margin="0,6,0,0" LineHeight="19"/>
                                 <UniformGrid Columns="2" Margin="0,14,0,0">
                                     <StackPanel Margin="0,0,8,0">
-                                        <TextBlock Text="允许的识别方式" Style="{StaticResource Label}"/>
-                                        <ComboBox x:Name="ActivityMode" SelectedValuePath="Tag" AutomationProperties.Name="小朋友行为识别方式">
-                                            <ComboBoxItem Tag="off" Content="关闭识别"/>
-                                            <ComboBoxItem Tag="manual" Content="仅按需询问"/>
-                                            <ComboBoxItem Tag="ask-auto" Content="按需询问，可开提醒"/>
+                                        <TextBlock Text="设备页入口和自动提醒" Style="{StaticResource Label}"/>
+                                        <ComboBox x:Name="ActivityMode" SelectedValuePath="Tag" AutomationProperties.Name="小朋友识别入口和自动提醒">
+                                            <ComboBoxItem Tag="off" Content="关闭入口和提醒"/>
+                                            <ComboBoxItem Tag="manual" Content="仅显示快捷入口"/>
+                                            <ComboBoxItem Tag="ask-auto" Content="显示入口，可开提醒"/>
                                         </ComboBox>
                                     </StackPanel>
                                     <StackPanel Margin="8,0,0,0">
@@ -384,7 +601,7 @@
                                     </StackPanel>
                                 </UniformGrid>
                                 <TextBlock Style="{StaticResource Help}" Margin="0,10,0,0" LineHeight="19"
-                                           Text="每次识别都会把双摄画面拼图发给阿里云百炼的千问模型，按用量计费。间隔可设为 1 至 60 分钟。"/>
+                                           Text="手动询问需配置对话模型并允许管家看图。自动提醒单独开启，每次检查会把双摄拼图发给千问，按用量计费。间隔可设为 1 至 60 分钟。"/>
                                 <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="19"
                                            Text="登录本机或家庭 HTTPS 看板后可直接预览双摄。自动提醒默认关闭，在设备页开启后仅本次登录有效，重启看板后需重新开启。"/>
                             </StackPanel>
@@ -393,7 +610,7 @@
                 </TabItem>
             </TabControl>
         </ScrollViewer>
-        <Border Grid.Row="1" BorderBrush="#E1E8E6" BorderThickness="0,1,0,0" Background="White" Padding="26,14">
+        <Border x:Name="SettingsActions" Grid.Row="1" BorderBrush="#E1E8E6" BorderThickness="0,1,0,0" Background="White" Padding="26,14">
             <StackPanel>
                 <TextBlock x:Name="Feedback" TextWrapping="Wrap" FontSize="13" Margin="0,0,0,10" Foreground="#A54525" Visibility="Collapsed"/>
                 <DockPanel>
@@ -402,9 +619,217 @@
                         <Button x:Name="Save" Margin="6,0,10,0" Content="保存配置"/>
                         <Button x:Name="Apply" Content="保存并重启看板" Foreground="White" Background="#116D59" BorderBrush="#116D59"/>
                     </StackPanel>
-                    <TextBlock Style="{StaticResource Help}" Margin="0,0,8,0" Text="重启看板后生效" ToolTip="只重启管家看板，Home Assistant 会继续运行。"/>
+                    <TextBlock Style="{StaticResource Help}" Margin="0,0,8,0" Text="常规设置重启后生效" ToolTip="只重启管家看板，Home Assistant 会继续运行。净水器授权与直连开关立即生效。"/>
                 </DockPanel>
             </StackPanel>
         </Border>
+        <Grid x:Name="DevicePage" Grid.RowSpan="2" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Border Style="{StaticResource Section}" Margin="26,0,26,14" Padding="16,14">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel>
+                        <Button x:Name="DeviceRefresh" Content="刷新" DockPanel.Dock="Right" Margin="12,0,0,0"/>
+                        <TextBlock x:Name="DeviceCount" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                        <Grid>
+                            <TextBox x:Name="DeviceSearch" AutomationProperties.Name="搜索名称、原名、房间或标识"/>
+                            <TextBlock Margin="12,0" VerticalAlignment="Center" Foreground="#607370" IsHitTestVisible="False"
+                                       Text="搜索名称、原名、房间或标识" TextTrimming="CharacterEllipsis">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Text, ElementName=DeviceSearch}" Value="">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </DockPanel>
+                    <ListBox x:Name="DeviceList" Grid.Row="1" SelectionMode="Single"
+                             SelectedValuePath="id" ItemContainerStyle="{StaticResource DirectoryRow}"
+                             AutomationProperties.Name="设备列表">
+                        <ListBox.Template>
+                            <ControlTemplate TargetType="ListBox">
+                                <DockPanel>
+                                    <Border DockPanel.Dock="Top" Width="{Binding ActualWidth, ElementName=Rows}" HorizontalAlignment="Left"
+                                            Background="#F2F6F5" CornerRadius="7" Margin="0,10,0,4" Padding="12,8">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="2*"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="106"/>
+                                                <ColumnDefinition Width="68"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="设备名称" Style="{StaticResource Help}"/>
+                                            <TextBlock Grid.Column="1" Text="房间" Style="{StaticResource Help}"/>
+                                            <TextBlock Grid.Column="2" Text="来源" Style="{StaticResource Help}"/>
+                                            <TextBlock Grid.Column="3" Text="标识" Style="{StaticResource Help}"/>
+                                        </Grid>
+                                    </Border>
+                                    <ScrollViewer Focusable="False" CanContentScroll="True" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                                        <ItemsPresenter x:Name="Rows"/>
+                                    </ScrollViewer>
+                                </DockPanel>
+                            </ControlTemplate>
+                        </ListBox.Template>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="2*"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="106"/>
+                                        <ColumnDefinition Width="68"/>
+                                    </Grid.ColumnDefinitions>
+                                    <DockPanel Margin="0,0,10,0">
+                                        <Border x:Name="Custom" DockPanel.Dock="Right" Background="#E3F3EF" CornerRadius="4"
+                                                Padding="5,1" Margin="5,0,0,0" Visibility="Collapsed">
+                                            <TextBlock Text="已改" Foreground="#116D59" FontSize="12"/>
+                                        </Border>
+                                        <TextBlock Text="{Binding name}" ToolTip="{Binding name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                    </DockPanel>
+                                    <TextBlock Grid.Column="1" Text="{Binding room}" ToolTip="{Binding room}" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                                    <TextBlock Grid.Column="2" Text="{Binding source}" ToolTip="{Binding source}" TextTrimming="CharacterEllipsis"
+                                               FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Grid.Column="3" Text="{Binding shortId}" FontFamily="Consolas" VerticalAlignment="Center"/>
+                                </Grid>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding custom}" Value="True"><Setter TargetName="Custom" Property="Visibility" Value="Visible"/></DataTrigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="DeviceEmpty" Grid.Row="1" Margin="0,46,0,0" Style="{StaticResource Help}" FontSize="14" TextAlignment="Center"/>
+                </Grid>
+            </Border>
+            <Border Grid.Row="1" BorderBrush="#E1E8E6" BorderThickness="0,1,0,0" Background="White" Padding="26,14">
+                <StackPanel>
+                    <TextBlock x:Name="DeviceOriginal" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="请选择要改名的设备"/>
+                    <DockPanel Margin="0,9,0,8">
+                        <Button x:Name="DeviceSave" Content="保存名称" DockPanel.Dock="Right" Margin="8,0,0,0" IsEnabled="False"
+                                Foreground="White" Background="#116D59" BorderBrush="#116D59"/>
+                        <Button x:Name="DeviceReset" Content="恢复原名" DockPanel.Dock="Right" Margin="12,0,0,0" IsEnabled="False"/>
+                        <TextBox x:Name="DeviceName" MaxLength="48" AutomationProperties.Name="新设备名称" IsEnabled="False"
+                                 ToolTip="输入新名称，至少包含一个文字或数字，最多 48 个字符。"/>
+                    </DockPanel>
+                    <TextBlock x:Name="DeviceMessage" Style="{StaticResource Help}" FontSize="13"/>
+                </StackPanel>
+            </Border>
+        </Grid>
+        <Grid x:Name="AccountPage" Grid.RowSpan="2" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Border x:Name="AccountDirectory" Style="{StaticResource Section}" Margin="26,0,26,14" Padding="16,14">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Border BorderBrush="#E1E8E6" BorderThickness="0,0,0,1" Margin="0,0,0,10" Padding="0,0,0,10">
+                        <StackPanel>
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button x:Name="AccountAuthorize" Content="授权默认连接" Height="34" Padding="12,0"/>
+                                    <Button x:Name="AccountDisconnect" Content="解除连接" Height="34" Padding="12,0"
+                                            Foreground="#A53527" Margin="8,0,0,0" Visibility="Collapsed"/>
+                                </StackPanel>
+                                <TextBlock x:Name="AccountAppStatus" VerticalAlignment="Center" FontWeight="SemiBold"
+                                           TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource Help}" Margin="0,4,0,0" LineHeight="18"
+                                       Text="建议选择 Home Assistant 普通成员。仅该成员名下的管家账号可直接登录 App 并操作设备。"/>
+                        </StackPanel>
+                    </Border>
+                    <DockPanel Grid.Row="1">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button x:Name="AccountRefresh" Content="刷新" Height="34" Padding="12,0" Margin="0,0,8,0"/>
+                            <Button x:Name="AccountNew" Content="新增账号" Height="34" Padding="14,0"
+                                    Foreground="White" Background="#116D59" BorderBrush="#116D59"/>
+                        </StackPanel>
+                        <TextBlock x:Name="AccountCount" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <Border Grid.Row="2" Background="#F2F6F5" CornerRadius="7" Margin="0,8,0,4" Padding="12,8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="2*"/>
+                                <ColumnDefinition Width="3*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="管家账号" Style="{StaticResource Help}"/>
+                            <TextBlock Grid.Column="1" Text="所属 Home Assistant 成员" Style="{StaticResource Help}"/>
+                        </Grid>
+                    </Border>
+                    <ListBox x:Name="AccountList" Grid.Row="3" BorderThickness="0" Padding="0" SelectionMode="Single"
+                             ItemContainerStyle="{StaticResource DirectoryRow}"
+                             AutomationProperties.Name="管家账号列表" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="2*"/>
+                                        <ColumnDefinition Width="3*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding name}" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,10,0"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding label}" TextWrapping="Wrap"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="AccountEmpty" Grid.Row="3" HorizontalAlignment="Center" Margin="8,0"
+                               Style="{StaticResource Help}" FontSize="14" TextAlignment="Center"/>
+                </Grid>
+            </Border>
+            <ScrollViewer x:Name="AccountEdit" Visibility="Collapsed" Template="{DynamicResource PaneScroll}"
+                          HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                <Border Style="{StaticResource Section}" VerticalAlignment="Top" Margin="26,0,26,14">
+                    <StackPanel>
+                        <StackPanel x:Name="AccountIdentity">
+                            <TextBlock Text="所属 Home Assistant 成员" Style="{StaticResource Label}"/>
+                            <ComboBox x:Name="AccountParent" DisplayMemberPath="label" SelectedValuePath="parent"
+                                      AutomationProperties.Name="所属 Home Assistant 成员"/>
+                            <TextBlock Text="管家账号名" Style="{StaticResource Label}" Margin="0,13,0,7"/>
+                            <TextBox x:Name="AccountName" AutomationProperties.Name="管家账号名" MaxLength="48"/>
+                        </StackPanel>
+                        <TextBlock x:Name="AccountTarget" TextWrapping="Wrap" FontWeight="SemiBold"/>
+                        <UniformGrid Columns="2" Margin="0,13,0,0">
+                            <StackPanel Margin="0,0,8,0">
+                                <TextBlock Text="新密码（8–128 个字符）" Style="{StaticResource Label}"/>
+                                <PasswordBox x:Name="AccountPassword" AutomationProperties.Name="新密码" MaxLength="256"/>
+                            </StackPanel>
+                            <StackPanel Margin="8,0,0,0">
+                                <TextBlock Text="确认新密码" Style="{StaticResource Label}"/>
+                                <PasswordBox x:Name="AccountConfirm" AutomationProperties.Name="确认新密码" MaxLength="256"/>
+                            </StackPanel>
+                        </UniformGrid>
+                        <TextBlock x:Name="AccountNote" Style="{StaticResource Help}" LineHeight="19" Margin="0,12,0,0"/>
+                    </StackPanel>
+                </Border>
+            </ScrollViewer>
+            <Border Grid.Row="1" BorderBrush="#E1E8E6" BorderThickness="0,1,0,0" Background="White" Padding="26,14">
+                <StackPanel>
+                    <TextBlock x:Name="AccountMessage" Style="{StaticResource Help}" FontSize="13" Margin="0,0,0,10"/>
+                    <DockPanel>
+                        <Button x:Name="AccountBack" Content="取消" DockPanel.Dock="Left" Background="Transparent" BorderThickness="0" Visibility="Collapsed"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button x:Name="AccountDelete" Content="删除账号" Foreground="#A53527" Margin="0,0,10,0"/>
+                            <Button x:Name="AccountReset" Content="重置密码"/>
+                            <Button x:Name="AccountSubmit" Foreground="White" Background="#116D59" BorderBrush="#116D59" Visibility="Collapsed"/>
+                        </StackPanel>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Grid>
     </Grid>
 </UserControl>

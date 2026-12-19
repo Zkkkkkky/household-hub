@@ -40,9 +40,25 @@ function dpapi(method, input, purpose) {
   })
 }
 
-export function createVault(file = defaultPath, { household = false, camera = false } = {}) {
+// Only the encrypted envelope may enter the dashboard database. A separate
+// purpose prevents reusing a passkey, camera or remote-access grant here.
+export const appGrantCipher = {
+  async seal(value) {
+    const bytes = Buffer.from(JSON.stringify(value))
+    try { return await dpapi('Protect', bytes, 'household.app-login.v1') }
+    finally { bytes.fill(0) }
+  },
+  async open(envelope) {
+    const bytes = await dpapi('Unprotect', envelope, 'household.app-login.v1')
+    try { return JSON.parse(bytes.toString('utf8')) }
+    finally { bytes.fill(0) }
+  },
+}
+
+export function createVault(file = defaultPath, { household = false, camera = false, philips = false, haimababi = false, kudouding = false } = {}) {
   if (process.platform !== 'win32') throw new Error('远程委托保管需要 Windows DPAPI。')
-  const purpose = camera ? 'household.tplink-camera.v1' :
+  const purpose = kudouding ? 'household.kudouding.v1' : haimababi ? 'household.haimababi.v1' :
+    philips ? 'household.philips-water.v1' : camera ? 'household.tplink-camera.v1' :
     household ? 'household.trusted-access.v1' : 'household.remote-access.v1'
   return {
     async load() {

@@ -134,7 +134,7 @@ function topicSummary(turns, complete) {
         (others.length ? '讨论过' + others.join('、') + '。' : '')
 }
 
-export function createMemoryManager(db, { habitClock, recentTurns } = {}) {
+export function createMemoryManager(db, { habitClock, recentTurns, conversationContext, insertExchange } = {}) {
     db.exec('PRAGMA foreign_keys = ON')
     const retriever = transaction(db, () => {
         migrate(db)
@@ -185,7 +185,9 @@ export function createMemoryManager(db, { habitClock, recentTurns } = {}) {
         if (expired.length) transaction(db, () => {
             for (const row of expired) {
                 learning.feedback(row, 'delete')
-                invalidate(row)
+                // The one-day voice topic card contains only topic labels.
+                // Its routine expiry must not reset the entire shared chat.
+                if (row.source !== 'voice' || row.category !== 'summary') invalidate(row)
                 remove.run(row.id)
             }
         })
@@ -382,7 +384,7 @@ export function createMemoryManager(db, { habitClock, recentTurns } = {}) {
             transaction(db, () => {
                 const ids = new Set(referenced)
                 for (const item of facts) {
-                    const row = learn({ ...item, confidence: Math.min(0.8, item.confidence) }, 'voice', [])
+                    const row = learn({ ...item, confidence: Math.min(0.8, item.confidence) }, 'voice', item.originIds || [])
                     if (row) ids.add(row.id)
                 }
                 if (!summary) return
@@ -433,17 +435,21 @@ export function createMemoryManager(db, { habitClock, recentTurns } = {}) {
                 ON CONFLICT(owner) DO UPDATE SET summarized_until=excluded.summarized_until`).run(owner, recent.at(-1).id)
         }
 
+        function linkSources(answer, originIds, toolIds, recalledIds) {
+            for (const id of toolIds) {
+                if (byId.get(id, owner, owner)) for (const turnId of originIds) if (turnId) link.run(id, turnId)
+            }
+            // Avoid retaining a direct restatement in the visible chat after forgetting.
+            // A pinned fact alone does not make unrelated chats its source.
+            for (const id of recalledIds) {
+                const row = byId.get(id, owner, owner)
+                if (row && repeatsFact(answer, row)) link.run(id, originIds.at(-1))
+            }
+        }
+
         function afterTurn(messages, answer, tools, originIds, turns, toolIds = [], recalledIds = []) {
             transaction(db, () => {
-                for (const id of toolIds) {
-                    if (byId.get(id, owner, owner)) for (const turnId of originIds) if (turnId) link.run(id, turnId)
-                }
-                // Avoid retaining a direct restatement in the visible chat after forgetting.
-                // A pinned fact alone does not make unrelated chats its source.
-                for (const id of recalledIds) {
-                    const row = byId.get(id, owner, owner)
-                    if (row && repeatsFact(answer, row)) link.run(id, originIds.at(-1))
-                }
+                linkSources(answer, originIds, toolIds, recalledIds)
                 if (!autoRemember()) return
                 const latest = new Map()
                 for (const message of messages) {
@@ -464,6 +470,18 @@ export function createMemoryManager(db, { habitClock, recentTurns } = {}) {
         }
         return {
             list, manage, remember, forget, afterTurn, contextState, finishVoice,
+            voiceHistory(incomingChars) {
+                if (!learning.settings(owner).voiceMemory) fail('未授权个人通话。', 403)
+                return conversationContext(owner, { ...contextState(), incomingChars })
+            },
+            appendVoice(text, answer, toolIds, recalledIds) {
+                return transaction(db, () => {
+                    if (!learning.settings(owner).voiceMemory) fail('未授权个人通话。', 403)
+                    const ids = insertExchange(owner, [text], answer, [], 'voice')
+                    linkSources(answer, ids, toolIds, recalledIds)
+                    return ids
+                })
+            },
             forSuggestions() {
                 // A background page refresh must not materialize new habit candidates.
                 expire()

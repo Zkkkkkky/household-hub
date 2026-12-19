@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { createMemoryManager, transaction } from './memory-manager.mjs'
 import { createChatContext } from './chat-context.mjs'
+import { createAssistantAccounts } from './auth/assistant-accounts.mjs'
+import { createAppGrant } from './auth/app-grant.mjs'
 import { createHouseholdReports } from './household-reports.mjs'
 import { createProactiveButler } from './proactive-butler.mjs'
 import { isSensitiveMemory } from './memory-extractor.mjs'
@@ -38,7 +40,8 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             role TEXT NOT NULL,
             content TEXT NOT NULL,
             tools_json TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'text'
         );
         CREATE INDEX IF NOT EXISTS idx_turns_session ON conversation_turns (session_key, id);
 
@@ -111,21 +114,30 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         db.exec("ALTER TABLE patrol_events ADD COLUMN kind TEXT NOT NULL DEFAULT 'patrol';")
     }
 
+    if (!db.prepare('PRAGMA table_info(conversation_turns)').all().some(col => col.name === 'source')) {
+        db.exec("ALTER TABLE conversation_turns ADD COLUMN source TEXT NOT NULL DEFAULT 'text'")
+    }
     const insertTurn = db.prepare(`
-        INSERT INTO conversation_turns (session_key, role, content, tools_json, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO conversation_turns (session_key, role, content, tools_json, created_at, source)
+        VALUES (?, ?, ?, ?, ?, ?)
     `)
-    function appendTurn(sessionKey, { role, content, tools = [] }) {
+    function appendTurn(sessionKey, { role, content, tools = [], source = 'text' }) {
         if (role !== 'user' && role !== 'assistant') return
         if (isSensitiveMemory(content)) return
         const text = sanitizeText(content)
         if (!text) return
         const now = new Date().toISOString()
         const serializedTools = Array.isArray(tools) && tools.length ? JSON.stringify(tools.slice(0, 12)) : null
-        return insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now).lastInsertRowid
+        return insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now, source).lastInsertRowid
+    }
+    function insertExchange(sessionKey, messages, answer, tools, source = 'text') {
+        const ids = messages.map(content => appendTurn(sessionKey, { role: 'user', content, source }))
+        ids.push(appendTurn(sessionKey, { role: 'assistant', content: answer, tools, source }))
+        if (!ids.every(Number.isSafeInteger)) throw new Error('未能完整保存本轮对话。')
+        return ids
     }
     const selectRecentTurns = db.prepare(`
-        SELECT id, role, content, tools_json, created_at
+        SELECT id, role, content, tools_json, created_at, source
         FROM conversation_turns
         WHERE session_key = ? AND id < ?
         ORDER BY id DESC
@@ -133,7 +145,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
     `)
     function presentTurn(row) {
         return {
-            id: row.id, role: row.role, content: row.content,
+            id: row.id, role: row.role, content: row.content, source: row.source,
             tools: parseJson(row.tools_json, []), createdAt: row.created_at,
         }
     }
@@ -143,7 +155,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             .reverse().map(presentTurn)
     }
     const conversationContext = createChatContext(db)
-    const manager = createMemoryManager(db, { habitClock, recentTurns })
+    const manager = createMemoryManager(db, { habitClock, recentTurns, insertExchange, conversationContext })
     const reports = createHouseholdReports(db)
     const proactive = createProactiveButler(db)
     const insertPatrol = db.prepare(`
@@ -285,6 +297,8 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
     const catalog = createCatalog(db)
     return {
         dbPath,
+        accounts: createAssistantAccounts(db),
+        appGrant: createAppGrant(db),
         catalog,
         indexDeviceHistory: () => indexHistory(db, catalog.links()),
         commands: createCommands(db, catalog.routeTag),
@@ -293,12 +307,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         proactive,
         appendTurn,
         appendExchange(sessionKey, messages, answer, tools) {
-            return transaction(db, () => {
-                const ids = messages.map(content => appendTurn(sessionKey, { role: 'user', content }))
-                ids.push(appendTurn(sessionKey, { role: 'assistant', content: answer, tools }))
-                if (!ids.every(Number.isSafeInteger)) throw new Error('未能完整保存本轮对话。')
-                return ids
-            })
+            return transaction(db, () => insertExchange(sessionKey, messages, answer, tools))
         },
         recentTurns,
         conversationContext,

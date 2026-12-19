@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { testAccountPanel } from './account-test-helpers.mjs'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import { tmpdir } from 'node:os'
@@ -22,6 +23,9 @@ const local = 'http://127.0.0.1:28765'
 const secret = randomBytes(32).toString('hex')
 const config = { HOUSEHOLD_REMOTE_ORIGIN: standard, HOUSEHOLD_REMOTE_SECRET: secret }
 const privateSites = { HOUSEHOLD_PAGE_HTTPS_ORIGIN: tail, HOUSEHOLD_HA_HTTPS_ORIGIN: tailHa }
+const linksPath = '/.well-known/assetlinks.json'
+const appCert = 'ab'.repeat(32)
+const appOrigin = 'android:apk-key-hash:' + Buffer.from(appCert, 'hex').toString('base64url')
 
 test('staging private settings requires opt-in and cannot import DNS secrets or mix device grants', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'homehub-config-'))
@@ -95,6 +99,29 @@ test('default remote policy excludes device control, media, HA, maintenance and 
   assert.equal(trial.allows('GET', '/api/cameras/camera.a/stream/segment/1.3.m4s', new Map()), true)
   assert.equal(trial.allows('GET', '/api/cameras/camera.b/stream/segment/1.3.m4s', new Map()), false)
   assert.equal(trial.allows('POST', '/api/robot-video/vacuum.a', new Map()), true)
+})
+
+test('Android credential association requires a single valid certificate and a read-only public path', async t => {
+  const warnings = t.mock.method(console, 'warn', () => {})
+  const assets = new Map()
+  for (const fingerprint of [undefined, '', 'invalid-sample', appCert + ',' + appCert, appCert]) {
+    const policy = createRemotePolicy({ HOUSEHOLD_ANDROID_CERT_SHA256: fingerprint })
+    const enabled = fingerprint === appCert
+    assert.equal(policy.android?.origin, enabled ? appOrigin : undefined)
+    for (const method of ['GET', 'HEAD', 'POST', 'PUT']) {
+      assert.equal(policy.allows(method, linksPath, assets), enabled && ['GET', 'HEAD'].includes(method))
+      assert.equal(policy.allows(method, linksPath + '/', assets), false)
+      assert.equal(policy.allows(method, '/api/direct/tplink/ptz', assets), false)
+      assert.equal(policy.allows(method, '/api/direct/haimababi/live.mjpeg', assets), false)
+    }
+  }
+  assert.equal(warnings.mock.callCount(), 2)
+  for (const call of warnings.mock.calls) assert.doesNotMatch(call.arguments.join(' '), /invalid-sample|abababab/)
+  const caddy = await readFile(new URL('../gateway/Caddyfile', import.meta.url), 'utf8')
+  const paths = caddy.match(/@asset\s*\{\s*method GET HEAD\s+path ([^\r\n]+)/)[1].split(/\s+/)
+  assert.ok(paths.includes(linksPath))
+  assert.ok(paths.includes('/camera-ptz.js'))
+  assert.doesNotMatch(caddy, /\/api\/direct\/tplink/)
 })
 
 test('chat recognition and synthesis are POST-only and require an explicit remote voice grant', () => {
@@ -232,12 +259,13 @@ function fakeHome(t) {
 
 // Bind real HTTP servers only on ephemeral loopback ports. No existing HA,
 // dashboard instance, local plugin, model or household database is contacted.
-async function dashboard(t, { remote = standard, invalid = false, startProxy } = {}) {
+async function dashboard(t, { remote = standard, invalid = false, startProxy, androidCert } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'homehub-login-'))
   t.after(() => rm(dir, { force: true, recursive: true }))
   t.mock.property(process, 'env', {
     SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP,
     ...privateSites, HOUSEHOLD_REMOTE_ORIGIN: remote, HOUSEHOLD_REMOTE_SECRET: invalid ? 'wrong-size' : secret,
+    HOUSEHOLD_ANDROID_CERT_SHA256: androidCert,
     HOUSEHOLD_PAGE_PORT: '28765', HOUSEHOLD_STATE_DB: ':memory:',
     HOUSEHOLD_REMOTE_VAULT: join(dir, 'test.dpapi'), HOUSEHOLD_REMOTE_CONTROLS: 'light.trial,switch.router',
     HOUSEHOLD_SKILLS_DIR: join(dir, 'skills'), HOUSEHOLD_PLUGINS_DIR: join(dir, 'plugins'),
@@ -263,7 +291,7 @@ async function dashboard(t, { remote = standard, invalid = false, startProxy } =
   for (const server of servers.values()) if (!server.listening) await once(server, 'listening')
 
   const proxy = startProxy && await startProxy(servers.get(18765).address().port)
-  function request(mobile, path, { cookie, body, overrides = {}, stream } = {}) {
+  function request(mobile, path, { cookie, body, method = body ? 'POST' : 'GET', overrides = {}, stream } = {}) {
     const origin = mobile ? remote : local
     const tls = mobile && proxy
     const headers = { host: new URL(origin).host, origin, cookie: cookie ?? '', 'content-type': 'application/json',
@@ -271,7 +299,7 @@ async function dashboard(t, { remote = standard, invalid = false, startProxy } =
     const target = tls || { port: servers.get(mobile ? 18765 : 28765).address().port }
     const transport = tls ? https : http
     return new Promise((resolve, reject) => {
-      const req = transport.request({ host: '127.0.0.1', ...target, path, agent: false, headers, method: body ? 'POST' : 'GET' }, async res => {
+      const req = transport.request({ host: '127.0.0.1', ...target, path, agent: false, headers, method }, async res => {
         if (stream) return resolve(res)
         let text = ''
         for await (const chunk of res) text += chunk
@@ -316,8 +344,10 @@ test('Caddy HTTPS forwards passkey pairing, login, scoped controls and revocatio
 })
 
 async function exerciseRemote(t, remote, startProxy) {
+  const panel = testAccountPanel(t)
   const ha = fakeHome(t)
-  const { home, phone } = await dashboard(t, { remote, startProxy })
+  const androidCert = startProxy || remote === alternateOrigin ? appCert : undefined
+  const { home, phone } = await dashboard(t, { remote, startProxy, androidCert })
   const session = '/api/session'
   const remoteApi = '/api/remote/'
   const noAuth = { authenticated: false, remote: true }
@@ -328,6 +358,24 @@ async function exerciseRemote(t, remote, startProxy) {
   // Caddy filters cross-origin POSTs before they can reach the dashboard.
   const deniedPost = startProxy ? 404 : 403
   if (startProxy) assert.equal(guest.headers['strict-transport-security'], 'max-age=86400')
+  assert.equal((await home(linksPath)).status, 404)
+  assert.equal((await phone(linksPath, { body: {} })).status, 404)
+  assert.equal((await phone(linksPath + '?debug=1')).status, 404)
+  assert.equal((await phone('/camera-ptz.js')).status, 200)
+  assert.equal((await phone('/api/direct/tplink/ptz', { body: {} })).status, 404)
+  assert.equal((await phone(remoteApi + 'login/options', { body: {}, overrides: { origin: appOrigin } })).status, deniedPost)
+  for (const method of ['GET', 'HEAD']) {
+    const result = await phone(linksPath, { method })
+    assert.equal(result.status, androidCert ? 200 : 404)
+    if (!androidCert) continue
+    assert.equal(result.headers['content-type'], 'application/json')
+    assert.equal(result.headers.location, undefined)
+    assert.equal(result.headers['set-cookie'], undefined)
+    assert.deepEqual(result.data, method === 'HEAD' ? '' : [{
+      relation: ['delegate_permission/common.get_login_creds'],
+      target: { namespace: 'android_app', package_name: 'cn.household.hub', sha256_cert_fingerprints: [Array(32).fill('AB').join(':')] },
+    }])
+  }
   for (const origin of [otherPort, tailHa]) {
     assert.equal((await phone(session, { overrides: { host: new URL(origin).host } })).status, 421)
     assert.equal((await phone(session, { overrides: { origin } })).status, 403)
@@ -351,6 +399,8 @@ async function exerciseRemote(t, remote, startProxy) {
     assert.equal((await phone(path)).status, 404, path)
   }
   assert.equal((await phone('/api/devices')).status, 401)
+  assert.equal((await phone('/api/account')).status, 401)
+  assert.equal((await phone('/account.js')).status, 200)
   assert.equal((await phone('/remote.js')).status, 200)
   const localStart = await home('/auth/login')
   const callback = (uri, code, cookie) => {
@@ -388,7 +438,7 @@ async function exerciseRemote(t, remote, startProxy) {
     const credential = device.response(options, { counter, client: { origin } })
     return phone(base + '/verify', { body: { challengeId, credential } })
   }
-  const registered = await sign('register', 0)
+  const registered = await sign('register', 0, androidCert ? appOrigin : remote)
   assert.equal(registered.status, 200)
   assert.equal((await sign('login', 1)).status, 403)
   const { code } = registered.data
@@ -398,9 +448,10 @@ async function exerciseRemote(t, remote, startProxy) {
   // Keep the HTTP Origin and Host correct. Only the signed client data is
   // from the wrong port, so this exercises the WebAuthn verifier itself.
   assert.equal((await sign('login', 1, otherPort)).status, 403)
+  if (!androidCert) assert.equal((await sign('login', 1, appOrigin)).status, 403)
   assert.equal(ha.refreshed.length, 0)
   async function signIn(counter) {
-    const res = await sign('login', counter)
+    const res = await sign('login', counter, androidCert && counter === 2 ? appOrigin : remote)
     assert.equal(res.status, 200)
     assert.match(res.headers['set-cookie'][0], /^__Host-remote-.*HttpOnly.*Secure/)
     const cookie = res.cookies[0]
@@ -458,15 +509,39 @@ async function exerciseRemote(t, remote, startProxy) {
   assert.equal((await post(denied, 'devices/control', command)).status, 401)
   assert.equal(ha.writes.length, 3, 'an HA rejection must not trigger a second service call')
   ha.refuse = false
-  const stream = await phone('/api/events', { ...first, stream: true })
+  const account = { name: '测试成员', password: 'sample-private-pass' }
+  assert.equal((await phone('/api/account', first)).data.canCreate, undefined)
+  assert.equal((await post(first, 'account', { action: 'create', ...account })).status, 403)
+  assert.equal((await home('/api/account', { cookie, body: { sessionStamp, action: 'create', ...account } })).status, 403)
+  await panel({ op: 'create', ...account })
+  const homeStamp = (await home(session, { cookie })).data.sessionStamp
+  const locked = await signIn(6)
+  assert.equal((await phone('/api/account', locked)).data.locked, true)
+  assert.equal((await post(locked, 'account', { action: 'create', ...account, name: '新成员' })).status, 403)
+  assert.equal((await phone('/api/chat/history', locked)).status, 423)
+  assert.equal((await post(locked, 'chat', { message: '你好' })).status, 423)
+  const unlocked = await post(locked, 'account', { action: 'login', ...account })
+  assert.equal(unlocked.status, 200)
+  assert.equal(unlocked.data.canCreate, undefined)
+  assert.match(unlocked.headers['set-cookie'][0], /^__Host-remote-.*HttpOnly.*Secure/)
+  const personal = { cookie: unlocked.cookies[0], stamp: unlocked.data.sessionStamp }
+  assert.deepEqual((await phone(session, locked)).data, noAuth)
+  assert.equal((await phone('/api/chat/history', personal)).data.turns.length, 2)
+  assert.equal((await post(personal, 'account', {
+    action: 'changePassword', oldPassword: account.password, password: 'another-test-password',
+  })).status, 403)
+  const stream = await phone('/api/events', { ...personal, stream: true })
   let events = ''
   stream.on('data', chunk => { events += chunk })
   const closed = once(stream, 'end')
-  assert.equal((await manage('unlink', { id: device.credentialId })).status, 200)
+  const unlink = await home(remoteApi + 'unlink', { cookie,
+    body: { sessionStamp: homeStamp, id: device.credentialId } })
+  assert.equal(unlink.status, 200)
   await closed
   assert.doesNotMatch(events, /daemon|skills|plugins/)
   assert.deepEqual(ha.revoked, ['grant-wrong-user', 'grant-separate'])
   assert.deepEqual((await phone(session, first)).data, noAuth)
-  assert.equal((await sign('login', 6)).status, 403)
+  assert.deepEqual((await phone(session, personal)).data, noAuth)
+  assert.equal((await sign('login', 7)).status, 403)
   assert.equal((await home(session, { cookie })).data.authenticated, true)
 }

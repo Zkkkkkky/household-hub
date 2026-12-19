@@ -56,11 +56,11 @@ https://{$HOUSEHOLD_GATEWAY_HOST}:19443 {
 
 	@asset {
 		method GET HEAD
-		path / /manifest.webmanifest /sw.js /icon-192.png /icon-512.png /offline.html /offline.css /device-view.js /app.js /capabilities.js /memory.js /memory.css /persona.js /persona.css /proactive.js /proactive.css /omni.js /vision.js /omni-picker.js /omni-audio.js /omni-capture.js /voice.js /voice-capture.js /chat-speech.js /robot-video.js /styles.css /remote.js /remote.css /vendor/hls.js /api/voice/preview
+		path / /.well-known/assetlinks.json /manifest.webmanifest /sw.js /icon-192.png /icon-512.png /offline.html /offline.css /device-view.js /app.js /account.js /capabilities.js /memory.js /memory.css /persona.js /persona.css /proactive.js /proactive.css /omni.js /vision.js /omni-picker.js /omni-audio.js /omni-capture.js /voice.js /voice-capture.js /chat-speech.js /robot-video.js /camera-ptz.js /styles.css /remote.js /remote.css /vendor/hls.js /api/voice/preview
 	}
 	@read {
 		method GET
-		path /api/session /api/chat/history /api/devices /api/events /api/actions/pending
+		path /api/session /api/account /api/chat/history /api/devices /api/events /api/actions/pending
 	}
 	@camera {
 		method GET
@@ -69,7 +69,7 @@ https://{$HOUSEHOLD_GATEWAY_HOST}:19443 {
 	@write {
 		method POST
 		header Origin https://{$HOUSEHOLD_GATEWAY_AUTHORITY}
-		path /api/chat /api/logout /api/devices/control /api/voice/access /api/voice/memory-access /api/voice/transcribe /api/voice/recognize /api/voice/synthesize /api/vision /api/actions/decision /api/remote/register/options /api/remote/register/verify /api/remote/login/options /api/remote/login/verify
+		path /api/chat /api/account /api/logout /api/devices/control /api/voice/access /api/voice/memory-access /api/voice/transcribe /api/voice/recognize /api/voice/synthesize /api/vision /api/actions/decision /api/remote/register/options /api/remote/register/verify /api/remote/login/options /api/remote/login/verify
 	}
 	@robot {
 		method POST

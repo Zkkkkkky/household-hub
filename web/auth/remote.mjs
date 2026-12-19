@@ -13,7 +13,7 @@ export async function verifyMember(session) {
   if (session.owner && session.owner !== owner) throw new HomeAssistantError('家庭成员已变更，请重新连接。', 401)
   session.owner = owner
   requireSession(session)
-  return identity
+  return session.appSession ? { ...identity, isAdmin: false } : identity
 }
 
 export function createRemoteAuth({ origin, keys, oauth, add, endSession }) {

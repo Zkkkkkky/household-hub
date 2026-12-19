@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/paper" android:fillViewport="true" android:scrollbars="none">
+    <LinearLayout android:id="@+id/form" android:orientation="vertical"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal" android:padding="24dp"
+        android:focusableInTouchMode="true">
+        <LinearLayout android:gravity="center_vertical" android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+            <ImageView android:layout_width="40dp" android:layout_height="40dp"
+                android:importantForAccessibility="no" android:src="@drawable/house" android:background="@drawable/primary"/>
+            <TextView android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                android:layout_marginStart="12dp" android:text="家庭管家" android:textSize="21sp"
+                android:textColor="@color/ink" android:textStyle="bold"/>
+            <Button android:id="@+id/cancel" style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:textColor="@color/green" android:text="返回看板" android:visibility="gone"/>
+        </LinearLayout>
+        <ImageView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:importantForAccessibility="no" android:adjustViewBounds="true" android:src="@drawable/garden"
+            android:layout_marginTop="12dp" android:layout_marginBottom="20dp"/>
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="选择连接方式" android:textColor="@color/ink" android:textSize="24sp" android:textStyle="bold"/>
+        <RadioGroup android:id="@+id/modes" android:orientation="horizontal" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_marginTop="16dp" android:background="@drawable/tabs"
+            android:padding="4dp">
+            <RadioButton android:id="@+id/lan" style="@style/Segment" android:text="在家 · 局域网"/>
+            <RadioButton android:id="@+id/remote" style="@style/Segment" android:text="外出 · 公网"/>
+        </RadioGroup>
+        <TextView android:id="@+id/label" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:labelFor="@id/address" android:layout_marginTop="22dp" android:textColor="@color/ink"
+            android:textSize="15sp" android:textStyle="bold"/>
+        <EditText android:id="@+id/address" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="9dp" android:background="@drawable/field" android:minHeight="56dp"
+            android:padding="14dp" android:textSize="16sp" android:textColor="@color/ink"
+            android:textColorHint="#687D75" android:inputType="textUri|textNoSuggestions"
+            android:maxLength="384" android:singleLine="true" android:saveEnabled="false"
+            android:imeOptions="actionGo|flagNoPersonalizedLearning" android:importantForAutofill="no"/>
+        <TextView android:id="@+id/help" style="@style/Caption" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:layout_marginTop="12dp"/>
+        <Button android:id="@+id/connect" style="@style/Primary" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="保存并连接" android:layout_marginTop="24dp"/>
+        <TextView style="@style/Caption" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:text="在电脑上打开「管家配置 → 基础设置 → 手机 App 连接」查看地址。两个入口分别登录。共用手机时，请先在「管家账号」锁定并切换账号。"/>
+        <Button android:id="@+id/forget" style="?android:attr/borderlessButtonStyle" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:layout_gravity="center_horizontal"
+            android:textColor="@color/muted" android:text="清除地址和登录状态" android:layout_marginTop="12dp"/>
+    </LinearLayout>
+</ScrollView>

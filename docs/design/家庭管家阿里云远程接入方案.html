@@ -1,0 +1,118 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>家庭管家 · 阿里云远程接入方案</title>
+<style>
+@page{size:A4;margin:0}
+*{box-sizing:border-box}
+:root{--navy:#122f45;--ink:#243f52;--line:#cbd9de;--mint:#e2f4ef;--teal:#066b61;--blue:#155ba3;--cold:#e9f2fd;--light:#f1f5f7;--accent:#9c4a16}
+body{margin:0;background:#e4ecee;color:var(--ink);font:15px/1.62 "Microsoft YaHei","Noto Sans SC",sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+section{position:relative;display:flex;flex-direction:column;width:210mm;height:296.8mm;padding:10.7mm 13mm 8.2mm;background:#fff;margin:0 auto 22px;break-after:page}
+section:last-child{break-after:auto}h1,h2,h3,p{margin:0}h1,h2,h3,b,strong{color:var(--navy)}
+header,footer,.between,.ribbon{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{border-bottom:1.5px solid var(--navy);padding-bottom:12px;color:#3e5d71;font-size:12.5px}
+header b{font-weight:700;font-size:15px;display:flex;align-items:center;gap:9px}
+header i{display:block;height:14px;width:1px;background:#adc3cb}header span{letter-spacing:.4px}
+footer{border-top:1px solid var(--line);margin-top:auto;color:#496274;padding-top:9px;font-size:12px}
+footer b{letter-spacing:1.2px}h1{font-size:29px;letter-spacing:.1px;line-height:1.32;margin:20px 0 9px}
+.lead{font-size:16px;color:#435d71;line-height:1.64}
+h2{font-size:18px;line-height:1.4;border-left:4px solid var(--teal);margin:21px 0 11px;padding-left:10px}
+h3{font-size:15.5px;margin-bottom:4px}
+code,.mono{font:14px/1.45 Consolas,"Microsoft YaHei",monospace;font-variant-numeric:tabular-nums}
+a{font-weight:500;color:#125787;text-decoration:underline;text-underline-offset:3px}
+.refs{font-size:12px;margin:13px 0 4px;color:#5c7382;line-height:1.65}
+.refs a{margin:0 6px}
+table{border-collapse:collapse;width:100%;table-layout:fixed}
+th,td{padding:9px 11px;text-align:left;vertical-align:top;line-height:1.55;font-size:14px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+th{background:#eaf0f3;font-weight:600;font-size:13px;color:#385367}
+td:first-child{font-weight:bold;color:var(--navy)}
+td code{font-size:13.2px;color:#214258}
+.frame{border:1px solid #c8d9e0;border-radius:12px;padding:15px 16px}
+.note,.alert,.key{margin-top:14px;border-left:3px solid var(--teal);padding:11px 14px;font-size:14px;line-height:1.65;background:#eef8f5}
+.alert{background:#fff5e9;border-color:#cc792d}.alert strong{color:#914412}.note strong{color:var(--teal)}
+.key{border:none;border-radius:10px;background:var(--navy);color:white;padding:15px 18px}.key strong{color:#85e5d1}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:13px}.duo .frame{font-size:14px;padding:12px 15px}
+.pale{background:var(--light);border-color:transparent}.sea{background:var(--mint);border-color:transparent}
+.muted,small{font-size:13px;line-height:1.6;color:#50697b}.muted{margin-top:10px}
+.flow{display:grid;grid-template-columns:1fr 95px 1.16fr 95px 1.2fr;align-items:center;text-align:center}
+.box{border-radius:9px;background:var(--light);padding:12px 5px;min-width:0}
+.box b{display:block;font-size:16px}.box small{display:block;font-size:13px;margin-top:3px}.box.cloud{background:var(--cold)}.cloud b{color:#165c9a}.home{background:var(--mint)}.home b{color:var(--teal)}
+.link{line-height:1.4;font-size:12.5px;position:relative;color:#35566c}
+.link i{display:block;height:1.5px;background:#4f7186;margin:8px 7px;position:relative}
+.link i:after,.link i:before{position:absolute;right:-1px;top:-3.5px;content:"";border-style:solid;border-width:4px 0 4px 7px;border-color:transparent transparent transparent #4f7186}
+.link i:before{left:-1px;right:auto;transform:rotate(180deg)}
+.subflow{border-top:1px solid var(--line);margin-top:14px;padding-top:12px;font-size:14px}
+.step{display:grid;grid-template-columns:31px 1fr;gap:11px;position:relative;padding:0 0 13px;font-size:14px}
+.step:last-child{padding-bottom:0}.step span{width:30px;height:30px;border-radius:50%;background:var(--teal);color:white;font:700 14px/30px Consolas,monospace;text-align:center}
+.step b{font-size:15px;margin-right:6px}.step div{padding-top:2px}.step:not(:last-child):after{content:"";position:absolute;top:34px;bottom:4px;left:14px;width:1px;background:#adccc7}
+.ribbon{background:var(--light);padding:13px 15px;border-radius:10px;gap:8px;text-align:center;font-size:14px;font-weight:600}
+.ribbon em{color:var(--teal);font:20px/1 Arial}.ribbon b{color:var(--teal)}
+.paths{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.route{display:grid;grid-template-columns:105px 264px 1fr;align-items:center;padding:12px;font-size:13.5px;gap:12px}
+.route+.route{border-top:1px solid var(--line)}
+.route strong{color:var(--r);font-size:14px}.route small{display:block;font-size:12px}.route .path{display:flex;align-items:center;gap:6px}
+.route .path b{font-size:13px;background:var(--bg);color:var(--r);border-radius:6px;padding:7px 10px;white-space:nowrap}
+.route .path i{flex:1;height:2px;position:relative;background:var(--r)}
+.route .path i:after{content:"";position:absolute;top:-3px;right:-2px;border-left:6px solid var(--r);border-top:4px solid transparent;border-bottom:4px solid transparent}
+.stat{font-size:25px;font-weight:bold;line-height:1.35;color:var(--teal);margin:1px 0 5px}
+.stat small{font-size:13px;font-weight:400;color:#416259;margin-left:6px}
+.metric{display:grid;grid-template-columns:109px 1fr 83px;gap:10px;align-items:center;margin:10px 0;font-size:14px}
+.metric div{background:#e7eef0;height:14px;border-radius:3px}
+.metric i{display:block;height:100%;border-radius:3px;background:var(--teal)}.metric b{text-align:right;font-variant-numeric:tabular-nums}
+.compact td,.compact th{padding:8px 10px}.mono{letter-spacing:.1px}
+.p1 td{padding-top:7px;padding-bottom:7px}.p4 .compact td,.p5 .compact td{padding-top:6px;padding-bottom:6px}
+.p5 h2{margin-top:17px}.p5 .lead{font-size:15.5px}.p5 .compact td{line-height:1.53}
+@media print{body{background:white}section{margin:0}}
+@media screen and (max-width:790px){body{padding:0}section{margin:0 0 16px;width:100%;height:auto;padding:24px 16px}h1{font-size:24px}header b{font-size:13px}header span{font-size:10px;max-width:41%;text-align:right}footer{margin-top:18px}.duo,.flow,.route{grid-template-columns:1fr}.link i{display:none}.link{padding:6px}.link:before{content:"↓　"}.link:after{content:"　↓"}.route{gap:7px}.ribbon{flex-wrap:wrap}th,td,.compact td,.compact th{padding:7px 5px;font-size:12px}td code{font-size:12px}.refs a{display:inline-block}.metric{grid-template-columns:100px 1fr 65px}.lead{font-size:15px}}
+</style></head><body><section class="p1"><header><b><svg width="27" height="25" viewBox="0 0 32 28" fill="none" aria-hidden="true"><path d="M3 13L16 3L29 13M7 11V24H25V11" stroke="#132f45" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 15Q16 11 20 15" stroke="#077769" stroke-width="2.6" stroke-linecap="round"/><circle cx="16" cy="18.7" r="2.1" fill="#077769"/></svg>家庭管家<i></i>阿里云远程接入</b><span>设计提案　/　2026.12.15</span></header><article><h1>一个公网网址，家中完成认证与控制</h1><p class="lead">外出时，家人用手机浏览器打开管家并验证通行密钥。家里的 Windows 主机主动连到阿里云，无需家宽公网 IP，也无需在手机上开启 Tailscale。</p>
+<h2>手机如何连回家</h2>
+<div class="frame"><div class="flow">
+<div class="box"><b>手机浏览器</b><small>家庭成员登录</small></div>
+<div class="link">HTTPS / WSS<i></i>TCP 443</div>
+<div class="box cloud"><b>阿里云 ECS</b><small>NGINX 四层转发</small></div>
+<div class="link">反向 SSH<i></i>家中主动连出</div>
+<div class="box home"><b>家中网关</b><small>TLS 解密 · 路由</small></div>
+</div><div class="subflow"><b>在家中处理请求　</b>Node.js 核验成员身份，Pi Agent 负责对话。管家用本人授权调用 Docker 内的 Home Assistant（HA）读取状态和控制设备。</div></div>
+<h2>参考 HomeHub 后，哪些地方需要调整</h2>
+<table class=""><colgroup><col style="width:20%"><col style="width:30%"><col style="width:50%"></colgroup><thead><tr><th>环节</th><th>参考方案</th><th>本项目建议</th></tr></thead><tbody><tr><td>公网入口</td><td>云端 NGINX 终止 TLS，家庭主机维持 SSH 隧道。</td><td>保留反向 SSH，改为透传加密流量。网页证书私钥留在家里，ECS 可见连接元数据。</td></tr><tr><td>家庭身份</td><td>网关管理账号，HA 管理页留在家中。</td><td>在家绑定 HA 成员，远程用通行密钥。公网只发布管家，不发布 HA 网页和通用 API。</td></tr><tr><td>设备与对话</td><td>Mac 上运行 DSH、Core 和 HA。</td><td>沿用 Windows、Node.js、Pi 和 HA。设备清单继续以 HA 为准，记忆与审计留在本机。</td></tr><tr><td>语音与直播</td><td>专用语音端，WebRTC 直连或云端中继。</td><td>语音沿用百炼实时通话。先跑通现有视频，再单独试验固定摄像头直连。</td></tr></tbody></table>
+<h2>保留独立的家庭 Wi-Fi 入口</h2>
+<div class="ribbon">家庭 Wi-Fi<em>→</em>现有 HTTPS 8766<em>→</em>管家本地会话<em>→</em><b>HA 回环 8123</b></div>
+<p class="muted">局域网授权仍走 HA 的 8124 入口。云主机或隧道故障时可改用本地网址。依赖厂商云或在线模型的功能仍需要互联网。</p>
+<div class="key"><strong>上线前提　</strong>当前代码依赖浏览器跳转到 HA。完成成员绑定和远程权限校验之前，保留现有私网入口，禁止直接把 8765 或 8123 映射到公网。</div><div class="refs">查阅依据　<a href="https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html">NGINX 四层转发</a> · <a href="https://man.openbsd.org/sshd_config#PermitListen">OpenSSH 转发约束</a> · <a href="https://contributors.home-assistant.io/core/internals/auth-api/">HA 授权与撤销</a></div></article><footer><span>方案总览　 /　 代码基线 ac65c4d</span><b>01　/　06</b></footer></section><section class="p2"><header><b><svg width="27" height="25" viewBox="0 0 32 28" fill="none" aria-hidden="true"><path d="M3 13L16 3L29 13M7 11V24H25V11" stroke="#132f45" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 15Q16 11 20 15" stroke="#077769" stroke-width="2.6" stroke-linecap="round"/><circle cx="16" cy="18.7" r="2.1" fill="#077769"/></svg>家庭管家<i></i>阿里云远程接入</b><span>设计提案　/　2026.12.15</span></header><article><h1>在家绑定一次，外出用通行密钥登录</h1><p class="lead">当前私网用 443 访问管家、8443 进入 HA。新方案让公网只有 hub.example.com 一个应用域名。家庭成员在可信环境中先授权，再把手机凭据绑定到本人。</p>
+<h2>首次绑定与日常使用</h2>
+<div class="frame"><div class="step"><span>01</span><div><b>在家授权</b>通过本机或受信 LAN 打开“启用远程访问”。单独走一次 HA OAuth + PKCE，读取 auth/current_user，核实与发起人一致。日常登录与远程委托分开。</div></div><div class="step"><span>02</span><div><b>手机注册</b>本地页生成一次性配对请求，建议 5 分钟过期。手机在公网 HTTPS 域名注册通行密钥。配对码只指向待确认记录，不携带 HA 令牌。</div></div><div class="step"><span>03</span><div><b>回到本地确认</b>两端显示相同校验码。本人核对账号和设备后，在原本地会话确认。未确认、超时或重复使用即作废，并撤销未完成的委托。</div></div><div class="step"><span>04</span><div><b>外出登录</b>手机用指纹、面容或设备 PIN 完成验证。服务端校验挑战、域名、来源、签名与用户验证标志，再核对 HA 身份。建议闲置 30 分钟失效，最长 8 小时。</div></div></div>
+<h2>凭据分别保管，退出与解绑分开处理</h2>
+<table class="compact"><colgroup><col style="width:23%"><col style="width:39%"><col style="width:38%"></colgroup><thead><tr><th>对象</th><th>保存位置与用途</th><th>失效处理</th></tr></thead><tbody><tr><td>通行密钥</td><td>手机凭据管理器持有私钥，家里保存公钥和成员绑定。</td><td>丢失手机时在家禁用相关凭据并清理会话，注意同步型通行密钥可能跨设备。</td></tr><tr><td>远程会话</td><td>家中进程内持有会话与委托引用。浏览器只收安全会话 Cookie。</td><td>退出关闭本次 SSE、语音、画面和排队任务。重启后重新验证通行密钥。</td></tr><tr><td>HA 成员委托</td><td>家中加密保存本人的刷新令牌和原始 client_id。Windows 用专用账户的 DPAPI。</td><td>解绑先禁用、停流和清理机器人，再撤销 HA 委托。失败重试。令牌失效需在家重绑。</td></tr></tbody></table>
+<div class="note"><strong>执行权限取交集　</strong>HA 本人权限、远程入口策略、设备能力和操作确认必须同时满足。每次设备写入前复核本人权限。身份无法核实时拒绝请求，不回退到访客、管理员或巡检令牌。</div>
+<p class="muted">按 HA 用户 ID 关联原有记忆，禁止按昵称匹配。通行密钥须在目标域名注册。HA 文档注明刷新令牌闲置 90 天会过期。已有合适的阿里云 IDaaS 付费版本时可选 OIDC，免费版不支持标准或自研应用接入。</p><div class="refs">查阅依据　<a href="https://www.w3.org/TR/webauthn-3/#rp-id">WebAuthn 域名与凭据</a> · <a href="https://contributors.home-assistant.io/core/internals/auth-api/">HA 授权与撤销</a> · <a href="https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata">Windows DPAPI</a> · <a href="https://help.aliyun.com/zh/idaas/eiam/product-overview/pricing">IDaaS 版本对比</a></div></article><footer><span>成员授权　 /　 代码基线 ac65c4d</span><b>02　/　06</b></footer></section><section class="p3"><header><b><svg width="27" height="25" viewBox="0 0 32 28" fill="none" aria-hidden="true"><path d="M3 13L16 3L29 13M7 11V24H25V11" stroke="#132f45" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 15Q16 11 20 15" stroke="#077769" stroke-width="2.6" stroke-linecap="round"/><circle cx="16" cy="18.7" r="2.1" fill="#077769"/></svg>家庭管家<i></i>阿里云远程接入</b><span>设计提案　/　2026.12.15</span></header><article><h1>先沿用现有视频，再验证直连收益</h1><p class="lead">首期只改变手机访问管家的路径。语音继续通过家中服务连接阿里云百炼，视频继续从 HA 获取。只有直连有实际收益时，才增加媒体服务与中继端口。</p>
+<h2>外出看画面时，数据走哪条路</h2>
+<div class="paths">
+<div class="route" style="--r:#155a9b;--bg:#eaf2fc"><div><strong>首期转发</strong><small>HTTPS</small></div><div class="path"><b>家中管家</b><i></i><b>ECS</b><i></i><b>手机</b></div><div>视频由管家转发，全程占用家庭上行和云端出网。</div></div>
+<div class="route" style="--r:#076b60;--bg:#e1f4ed"><div><strong>二期直连</strong><small>WebRTC</small></div><div class="path"><b>家中媒体服务</b><i></i><b>手机</b></div><div>信令走网页，STUN 协助发现地址。直连后视频绕过 ECS。</div></div>
+<div class="route" style="--r:#99511c;--bg:#fff1df"><div><strong>二期中继</strong><small>TURN</small></div><div class="path"><b>家中主机</b><i></i><b>ECS</b><i></i><b>手机</b></div><div>直连受限时中继，若仍不可用，回退到原有 HTTPS 播放。</div></div>
+</div>
+<h2>固定摄像头与科沃斯分开处理</h2>
+<table class="compact"><colgroup><col style="width:22%"><col style="width:38%"><col style="width:40%"></colgroup><thead><tr><th>来源</th><th>首期复用</th><th>后续验证</th></tr></thead><tbody><tr><td>ONVIF 摄像头</td><td>HLS 原画、MJPEG 兼容模式均走现有接口。外网默认手动播放。</td><td>只选一台试点。优先复用 H.264 子码流，确需转码时在家中处理 H.265。</td></tr><tr><td>科沃斯机器人</td><td>沿用 HA Live View 和手动 POST。保留空闲检查、互斥锁与最长 5 分钟限制。</td><td>厂商到 HA 的 WebRTC 与手机到家中的连接相互独立。保持现有手机 MJPEG，断线后确认停止。</td></tr><tr><td>画面问答</td><td>经当前成员授权后，按需提取 ONVIF 画面，在家中压缩。</td><td>仅主动看图或明确共享时发送所需画面至百炼。普通播放不触发模型。</td></tr></tbody></table>
+<h2>实时语音沿用千问 Omni</h2>
+<div class="ribbon">手机麦克风<em>→</em>公网 WSS<em>→</em>家中 Node.js<em>→</em><b>百炼 Realtime</b></div>
+<p class="muted">手机与家庭主机、家庭主机与百炼是两段独立连接。保留最终转写核对、插话、敏感操作确认与本人通话的一次性记忆授权。文字仍使用 Pi，听写可继续用本机 SenseVoice。</p>
+<div class="note"><strong>媒体授权　</strong>二期新增家中媒体服务。每次播放核验成员和摄像头，TURN 凭据建议 10 分钟有效。登出即关闭连接。首期不开放访客分享、对讲、机器人遥控或独立语音终端配对。</div><div class="refs">查阅依据　<a href="https://help.aliyun.com/zh/model-studio/realtime-api-overview">百炼 Realtime API</a> · <a href="https://webrtc.org/getting-started/turn-server">WebRTC 中继</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/API/RTCTransportStats/selectedCandidatePairId">ICE 候选对</a> · <a href="https://github.com/coturn/coturn/blob/master/examples/etc/turnserver.conf">coturn 配置</a></div></article><footer><span>语音与视频　 /　 代码基线 ac65c4d</span><b>03　/　06</b></footer></section><section class="p4"><header><b><svg width="27" height="25" viewBox="0 0 32 28" fill="none" aria-hidden="true"><path d="M3 13L16 3L29 13M7 11V24H25V11" stroke="#132f45" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 15Q16 11 20 15" stroke="#077769" stroke-width="2.6" stroke-linecap="round"/><circle cx="16" cy="18.7" r="2.1" fill="#077769"/></svg>家庭管家<i></i>阿里云远程接入</b><span>设计提案　/　2026.12.15</span></header><article><h1>一台 ECS 起步，按实测流量决定扩容</h1><p class="lead">建议先用一台 Linux ECS 做加密流量转发。看板、设备、记忆和视频处理留在家中。云端不存家庭数据库、录像、HA 凭据或模型密钥。</p>
+<h2>首期需要哪些阿里云资源</h2>
+<table class="compact"><colgroup><col style="width:23%"><col style="width:39%"><col style="width:38%"></colgroup><thead><tr><th>资源</th><th>起步建议</th><th>选择依据</th></tr></thead><tbody><tr><td>云服务器 ECS</td><td>2 核、2 GiB，固定公网 IPv4，普通 BGP 按量，出网峰值 10 Mbit/s。</td><td>工程估算，非性能承诺。峰值并不保证吞吐。先测家庭上行及同播一至两路的表现。</td></tr><tr><td>云解析 DNS</td><td>一个自有域名，hub 的 A 记录指向 ECS。网页证书由家中网关管理。</td><td>用 DNS-01 自动签发续期，限制 DNS 更新权限。二期再增加 turn 子域和对应证书。</td></tr><tr><td>安全组与云监控</td><td>限制入站，监测公网出流量、连接、CPU 和预算。只采集脱敏指标。</td><td>设置隧道断连、外部健康探测失败和证书到期告警。首期不单购负载均衡、CDN 或 OSS。</td></tr><tr><td>阿里云百炼</td><td>沿用已有实时语音与视觉接口，凭据保留在家庭主机。</td><td>按模型实际调用单独计费。ECS 转发不会替代模型服务。</td></tr></tbody></table>
+<div class="alert"><strong>先核对地域与备案　</strong>中国内地节点按阿里云要求完成 ICP 备案或接入，并核对实例资格。中国香港节点无需该项阿里云备案，需先比较家庭宽带和手机运营商的晚高峰延迟与丢包。</div>
+<h2>以单路 2 Mbit/s、每天观看 1 小时为例</h2>
+<div class="frame">
+<div class="between"><b>30 天的视频净出站量</b><small>示例，十进制 GB</small></div>
+<div class="metric"><span>全程云转发</span><div><i style="width:100%;background:#1e6398"></i></div><b>27 GB</b></div>
+<div class="metric"><span>七成时长直连</span><div><i style="width:30%"></i></div><b>8.1 GB</b></div>
+<p class="muted">2 × 3,600 × 30 ÷ 8 ÷ 1,000 = 27 GB。第二行假设其余 30% 走 TURN 或 HTTPS 回退，码率相同。实际还需计语音、反向隧道、重传、协议开销与多人并发。</p>
+</div>
+<div class="key"><strong>约 5.60 元仅为示例中的视频增量。</strong> 若适用中国内地普通 BGP 的 CDT 计费，账号当月尚有完整 20 GB 免费额度，首档为 0.80 元/GB，则约为（27 − 20）× 0.80。总预算还要加实例、磁盘、域名及模型费用，以实际账单为准。</div><div class="refs">查阅依据　<a href="https://help.aliyun.com/zh/ecs/public-bandwidth/">ECS 带宽计费</a> · <a href="https://help.aliyun.com/zh/cdt/internet-data-transfers/">CDT 流量阶梯</a> · <a href="https://help.aliyun.com/zh/icp-filing/basic-icp-service/user-guide/icp-filing-server-access-information-check">阿里云备案条件</a> · <a href="https://help.aliyun.com/zh/cms/cloudmonitor-1-0/user-guide/view-a-network-monitoring-dashboard">云监控大盘</a> · <a href="https://help.aliyun.com/zh/dns/pubz-add-parsing-record/">云解析 DNS</a></div></article><footer><span>阿里云资源与预算　 /　 代码基线 ac65c4d</span><b>04　/　06</b></footer></section><section class="p5"><header><b><svg width="27" height="25" viewBox="0 0 32 28" fill="none" aria-hidden="true"><path d="M3 13L16 3L29 13M7 11V24H25V11" stroke="#132f45" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 15Q16 11 20 15" stroke="#077769" stroke-width="2.6" stroke-linecap="round"/><circle cx="16" cy="18.7" r="2.1" fill="#077769"/></svg>家庭管家<i></i>阿里云远程接入</b><span>设计提案　/　2026.12.15</span></header><article><h1>让公网入口与家庭业务独立启停</h1><p class="lead">新增受限远程入口，保留本机和家庭 Wi-Fi 入口。隧道只负责转发，家中网关负责解密和限流。管家继续判断成员权限和设备能力。</p>
+<h2>建议端口与访问范围</h2>
+<table class="compact"><colgroup><col style="width:26%"><col style="width:29%"><col style="width:45%"></colgroup><thead><tr><th>监听位置</th><th>协议与端口示例</th><th>允许的来源与去向</th></tr></thead><tbody><tr><td>ECS 公网</td><td>TCP 443<br>SSH 控制通道单独限制</td><td>443 转到回环 18443。仅允许家中连接器用专用密钥连 SSH，关闭交互终端。</td></tr><tr><td>ECS 本机回环</td><td>127.0.0.1:18443</td><td>锁定反向监听地址和端口。校验主机密钥，保持连接并在中断时退避重连。</td></tr><tr><td>Windows 本机回环</td><td>19443 → 18765</td><td>Caddy 在 19443 终止 TLS，转到 Node 专用入口 18765。清除外来转发头。</td></tr><tr><td>原有本机与家庭网</td><td>8765 / 8123<br>8766 / 8124</td><td>不向公网提供 HA 反代、通用转发、摄像头原始地址或本地 CA 下载。</td></tr><tr><td>二期 ECS 媒体</td><td>3478 UDP/TCP<br>5349 TLS · UDP 中继段</td><td>首期关闭。二期启动 coturn，限定 UDP 中继段，核对公网映射、安全组和防火墙。</td></tr></tbody></table>
+<h2>代码拆分与兼容策略</h2>
+<table class="compact"><colgroup><col style="width:32%"><col style="width:68%"></colgroup><thead><tr><th>拟新增位置</th><th>迁移内容</th></tr></thead><tbody><tr><td><code>gateway/</code></td><td>云端 stream 模板、家中 Caddy 与隧道进程。独立检查和重启，按白名单放行管家路由。</td></tr><tr><td><code>web/network/</code></td><td>从 server.mjs 和 lan-access.mjs 提取站点、HTTP / WS 来源校验、长连接登记和 HA 客户端。保留原健康接口。</td></tr><tr><td><code>web/auth/</code></td><td>拆分本地 HA 登录、远程通行密钥、委托保管与会话撤销。刷新必须使用最初授权时的 client_id。</td></tr><tr><td><code>web/remote-policy.mjs</code></td><td>统一约束页面接口、工具和审批。历史按成员保留，运行中的 Agent 和插话按会话及权限域隔离。</td></tr></tbody></table>
+<div class="note"><strong>不能按回环地址授信。</strong> 网关与应用使用专用监听和内部凭据。分别核对 Host、Origin 与站点，SSH 隧道请求不能获得本机管理权限。</div><div class="refs">查阅依据　<a href="https://help.aliyun.com/zh/ecs/user-guide/security-group-rules/">安全组规则</a> · <a href="https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html">NGINX 四层转发</a> · <a href="https://man.openbsd.org/sshd_config#PermitListen">OpenSSH 转发约束</a> · <a href="https://caddyserver.com/docs/automatic-https#dns-challenge">DNS 证书验证</a> · <a href="https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming">Caddy 流式代理</a></div></article><footer><span>网络与代码改造　 /　 代码基线 ac65c4d</span><b>05　/　06</b></footer></section><section class="p6"><header><b><svg width="27" height="25" viewBox="0 0 32 28" fill="none" aria-hidden="true"><path d="M3 13L16 3L29 13M7 11V24H25V11" stroke="#132f45" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 15Q16 11 20 15" stroke="#077769" stroke-width="2.6" stroke-linecap="round"/><circle cx="16" cy="18.7" r="2.1" fill="#077769"/></svg>家庭管家<i></i>阿里云远程接入</b><span>设计提案　/　2026.12.15</span></header><article><h1>先验证权限，再把流量切到阿里云</h1><p class="lead">先在隔离环境里验证新入口。第一位家庭成员完成移动网络验收后再邀请其他人。旧私网先保留，等远程登录、设备回读和断线清理都稳定后再决定是否停用。</p>
+<h2>实施顺序与上线条件</h2>
+<div class="frame"><div class="step"><span>01</span><div><b>本机改造</b>把本地登录与远程委托分开，完成配对、解绑、身份复核、退出清理。匿名请求只能进入登录或受限配对流程。跨成员、跨入口复用凭据必须失败。</div></div><div class="step"><span>02</span><div><b>云端试点</b>完成域名与地域前置检查。先连接模拟服务，再接入受限的管家入口。手机关闭 Wi-Fi 和 Tailscale，用蜂窝网络测试登录、设备只读、文字对话和提醒。</div></div><div class="step"><span>03</span><div><b>放开有限操作</b>只在获准的测试设备执行一次操作并回读。敏感或批量命令保留人工确认。禁止远程插件管理、代码与日志读取、场景脚本和跨成员代批。</div></div><div class="step"><span>04</span><div><b>实测通话和视频</b>先测语音，再开固定摄像头，最后验证机器人启停。记录两种手机网络、晚高峰和双人并发时的首帧、卡顿、掉线和出站量。</div></div></div>
+<h2>容易漏掉的验收项</h2>
+<table class="compact"><colgroup><col style="width:22%"><col style="width:78%"></colgroup><thead><tr><th>项目</th><th>通过条件</th></tr></thead><tbody><tr><td>消息、通话</td><td>SSE 25 秒心跳与 NDJSON 按块到达。语音 WebSocket 保留 Origin、Cookie 和一次性子协议。验证插话、30 分钟通话上限和跨标签退出。</td></tr><tr><td>视频、设备</td><td>HLS 分片和查询参数完整，MJPEG 不整包缓冲。机器人可等 80 秒启动，前端 90 秒首帧、最长 5 分钟。断开后停流，代理不重放写操作。</td></tr><tr><td>直连试点</td><td>二期分别测试正常 ICE、强制中继、HTTPS 回退。用选中的候选对统计路径，任一端为 relay 即计为中继。播放、撤销和资源释放均须实测。</td></tr><tr><td>故障回退</td><td>切断新隧道后公网拒绝访问，Wi-Fi 仍可登录。禁用远程站点、撤销试点委托并回到旧私网。不要临时公开 HA 或降级为明文。</td></tr></tbody></table>
+<div class="key"><strong>本次已验证的范围　</strong>现有项目中，10 个 Node.js 测试文件的 100 项测试、28 项 HA 组件测试及 3 项证书测试均通过。它们仅为迁移前基线，尚未部署 ECS、通行密钥、SSH 隧道或 TURN，未测试跨网实播。</div>
+<p class="muted">参考用户提供的《HomeHub 家庭网络方案》脱敏分享版第 1 至 3 页。主要代码依据见 web/server.mjs、web/home-assistant.mjs、web/robot-video.mjs 和 web/aliyun-voice.mjs。</p><div class="refs">查阅依据　<a href="https://contributors.home-assistant.io/core/internals/auth-api/">HA 授权与撤销</a> · <a href="https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming">Caddy 流式代理</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/API/RTCTransportStats/selectedCandidatePairId">ICE 候选对</a> · <a href="https://help.aliyun.com/zh/cms/cloudmonitor-1-0/user-guide/view-a-network-monitoring-dashboard">云监控大盘</a></div></article><footer><span>上线与回退　 /　 代码基线 ac65c4d</span><b>06　/　06</b></footer></section></body></html>

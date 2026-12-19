@@ -1,3 +1,4 @@
+import { testAccountPanel } from './account-test-helpers.mjs'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
@@ -55,12 +56,14 @@ async function dashboardRequests(t, module = './server.mjs') {
         }
     }
 
-    return (url, { cookie, body, accept } = {}) => {
+    return (url, { cookie, body, accept, stamp } = {}) => {
         const request = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : [])
         request.url = url
+        request.socket = { remoteAddress: '127.0.0.1' }
         request.method = body ? 'POST' : 'GET'
         request.headers = { host: new URL(dashboard).host, origin: dashboard }
         if (cookie) request.headers.cookie = cookie
+        if (stamp) request.headers['x-dashboard-session'] = stamp
         if (body) request.headers['content-type'] = 'application/json'
         if (accept) request.headers.accept = accept
 
@@ -330,17 +333,124 @@ async function memoryDashboard(t, module) {
         const callback = await send('/auth/callback?state=' + state + '&code=' + account,
             { cookie: start.headers.getSetCookie()[0].split(';')[0] }).complete
         assert.equal(callback.headers.get('location'), '/#memory')
-        const cookie = callback.headers.getSetCookie().find(item => item.startsWith('household_session=')).split(';')[0]
-        const { sessionStamp } = JSON.parse((await send('/api/session', { cookie }).complete).text)
+        let cookie = callback.headers.getSetCookie().find(item => item.startsWith('household_session=')).split(';')[0]
+        let { sessionStamp } = JSON.parse((await send('/api/session', { cookie }).complete).text)
         return async (path = '/api/memories', body, status = 200) => {
             if (body && path !== '/api/devices/control') body = { sessionStamp, ...body }
-            const result = await send(path, { cookie, body }).complete
+            const result = await send(path, { cookie, body, stamp: path === '/api/session' ? undefined : sessionStamp }).complete
             assert.equal(result.status, status, path + ' ' + result.text)
-            return JSON.parse(result.text)
+            const data = JSON.parse(result.text)
+            if (status === 200 && path === '/api/session') sessionStamp = data.sessionStamp
+            if (status === 200 && path === '/api/account' && body && body.action !== 'preferences') {
+                const old = cookie
+                cookie = result.headers.getSetCookie().find(item => item.startsWith('household_session=')).split(';')[0]
+                assert.notEqual(cookie, old)
+                assert.notEqual(data.sessionStamp, sessionStamp)
+                assert.equal((await send('/api/chat/history', { cookie: old }).complete).status, 401)
+                sessionStamp = data.sessionStamp
+            }
+            return data
         }
     }
     return { send, login, completions, ha }
 }
+
+test('two assistant logins on a shared HA identity isolate archives, preferences, learning and live sessions', async t => {
+    const panel = testAccountPanel(t)
+    const { login, send, completions, ha } = await memoryDashboard(t, './server.mjs?assistant-logins')
+    const api = '/api/account'
+    const history = '/api/chat/history'
+    const one = { name: '小禾', password: 'demo-key-one' }
+    const two = { name: '小满', password: 'demo-key-two' }
+    assert.equal((await send(api).complete).status, 401)
+    const home = await login('alpha')
+    const tablet = await login('alpha')
+    assert.equal((await tablet(api)).protected, false)
+    assert.equal((await home(api)).canCreate, undefined)
+    await home('/api/chat', { message: '我喜欢喝45度的水' })
+    await home('/api/memories', { action: 'settings', voiceMemory: true, habitLearning: false })
+    await home('/api/proactive', { action: 'settings', frequency: 'off' })
+    const prefs = { voice: 'Sunny', autoSpeak: true, thinking: true }
+    await home(api, { action: 'preferences', preferences: prefs })
+    await home(api, { action: 'create', ...one }, 403)
+    await panel({ op: 'create', ...one })
+    await home('/api/session')
+    const profile = await home(api, { action: 'login', ...one })
+    assert.equal(profile.name, one.name)
+    assert.deepEqual(profile.preferences, prefs)
+    assert.doesNotMatch(JSON.stringify(profile), /password|demo-key|member:|verifier|salt/)
+    assert.equal((await home(history)).turns.length, 2)
+    await tablet(history, undefined, 401) // stale tab, even on the same HA login
+    await tablet('/api/session')
+    assert.equal((await tablet(api)).locked, true)
+    await tablet(history, undefined, 423)
+    await tablet('/api/memories', undefined, 423)
+    await tablet('/api/proactive', undefined, 423)
+    await tablet('/api/chat', { message: '上一句是什么' }, 423)
+    await tablet(api, { action: 'login', name: one.name, password: two.password }, 403)
+    await panel({ op: 'create', ...two })
+    const second = await tablet(api, { action: 'login', ...two })
+    assert.deepEqual(second.preferences, { voice: '', autoSpeak: false, thinking: false })
+    assert.deepEqual((await tablet(history + '?owner=' + memberKey('alpha'))).turns, [])
+    assert.equal((await tablet()).voiceMemory, false)
+    assert.equal((await tablet()).habitLearning, true)
+    assert.equal((await tablet('/api/proactive')).frequency, 'normal')
+    await tablet('/api/chat', { message: '我平时喜欢喝55度的水。' })
+    assert.doesNotMatch(JSON.stringify(completions.at(-1)), /45度/)
+    assert.doesNotMatch(JSON.stringify(await tablet()), /45度/)
+    assert.doesNotMatch(JSON.stringify(await home()), /55度/)
+    assert.equal((await home(history)).voiceMemory, true)
+    await home('/api/chat', { message: '我喜欢喝几度的水？' })
+    assert.match(JSON.stringify(completions.at(-1)), /45度/)
+    assert.doesNotMatch(JSON.stringify(completions.at(-1)), /55度/)
+    const phone = await login('alpha')
+    assert.equal((await phone(api)).locked, true)
+    await phone(api, { action: 'login', ...one })
+    assert.deepEqual((await phone(api)).preferences, prefs)
+    assert.deepEqual((await phone(history)).turns, (await home(history)).turns)
+    assert.equal((await phone('/api/proactive')).frequency, 'off')
+    await phone(api, { action: 'preferences', preferences: { voice: '' }, owner: 'member:other' }, 400)
+    await phone(api, { action: 'changePassword', oldPassword: one.password, password: 'new-demo-key' })
+    await home('/api/session')
+    assert.equal((await home(api)).locked, true)
+    assert.equal((await tablet(api)).name, two.name)
+    await home(api, { action: 'login', ...one }, 403)
+    await phone(api, { action: 'lock' })
+    await phone(history, undefined, 423)
+    await phone(api, { action: 'login', ...two })
+    assert.match(JSON.stringify((await phone(history)).turns), /55度/)
+    assert.doesNotMatch(JSON.stringify((await phone(history)).turns), /45度/)
+    const otherFamily = await login('beta')
+    await otherFamily(api, { action: 'login', ...two }, 403)
+    assert.equal((await otherFamily(api)).protected, false)
+    ha.unavailable = true
+    const offline = await phone(api)
+    assert.equal(offline.available, false)
+    assert.equal(offline.canCreate, undefined)
+    assert.equal(offline.protected, true)
+    assert.equal(offline.name, '')
+    await phone(api, { action: 'login', ...one }, 503)
+    assert.equal((await phone(history)).memberAvailable, false)
+    assert.equal((await phone(api, { action: 'lock' })).locked, true)
+    ha.unavailable = false
+    await phone(history, undefined, 423)
+    assert.equal((await tablet(api)).name, two.name)
+    const { owner, version } = (await panel()).accounts.find(row => row.name === two.name)
+    const password = 'new-account-password'
+    await panel({ op: 'reset', owner, version, password })
+    await tablet(history, undefined, 401)
+    await tablet('/api/session')
+    assert.equal((await tablet(api)).locked, true)
+    await tablet(api, { action: 'login', ...two }, 403)
+    await tablet(api, { action: 'login', ...two, password })
+    assert.match(JSON.stringify(await tablet(history)), /55度/)
+    await panel({ op: 'delete', owner, version: version + 1 })
+    await tablet('/api/session')
+    await tablet(history, undefined, 423)
+    await tablet(api, { action: 'login', ...two, password }, 403)
+    await home(api, { action: 'login', ...one, password: 'new-demo-key' })
+    assert.match(JSON.stringify(await home(history)), /45度/)
+})
 
 test('V3 accepts one operation per member and ID, and exposes only bounded admin metrics', async t => {
     const { login, ha, send } = await memoryDashboard(t, './server.mjs?device-receipts')

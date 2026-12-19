@@ -136,7 +136,7 @@
         <Border Background="White" BorderBrush="#E1E8E6" BorderThickness="0,0,1,0">
             <Grid x:Name="Rail" Margin="13,22,13,20">
                 <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="8,0,0,29">
+                    <StackPanel x:Name="Brand" Orientation="Horizontal" Margin="8,0,0,29">
                         <Rectangle RadiusX="11" RadiusY="11" Width="36" Height="36">
                             <Rectangle.Fill><ImageBrush x:Name="Logo"/></Rectangle.Fill>
                         </Rectangle>
@@ -154,6 +154,18 @@
                             <TextBlock Style="{StaticResource Caption}" Text="未保存" Foreground="#935417"/>
                         </Border>
                     </StackPanel>
+                    <Button x:Name="NavAccounts" Style="{StaticResource Nav}" AutomationProperties.Name="账号中心">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource NavIcon}" Data="M3.5,17.5 V16 A5,5 0 0 1 8.5,11 H11.5 A5,5 0 0 1 16.5,16 V17.5 M6.5,5.5 A3.5,3.5 0 1 0 13.5,5.5 A3.5,3.5 0 1 0 6.5,5.5"/>
+                            <TextBlock Text="账号中心"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="NavDevices" Style="{StaticResource Nav}" AutomationProperties.Name="设备名称">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Style="{StaticResource NavIcon}" Data="M2,3 Q2,2 3,2 H9 L18,11 L11,18 L2,9 Z M5,6 A1,1 0 1 0 7,6 A1,1 0 1 0 5,6"/>
+                            <TextBlock Text="设备名称"/>
+                        </StackPanel>
+                    </Button>
                     <Button x:Name="NavModel" Style="{StaticResource Nav}" AutomationProperties.Name="对话模型">
                         <StackPanel Orientation="Horizontal">
                             <Path Style="{StaticResource NavIcon}" Data="M5,2.5 H15 Q18,2.5 18,5.5 V12 Q18,15 15,15 H9 L4,18 V15 Q2,15 2,12 V5.5 Q2,2.5 5,2.5 Z M6,7 H14 M6,10.5 H11"/>
@@ -173,7 +185,7 @@
                         </StackPanel>
                     </Button>
                 </StackPanel>
-                <StackPanel VerticalAlignment="Bottom" Margin="9,0">
+                <StackPanel x:Name="RailFooter" VerticalAlignment="Bottom" Margin="9,0">
                     <Border Height="1" Background="#E5EBEA" Margin="0,0,0,17"/>
                     <Border x:Name="Pill" CornerRadius="14" Padding="10,4" Background="#EDF2F1" HorizontalAlignment="Left">
                         <StackPanel Orientation="Horizontal">
@@ -318,13 +330,6 @@
                         </Border>
                         <Border x:Name="ModelCard" Style="{StaticResource Card}" Padding="19,0" Height="78" Margin="0,15,0,0">
                             <DockPanel>
-                                <Button x:Name="Configure" DockPanel.Dock="Right" Height="34" Foreground="#146D5B" FontSize="13"
-                                        Margin="12,0,0,0" Padding="12,0" AutomationProperties.Name="管家配置">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="管家配置"/>
-                                        <Path Style="{StaticResource Glyph}" Width="8" Height="12" Margin="9,0,0,0" Data="M1,1 L6,6 L1,11"/>
-                                    </StackPanel>
-                                </Button>
                                 <Border Style="{StaticResource Tile}" Background="#F0EDFF">
                                     <Path Style="{StaticResource Glyph}" Width="22" Height="22" Stroke="#7658BD"
                                           Data="M9,3 C10,10 11,11 17,12 C11,13 10,14 9,20 C8,14 7,13 1,12 C7,11 8,10 9,3 Z M17,1 V7 M14,4 H20"/>

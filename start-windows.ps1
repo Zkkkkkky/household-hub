@@ -61,7 +61,6 @@ function Start-HouseholdAssistant {
         $proxyOptions = @('--env', 'HOUSEHOLD_ECOVACS_PROXY=')
         if ($env:HOUSEHOLD_ECOVACS_PROXY) { $proxyOptions = @('--env', 'HOUSEHOLD_ECOVACS_PROXY') }
         if ($env:HOUSEHOLD_XIAOMI_PROXY) { $proxyOptions += @('--env', 'HOUSEHOLD_XIAOMI_PROXY') }
-        if ($env:HOUSEHOLD_PHILIPS_WATER_PROXY) { $proxyOptions += @('--env', 'HOUSEHOLD_PHILIPS_WATER_PROXY') }
         & $docker --context $dockerContext run --detach --name $container `
             --label "$label=$projectRoot" --publish '127.0.0.1:8123:8123' `
             --volume "${config}:/config" @proxyOptions 'ghcr.io/home-assistant/home-assistant:2026.12.1' | Out-Null

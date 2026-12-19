@@ -67,6 +67,29 @@ class PresetTests(unittest.IsolatedAsyncioTestCase):
             {"SetTemp": 155, "SetOutlet": 160}, version=3, timestamp=165,
         )
 
+    async def test_pending_presets_keep_cloud_targets_separate_from_device_reports(self):
+        client = shadow.PhilipsWaterShadow.__new__(shadow.PhilipsWaterShadow)
+        target = {"SetTemp": 12, "SetOutlet": 11, "CommandType": "app", "EnduserId": "private"}
+        response = {
+            "state": {"reported": {"SetTemp": 14, "SetOutlet": 12}, "desired": target, "delta": target},
+            "metadata": {
+                "reported": {"SetTemp": {"timestamp": 100}, "SetOutlet": {"timestamp": 110}},
+                "desired": {"SetTemp": {"timestamp": 105}, "SetOutlet": {"timestamp": 105}},
+            },
+        }
+        client._request = AsyncMock(return_value=response)
+        state = await client.async_read()
+        self.assertEqual(state.reported["SetTemp"], 14)
+        self.assertEqual(state.timestamps["SetTemp"], 100)
+        self.assertEqual(state.pending_presets, {"SetTemp": 12})
+        for delta in ({}, {"SetTemp": 13}, {"SetTemp": True}):
+            response["state"]["delta"] = delta
+            self.assertEqual((await client.async_read()).pending_presets, {})
+        response["state"]["delta"] = target
+        response["state"]["reported"]["SetTemp"] = "12"
+        self.assertEqual((await client.async_read()).pending_presets, {})
+        self.assertTrue(all(call.args == ("get",) for call in client._request.await_args_list))
+
     def test_model_choices_are_sorted_unambiguous_and_scoped(self):
         readings = reported._readings(self.before, self.options)
         temp = _sensor(readings, "preset_temperature")

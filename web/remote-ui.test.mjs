@@ -173,6 +173,8 @@ test('unsupported and insecure contexts fail before requesting a challenge', asy
     const post = () => assert.fail('must not request options')
     await assert.rejects(passkeyRequest({ ...ui.page, isSecureContext: false }, post), /HTTPS/)
     await assert.rejects(passkeyRequest({ ...ui.page, PublicKeyCredential: null }, post), /HTTPS/)
+    ui.page.navigator.userAgent = 'Mobile HouseholdAndroid/1'
+    await assert.rejects(passkeyRequest({ ...ui.page, PublicKeyCredential: null }, post), /Android System WebView/)
 })
 
 test('older browsers convert base64url challenge, user, exclusions, transports and signed response correctly', async () => {

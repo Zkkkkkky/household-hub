@@ -44,14 +44,17 @@ function validateSnapshot(data, origin) {
 
 // The public WebAuthn responses must never be used to select an HA account.
 // Every binding starts with a separate grant from an authenticated LAN session.
-export async function createPasskeys({ origin, revoke, disconnect, vault = createVault(), now = Date.now }) {
+export async function createPasskeys({ origin, android, revoke, disconnect, vault = createVault(), now = Date.now }) {
   const url = new URL(origin)
   const rpID = url.hostname
   if (url.protocol !== 'https:' || url.origin !== origin || isIP(rpID) || rpID.startsWith('[') ||
       typeof revoke !== 'function' || typeof disconnect !== 'function') {
     throw new Error('需要 HTTPS 域名、委托撤销与会话清理回调。')
   }
-  const expected = { expectedOrigin: origin, expectedRPID: rpID, requireUserVerification: true }
+  // Only the remote listener supplies an Android association. The HTTPS RP,
+  // vault binding and HTTP Origin checks stay tied to the original web site.
+  const expectedOrigin = android ? [origin, android.origin] : origin
+  const expected = { expectedOrigin, expectedRPID: rpID, requireUserVerification: true }
   const pairs = new Map()
   const logins = new Map()
   const retiring = new Map()

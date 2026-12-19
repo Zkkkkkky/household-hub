@@ -37,7 +37,9 @@ export function reviewControl(snapshot, input, scheduled = false) {
         fail('这项操作不支持通过建议发起。', 403)
     }
     const target = [request.room, request.deviceName].filter(Boolean).join(' · ')
-    if (!target || isSensitiveMemory(target) || sensitiveSwitchPattern.test([target, entity.name, entity.id].join(' '))) {
+    const original = snapshot.devices.find(device => device.id === request.deviceId)?.originalName
+    if (!target || isSensitiveMemory(target) || (original && isSensitiveMemory(original)) ||
+        sensitiveSwitchPattern.test([target, original, entity.name, entity.id].join(' '))) {
         fail('请在设备页核对这台设备。', 403)
     }
     const value = input.params[control.field]
@@ -86,25 +88,25 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
     const prune = db.prepare('DELETE FROM proactive_feedback WHERE changed_at < ?')
     const scheduled = db.prepare("SELECT id FROM scheduled_tasks WHERE task_type='action_confirm' AND enabled=1")
 
-    function activeCommands(session, store) {
+    function activeCommands(scope, store) {
         const keys = new Set()
         for (const row of scheduled.all()) {
             try {
                 const task = store.getSchedule(row.id)
                 // A retired rule or another member's private confirmation
                 // must not hide the original member's opportunity to rebind.
-                if (store.commands.scheduleState([session.owner, session.site?.origin], task) !== 'own') continue
+                if (store.commands.scheduleState(scope, task) !== 'own') continue
                 for (const item of task.payload.actions) keys.add(commandKey(item))
             } catch { /* An incomplete legacy task does not represent an active command. */ }
         }
         return keys
     }
 
-    function candidates({ session, store, memory, snapshot }, date) {
+    function candidates({ session, store, memory, snapshot, owner = session.owner, commandScope }, date) {
         if (!snapshot) return []
         const memories = memory.forSuggestions()
         const sources = new Map(memories.map(row => [row.id, row]))
-        const existing = activeCommands(session, store)
+        const existing = activeCommands(commandScope ?? [session.owner, session.site?.origin], store)
         const proposals = suggest({
             snapshot, memories, now: date,
             audits: store.listActionAudit(100), events: store.listPatrolEvents({ limit: 100 }),
@@ -123,11 +125,11 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
                 if (schedule && existing.has(commandKey(review.request))) continue
             }
             const subject = digest([kind, key, memoryId])
-            const prior = read.get(session.owner, subject)
+            const prior = read.get(owner, subject)
             if (prior?.hidden_until > date.getTime()) continue
-            // The opaque ID is tied to one login and exact memory/command. The
+            // Even a shared suggestion belongs to one account and login. The
             // client never selects an entity, service or setpoint in its POST.
-            const id = digest([session.sessionStamp, subject, source?.updatedAt, source?.value,
+            const id = digest([session.sessionStamp, owner, subject, source?.updatedAt, source?.value,
                 control, review?.label, schedule])
             if (!results.has(id)) results.set(id, {
                 id, kind, subject, memoryId, prior, control, review,
@@ -143,11 +145,11 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
     }
 
     function list(context) {
-        const { session, snapshot, store } = context
+        const { session, snapshot, store, owner = session.owner } = context
         const date = now()
         const time = date.getTime()
         const localHour = new Date(time + offset).getUTCHours()
-        const { frequency = 'normal', last_sent = 0 } = prefs.get(session.owner) || {}
+        const { frequency = 'normal', last_sent = 0 } = prefs.get(owner) || {}
         const entries = frequency === 'off' ? [] : candidates(context, date).slice(0, 10)
         const spacing = frequency === 'less' ? 3 : 1
         if (localHour >= 8 && localHour < 22 && time - last_sent >= spacing * hour) {
@@ -157,8 +159,8 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
             })
             if (selected) {
                 prune.run(time - 90 * day)
-                write(session.owner, selected, time, { notify: true })
-                sent.run(session.owner, time)
+                write(owner, selected, time, { notify: true })
+                sent.run(owner, time)
                 selected.card.notify = true
             }
         }
@@ -170,19 +172,25 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
     }
 
     async function respond(context, input) {
-        const { session, scheduler, getSnapshot, apply } = context
+        const { session, scheduler, getSnapshot, apply, owner = session.owner } = context
+        const { sessionStamp } = session
+        if (input.sessionStamp !== undefined && input.sessionStamp !== sessionStamp) stale()
         const { action, id } = input
         const fields = action === 'settings' ? ['frequency'] : action === 'schedule' ? ['id', 'days', 'time'] : ['id']
         if (Object.keys(input).some(k => !['sessionStamp', 'action', ...fields].includes(k))) fail('建议请求包含无效参数。')
-        const done = message => ({ ok: true, message, sessionStamp: session.sessionStamp })
+        const current = () => sessionStamp === session.sessionStamp && owner === (context.owner ?? session.owner)
+        const done = message => {
+            if (!current()) stale()
+            return { ok: true, message, sessionStamp }
+        }
         if (action === 'settings') {
             if (!frequencies.has(input.frequency)) fail('无效的提醒频率。')
-            setFrequency.run(session.owner, input.frequency)
+            setFrequency.run(owner, input.frequency)
             session.suggestions?.clear()
             return done('已更新个人建议设置。')
         }
         if (!['dismiss', 'less', 'helpful', 'apply', 'schedule'].includes(action)) fail('该建议操作不受支持。')
-        const available = () => session.suggestions?.get(id) > now().getTime() && prefs.get(session.owner)?.frequency !== 'off'
+        const available = () => current() && session.suggestions?.get(id) > now().getTime() && prefs.get(owner)?.frequency !== 'off'
         if (!available()) stale()
         const snapshot = await getSnapshot()
         const date = now()
@@ -210,17 +218,17 @@ export function createProactiveButler(db, { now = () => new Date() } = {}) {
             session.suggestions.delete(id)
             // Claim before the first device await. A timeout or parallel tab
             // must not automatically send the same physical command twice.
-            write(session.owner, entry, time, { hide: tomorrow })
+            write(owner, entry, time, { hide: tomorrow })
             const result = await apply(snapshot, entry.control)
             return done(result.message)
         }
         session.suggestions.delete(id)
         if (action === 'less') {
             const days = 7 * 2 ** Math.min(2, Math.max(0, -score))
-            write(session.owner, entry, time, { score: Math.max(-3, Math.min(0, score) - 1), hide: time + days * day })
+            write(owner, entry, time, { score: Math.max(-3, Math.min(0, score) - 1), hide: time + days * day })
             return done('这条建议将暂停 ' + days + ' 天，之后会降低提醒频率。')
         }
-        write(session.owner, entry, time, { score: action === 'helpful' ? Math.min(1, score + 1) : score, hide: tomorrow })
+        write(owner, entry, time, { score: action === 'helpful' ? Math.min(1, score + 1) : score, hide: tomorrow })
         return done(action === 'helpful' ? '已采纳反馈。以后会优先提醒这类情况。' : '今天不再显示这条建议。')
     }
     return { list, respond }

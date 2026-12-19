@@ -1,5 +1,6 @@
-"""Offline ONVIF policy tests with in-memory HA registry and storage."""
+"""Offline ONVIF source and policy tests with in-memory HA registry and storage."""
 
+import asyncio
 from copy import deepcopy
 from pathlib import Path
 import sys
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 def _load():
     components = Path(__file__).resolve().parents[1] / "custom_components"
-    web = NS(HTTPForbidden=PermissionError, json_response=lambda data, **_: data)
+    web = NS(HTTPForbidden=PermissionError, HTTPBadRequest=ValueError, json_response=lambda data, **_: data)
     with patch.object(sys, "path", [str(components), *sys.path]), patch.dict(sys.modules, {
         "aiohttp": NS(web=web),
         "voluptuous": Mock(),
@@ -41,7 +42,7 @@ class Request(dict):
         return self["input"]
 
 
-class Policies(IsolatedAsyncioTestCase):
+class CameraViews(IsolatedAsyncioTestCase):
     def setUp(self):
         self.saved = None
         self.entries = {ENTITY: NS(platform="onvif", disabled_by=None, id=SOURCE)}
@@ -62,8 +63,8 @@ class Policies(IsolatedAsyncioTestCase):
     async def boot(self, profiles=PROFILES):
         config = {"household_camera": {"initial_smart_profiles": profiles} if profiles else None}
         self.assertTrue(await camera.async_setup(self.hass, config))
-        video, policy = self.views[-2:]
-        self.addCleanup(video.pool.shutdown)
+        self.groups, self.video, policy = self.views[-3:]
+        self.addCleanup(self.video.pool.shutdown)
         # End the monitor after one real validation pass without a ten-second sleep.
         with patch.object(camera, "asyncio", NS(sleep=AsyncMock(side_effect=InterruptedError))):
             with self.assertRaises(InterruptedError):
@@ -71,6 +72,96 @@ class Policies(IsolatedAsyncioTestCase):
         self.assertTrue(policy.ready)
         return policy
 
+
+class SourceGroups(CameraViews):
+    async def asyncSetUp(self):
+        self.ids = [f"camera.profile_{i}" for i in range(16)]
+        self.entries.clear()
+        self.entries.update({
+            eid: NS(platform="onvif", disabled_by=None, device_id="one", id=str(i))
+            for i, eid in enumerate(self.ids)
+        })
+        await self.boot({})
+        self.assertTrue(self.groups.requires_auth)
+        self.assertEqual(self.groups.url, "/api/household_camera/source_groups")
+        self.user.is_admin = False
+        self.uri = "rtsp://user:secret@camera.invalid/main?channel=1"
+        self.lookup = AsyncMock(return_value=self.uri)
+        patcher = patch.object(camera, "async_get_stream_source", self.lookup)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def request(self, ids):
+        return Request(user=self.user, input={"entityIds": ids})
+
+    async def test_only_full_uri_matches_on_the_same_device_and_no_video_or_urls(self):
+        a, b, c, d, e, f = self.ids[:6]
+        self.entries[b].device_id = self.entries[d].device_id = "two"
+        self.lookup.side_effect = [self.uri, self.uri, self.uri + "0", self.uri,
+                                   self.uri.replace("secret", "other"), self.uri]
+        result = await self.groups.post(self.request(self.ids[:6]))
+        self.assertEqual(result, {"groups": [[a, f], [b, d]]})
+        self.assertFalse(self.video.pool.feeds)
+        self.hass.async_create_background_task.assert_not_called()
+        self.hass.store.async_save.assert_not_awaited()
+
+    async def test_invalid_id_list_or_inactive_user_cannot_trigger_lookups(self):
+        a, b = self.ids[:2]
+        for ids in [None, a, [], [a], self.ids + ["camera.extra"], [a, a], [a, {}],
+                    [a, "camera.*"], [a, "sensor.x"], [a, b + "\n"], [a, "camera." + "x" * 249]]:
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                await self.groups.post(self.request(ids))
+        request = self.request([a, b])
+        request["input"]["uri"] = self.uri
+        with self.assertRaises(ValueError):
+            await self.groups.post(request)
+        self.user.is_active = False
+        with self.assertRaises(PermissionError):
+            await self.groups.post(self.request([a, b]))
+        self.lookup.assert_not_awaited()
+
+    async def test_inaccessible_unavailable_non_onvif_and_lone_sources_are_not_queried(self):
+        a, b, c, d, e, f, g, h = self.ids[:8]
+        self.user.permissions.check_entity.side_effect = lambda eid, _: eid != c
+        self.hass.states.get = lambda eid: NS(state="off" if eid == d else "idle")
+        self.entries[e].platform = "ecovacs_live"
+        self.entries[f].disabled_by = "user"
+        self.entries[g].device_id = "other"
+        self.entries[h].device_id = None
+        result = await self.groups.post(self.request(self.ids[:8]))
+        self.assertEqual(result, {"groups": [[a, b]]})
+        self.assertEqual([call.args[1] for call in self.lookup.await_args_list], [a, b])
+
+    async def test_recheck_access_device_availability_and_identity_after_last_lookup(self):
+        a, b, c, d, e, f = self.ids[:6]
+
+        async def lookup(_, eid):
+            if eid == f:
+                self.user.permissions.check_entity.side_effect = lambda item, _: item != a
+                self.entries[b].id = "replacement"
+                self.entries[c].device_id = "changed"
+                self.hass.states.get = lambda item: NS(state="unavailable" if item == d else "idle")
+            return self.uri
+
+        self.lookup.side_effect = lookup
+        result = await self.groups.post(self.request(self.ids[:6]))
+        self.assertEqual(result, {"groups": [[e, f]]})
+
+    async def test_timeout_and_failed_or_invalid_urls_leave_other_matches_intact(self):
+        async def lookup(_, eid):
+            if eid == self.ids[0]:
+                await asyncio.Event().wait()
+            if eid == self.ids[1]:
+                raise RuntimeError(self.uri)
+            return dict.fromkeys(self.ids[2:4], "https://invalid").get(eid, self.uri)
+
+        self.lookup.side_effect = lookup
+        with patch.object(camera, "asyncio", NS(gather=asyncio.gather, timeout=lambda _: asyncio.timeout(0.02))):
+            result = await self.groups.post(self.request(self.ids))
+        self.assertEqual(result, {"groups": [self.ids[4:]]})
+
+
+class Policies(CameraViews):
     def request(self, mode):
         return Request(user=self.user, input={"entityId": ENTITY, "mode": mode})
 
@@ -129,7 +220,7 @@ class Policies(IsolatedAsyncioTestCase):
         self.user.permissions.check_entity.return_value = False
         self.assertEqual((await policy.get(self.request("smart")))["cameras"], [])
         with self.assertRaises(PermissionError):
-            await self.views[-2].get(self.request("smart"), ENTITY)
+            await self.video.get(self.request("smart"), ENTITY)
         with self.assertRaises(PermissionError):
             await policy.post(self.request("resident"))
         self.saved[ENTITY]["mode"] = "resident"

@@ -27,7 +27,7 @@ async function queryCameraPolicies(token, input, signal) {
     return data
 }
 
-export async function handleCameraSettings(request, response, session, { site, origin, memberContext }) {
+export async function handleCameraSettings(request, response, session, { site, origin, memberContext, project }) {
     requireSession(session)
     if (site.remote || session.site !== site || (!site.secure && site.origin !== origin) ||
         (request.headers['sec-fetch-site'] && request.headers['sec-fetch-site'] !== 'same-origin') ||
@@ -44,7 +44,7 @@ export async function handleCameraSettings(request, response, session, { site, o
     }
     if (!(await memberContext(session)).isAdmin) throw new HomeAssistantError('需要家庭管理员权限。', 403)
     const signal = AbortSignal.timeout(12_000)
-    const snapshot = await withHomeAssistant(session, token => readDevices(token, { visibleOnly: true, signal }))
+    const snapshot = await withHomeAssistant(session, token => readDevices(token, { visibleOnly: true, signal, project }))
     requireSession(session)
     const cameras = snapshot.devices.flatMap(device => device.entities
         .filter(entity => entity.compatibleVideo && entity.visionCamera && entity.domain === 'camera')

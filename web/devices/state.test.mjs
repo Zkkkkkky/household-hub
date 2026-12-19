@@ -199,6 +199,64 @@ test('remote deltas and cache omit blocked media, scripts, unseen entities and n
   await assert.rejects(home.service.read(user), { status: 401 })
 })
 
+function addCameraProfiles(home) {
+  home.data.get_config = { components: ['household_camera'] }
+  home.data['config/device_registry/list'].push({ id: 'camera-device', name: '已改名' })
+  for (const id of ['camera.first', 'camera.third', 'camera.other']) {
+    home.data.get_states.push(state(id, 'idle'))
+    home.data['config/entity_registry/list'].push({ entity_id: id, device_id: 'camera-device', platform: 'onvif' })
+  }
+}
+
+test('camera groups follow the member and remote allowlist across refreshes, events and permission changes', async t => {
+  const restrict = createRemotePolicy({ HOUSEHOLD_REMOTE_MEDIA: 'camera.first,camera.third' }).restrict
+  const home = mockHome(t, { restrict })
+  addCameraProfiles(home)
+  const groups = [['camera.first', 'camera.third']]
+  const lookup = t.mock.method(globalThis, 'fetch', async () => Response.json({ groups, extra: 'private' }))
+  const user = session('one', true)
+  home.service.watch(user, new EventEmitter())
+  const snapshot = await home.service.read(user)
+  const device = snapshot.devices.find(d => d.id === 'camera-device')
+  assert.deepEqual(device.cameraSourceGroups, groups)
+  assert.deepEqual(device.entities.map(e => e.id), groups[0])
+  const [url, init] = lookup.mock.calls[0].arguments
+  assert.equal(url, 'http://127.0.0.1:8123/api/household_camera/source_groups')
+  assert.equal(init.headers.Authorization, 'Bearer one')
+  assert.deepEqual(JSON.parse(init.body), { entityIds: groups[0] })
+  assert.doesNotMatch(JSON.stringify(snapshot), /camera\.other|private/)
+  home.sockets[0].notify(event(state('camera.first', 'streaming', '000002')))
+  await turn()
+  await home.tick(30)
+  assert.deepEqual(home.diff().at(-1).upserts[0].cameraSourceGroups, groups)
+  home.data.get_states = home.data.get_states.filter(s => s.entity_id !== 'camera.first')
+  await home.tick(20_000)
+  const updated = home.diff().at(-1).upserts[0]
+  assert.deepEqual(updated.entities.map(e => e.id), ['camera.third'])
+  assert.equal(updated.cameraSourceGroups, undefined)
+  await home.service.read(user, { force: true })
+  assert.equal(lookup.mock.callCount(), 1)
+})
+
+test('older, failing or malformed camera grouping responses cannot hide independent profiles', async t => {
+  const home = mockHome(t)
+  addCameraProfiles(home)
+  const user = session()
+  const lookup = t.mock.method(globalThis, 'fetch')
+  for (const reply of [
+    () => new Response(null, { status: 404 }), () => { throw new Error('timeout') },
+    () => Response.json({ groups: [['camera.first', 'camera.secret']] }),
+    () => Response.json({ groups: [['camera.first', 'camera.first']] }),
+    () => Response.json({ groups: [] }),
+  ]) {
+    lookup.mock.mockImplementation(reply)
+    const snapshot = await home.service.read(user, { force: true })
+    const device = snapshot.devices.find(d => d.id === 'camera-device')
+    assert.equal(device.cameraSourceGroups, undefined)
+    assert.equal(device.entities.length, 3)
+  }
+})
+
 test('a catalog event reloads room names, a permission probe rechecks only identity and visible states', async t => {
   const reasons = []
   const home = mockHome(t, { onInvalidate(_session, reason) { reasons.push(reason) } })

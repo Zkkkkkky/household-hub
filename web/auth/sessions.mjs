@@ -35,7 +35,7 @@ export function createSessions({ onEnd }) {
       session.idleUntil = now + idleLimit
     }
     requireSession(session)
-    if (!session.site.remote) latest = { id, session }
+    if (!session.site.remote && !session.appSession) latest = { id, session }
     sessions.set(id, session)
     return id
   }
@@ -69,7 +69,7 @@ export function createSessions({ onEnd }) {
       endSession(id, session).catch(() => {})
       return
     }
-    if (site && !site.remote) latest = { id, session }
+    if (site && !site.remote && !session.appSession) latest = { id, session }
     if (site?.remote && active) session.idleUntil = Date.now() + idleLimit
     return session
   }
@@ -84,6 +84,15 @@ export function createSessions({ onEnd }) {
 
   return {
     sessions, add, sessionFor, endSession,
+    rotate(id, session) {
+      requireSession(session)
+      if (sessions.get(id) !== session) throw new HomeAssistantError('登录已发生变化，请刷新页面。', 409)
+      const next = nonce()
+      sessions.delete(id)
+      sessions.set(next, session)
+      if (latest?.id === id) latest = { id: next, session }
+      return next
+    },
     disconnect: ({ owner, credentialId }) => disconnectMatching(s =>
       s.site.remote && s.owner === owner && s.credentialId === credentialId),
     disconnectTrusted: ({ owner, credentialId }) => disconnectMatching(s =>

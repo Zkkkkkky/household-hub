@@ -36,7 +36,7 @@ function options(values, unit = '') {
     }))
 }
 
-function waterOptions(key, attrs, state) {
+export function waterOptions(key, attrs, state) {
     const temperature = key === 'preset_temperature'
     if (!temperature && key !== 'preset_volume') return []
     const choices = temperature

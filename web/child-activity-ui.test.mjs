@@ -20,6 +20,7 @@ function ui(options = {}) {
     const app = {
         login: {
             authenticated: true, sessionStamp: 'local', tplinkCamera: true,
+            agentConfigured: true, agentCamera: 'read', visionConfigured: true,
             childActivity: {
                 sessionStamp: 'local', mode: 'ask-auto', minutes: 5,
                 configured: true, enabled: false, last: null, ...options,
@@ -49,7 +50,7 @@ function ui(options = {}) {
 test('manual inspection works directly for a current local login and sends one ordinary chat question', () => {
     const app = ui({ mode: 'manual' })
     assert.equal(app.node('toggle').hidden, true)
-    assert.match(app.node('privacy').textContent, /两个镜头.*千问.*计费/)
+    assert.match(app.node('privacy').textContent, /千问.*观察文字.*对话模型.*计费/)
     app.click('ask')
     app.busy = true
     app.click('ask')
@@ -57,7 +58,7 @@ test('manual inspection works directly for a current local login and sends one o
     app.click('manage')
     assert.equal(app.managed, 1)
     assert.equal(app.node('activity').hidden, false)
-    assert.match(app.node('chat-text').textContent, /拼图.*千问/)
+    assert.match(app.node('chat-text').textContent, /对照摄像头.*千问/)
     app.login.tplinkCamera = false
     app.render()
     assert.equal(app.node('activity').hidden, true)
@@ -67,8 +68,47 @@ test('manual inspection works directly for a current local login and sends one o
     app.render()
     app.click('ask')
     assert.equal(app.node('chat').hidden, true)
-    assert.deepEqual(app.asks, ['小朋友现在在干嘛？'])
+    assert.deepEqual(app.asks, ['请看看 TP-LINK 双摄，小朋友在做什么？'])
     assert.deepEqual(app.requests, [])
+})
+
+test('manual camera follow-ups show the session duration without changing the automatic watch', () => {
+    const app = ui({ minutes: 7 })
+    app.login.visionMinutes = 3
+    app.render()
+    assert.match(app.node('privacy').textContent, /千问.*观察文字.*当前对话模型.*计费.*不保存图片.*会话.*内存.*3 分钟.*追问/)
+    assert.match(app.node('chat-text').textContent, /对照摄像头.*3 分钟.*追问/)
+    app.click('toggle')
+    assert.match(app.node('consent-copy').textContent, /每 7 分钟/)
+    assert.doesNotMatch(app.node('consent-copy').textContent, /3 分钟|对话模型/)
+    assert.deepEqual(app.requests, [])
+    app.click('cancel')
+    for (const minutes of [undefined, 0, -1, 2.5, '3']) {
+        app.login.visionMinutes = minutes
+        app.render()
+        assert.match(app.node('privacy').textContent, /对话模型.*不保留观察摘要/)
+        assert.doesNotMatch(app.node('chat-text').textContent, /追问/)
+        assert.equal(app.node('ask').disabled, false)
+    }
+    app.login.visionMinutes = 3
+    app.login.remote = true
+    app.render()
+    assert.equal(app.node('chat-text').textContent, '')
+    assert.equal(app.node('activity').hidden, true)
+})
+
+test('camera tool and model permissions gate chat while existing reminders remain independent', () => {
+    for (const overrides of [{ agentConfigured: false }, { visionConfigured: false }, { agentCamera: 'off' }, { agentCamera: 'unknown' }]) {
+        const app = ui({ enabled: true, last: observed })
+        Object.assign(app.login, overrides)
+        app.render()
+        app.click('ask')
+        assert.deepEqual(app.asks, [])
+        assert.equal(app.node('ask').disabled, true)
+        assert.equal(app.node('chat').hidden, false)
+        assert.equal(app.node('stop').disabled, false)
+        assert.match(app.node('chat-text').textContent, /搭积木/)
+    }
 })
 
 test('automatic monitoring requires specific consent, shows the interval, and can be stopped from chat', async () => {

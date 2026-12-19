@@ -6,16 +6,16 @@ import { revoke } from './sessions.mjs'
 
 // Enrollment gets a separate HA grant. Local sign-out must never leave a
 // browser login token in the vault or revoke an already-paired phone.
-export function createOAuth({ add, sessionFor, endSession, enroll, discard }) {
+export function createOAuth({ add, sessionFor, endSession, enroll, discard, authorizeApp }) {
   const pending = new Map()
   let household
 
-  function begin(response, site, { destination = '/', pairing } = {}) {
+  function begin(response, site, { destination = '/', pairing, appFlow } = {}) {
     if (pending.size >= 64) pending.delete(pending.keys().next().value)
     const state = nonce()
     const browserId = nonce()
     const verifier = nonce()
-    pending.set(state, { site, browserId, verifier, destination, pairing, expiresAt: Date.now() + loginLifetime * 1000 })
+    pending.set(state, { site, browserId, verifier, destination, pairing, appFlow, expiresAt: Date.now() + loginLifetime * 1000 })
     const authorize = new URL('/auth/authorize', site.authorizeOrigin)
     authorize.search = new URLSearchParams({
       client_id: `${site.origin}/`,
@@ -37,9 +37,10 @@ export function createOAuth({ add, sessionFor, endSession, enroll, discard }) {
     }
     pending.delete(state)
     const code = query.get('code')
+    const app = Boolean(attempt.appFlow)
     const trusted = attempt.pairing?.household === true
-    const failure = trusted ? '/?auth=trusted-failed' : attempt.pairing ? '/?auth=remote-failed' : '/?auth=failed'
-    if (!code) return redirect(response, attempt.pairing ? failure : '/?auth=denied', clear)
+    const failure = app ? '/auth/app/failed' : trusted ? '/?auth=trusted-failed' : attempt.pairing ? '/?auth=remote-failed' : '/?auth=failed'
+    if (!code) return redirect(response, app || attempt.pairing ? failure : '/?auth=denied', clear)
     const clientId = `${site.origin}/`
     const previousId = browserCookies.get(sessionCookie)
     let grant
@@ -50,6 +51,15 @@ export function createOAuth({ add, sessionFor, endSession, enroll, discard }) {
       if (tokens.refresh_token) grant = { refreshToken: tokens.refresh_token, clientId }
       if (!tokens.access_token || !grant || !Number.isFinite(tokens.expires_in) || tokens.expires_in <= 0) throw new Error()
       const previous = sessionFor(previousId, site)
+      if (app) {
+        if (previous?.refreshToken === grant.refreshToken) {
+          grant = null
+          throw new Error()
+        }
+        await authorizeApp(attempt.appFlow, grant, tokens.access_token)
+        grant = null
+        return redirect(response, '/auth/app/complete', clear)
+      }
       if (attempt.pairing) {
         if (previous?.refreshToken === grant.refreshToken) {
           grant = null

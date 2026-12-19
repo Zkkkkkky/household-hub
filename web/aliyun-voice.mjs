@@ -23,6 +23,35 @@ function clientCommand(data) {
     } catch {}
 }
 
+const missingFrame = '没有收到最新画面，请等画面就绪后再问一次。'
+
+function sharedCameraTools(frame, text, askFrame) {
+    let consumed = false
+    const check = () => frame.controller.signal.throwIfAborted()
+    const result = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }], details: {} })
+    return {
+        shared: true, private: true, check,
+        prompt: '用户问到眼前的情况时调用 inspect_camera。每句话只能读取一次最新共享画面。如无可用画面，请说明原因，不猜测。',
+        tools: [{
+            name: 'inspect_camera',
+            description: '查看用户正在共享的最新一帧，返回可见事实。不能指定其他摄像头或改写问题。',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            async execute(id, args, signal) {
+                check()
+                if (Object.keys(args).length) return result({ status: 'invalid_params' })
+                if (consumed) return result({ status: 'limit', message: '本句已读取过共享画面。' })
+                consumed = true
+                const { jpeg, receivedAt } = frame
+                frame.jpeg = null
+                if (!jpeg || Date.now() - receivedAt > 1500) return result({ status: 'unavailable', message: missingFrame })
+                const description = await askFrame(text, jpeg, signal)
+                check()
+                return result({ status: 'ok', description })
+            },
+        }],
+    }
+}
+
 // The browser keeps one authenticated socket. Only ASR receives microphone
 // audio. Each completed utterance has its own cancellable model and TTS work.
 export function createVoiceCall({
@@ -36,7 +65,7 @@ export function createVoiceCall({
     const defaultVoice = knownVoice(preferred) ? preferred : 'Cherry'
 
     function start(client, { getDevices, controls, toolPolicy, expiresAt, onClose, voice = defaultVoice, memory = null,
-        cameraFrames, askFrame, cameraQuestion, inspectCamera, recordTiming = () => {} }) {
+        cameraFrames, askFrame, createTurnTools, recordTiming = () => {} }) {
         const startedAt = performance.now()
         function timing(name, outcome) {
             try { recordTiming(name, performance.now() - startedAt, outcome) }
@@ -50,6 +79,7 @@ export function createVoiceCall({
         let turn
         let vision = null
         let visualContext = false
+        const persistent = typeof memory?.appendExchange === 'function'
         const history = []
         let lastFrame = Date.now()
         let credit = 80
@@ -104,15 +134,19 @@ export function createVoiceCall({
 
         function stopVision() {
             if (!vision) return
-            clearTimeout(vision.timer)
-            vision.controller.abort()
+            const frame = vision
             vision = null
+            clearTimeout(frame.timer)
+            frame.jpeg = null
+            frame.controller.abort()
         }
 
         async function shareVision(entityId) {
             stopVision()
             if (entityId === null) return send({ type: 'vision', state: 'off' })
-            if (!cameraFrames || !askFrame) return send({ type: 'vision', state: 'error', message: '通话暂不支持共享画面。' })
+            if (!cameraFrames || !askFrame || (toolPolicy && !toolPolicy.has('inspect_camera'))) {
+                return send({ type: 'vision', state: 'error', message: '通话暂不支持共享画面。' })
+            }
             const controller = new AbortController()
             const { signal } = controller
             const timer = setTimeout(() => {
@@ -139,17 +173,20 @@ export function createVoiceCall({
         }
 
         function live(job) {
-            return job === turn && !job.controller.signal.aborted && validCall()
+            return job === turn && !job.controller.signal.aborted && client.readyState === WebSocket.OPEN && validCall()
         }
 
         async function respond(job, text) {
             const { signal } = job.controller
             const id = 'reply-' + job.id
             let synthesis
+            let turnTools
             let visual = false
             let phase = 'model'
             function check() {
                 if (!live(job)) throw new Error('Expired turn')
+                turnTools?.check()
+                if (turnTools?.private) visual = visualContext = true
             }
             function prepareSpeech() {
                 check()
@@ -161,45 +198,75 @@ export function createVoiceCall({
                 prepareSpeech()
                 send({ type: 'transcript', role: 'assistant', id, text: partial, final: false })
             }
-            async function look(question) {
-                check()
-                visual = visualContext = true
-                phase = 'vision'
-                send({ type: 'lookup', tool: 'inspect_camera' })
-                if (job.share) {
-                    const frame = job.share
-                    if (frame !== vision || !frame.jpeg || Date.now() - frame.receivedAt > 1500) {
-                        return '没有收到最新画面，请等画面就绪后再问一次。'
-                    }
-                    const jpeg = frame.jpeg
-                    frame.jpeg = null
-                    return askFrame(text, jpeg, AbortSignal.any([signal, frame.controller.signal]))
-                }
-                return (await inspectCamera(question, signal)).answer
+            function stopSharedTurn() {
+                if (signal.aborted) return
+                job.controller.abort()
+                send({ type: 'done' })
             }
 
-            const timer = setTimeout(() => {
+            const started = Date.now()
+            function timeout() {
                 if (!live(job)) return
                 job.controller.abort()
                 send({ type: 'notice', message: '本轮回复超时，请核对设备状态后再试。' })
-            }, 45_000)
+            }
+            let timer = setTimeout(timeout, 45_000)
+            function onCamera() {
+                if (phase === 'vision' || phase === 'sharing') return
+                phase = job.share ? 'sharing' : 'vision'
+                visual = visualContext = true
+                clearTimeout(timer)
+                timer = setTimeout(timeout, Math.max(0, started + 90_000 - Date.now()))
+            }
+            function releaseTools() {
+                const current = turnTools
+                turnTools = undefined
+                current?.close?.()
+            }
             signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+            async function askAgent() {
+                if (job.share) {
+                    visual = visualContext = true
+                    if (job.share !== vision) return missingFrame
+                    job.share.controller.signal.addEventListener('abort', stopSharedTurn, { once: true, signal })
+                    turnTools = sharedCameraTools(job.share, text, askFrame)
+                } else {
+                    turnTools = createTurnTools?.(text, signal)
+                }
+                signal.addEventListener('abort', releaseTools, { once: true })
+                try {
+                    check()
+                    const answer = await agent.answer({
+                        text, history, style, memory, getDevices, controls, toolPolicy, signal, check, send, onText,
+                        turnTools, onCamera,
+                    })
+                    check()
+                    turnTools?.finish?.(answer)
+                    return answer
+                } finally {
+                    signal.removeEventListener('abort', releaseTools)
+                    releaseTools()
+                }
+            }
             try {
                 check()
-                const question = !job.share && inspectCamera && (!toolPolicy || toolPolicy.has('inspect_camera')) &&
-                    cameraQuestion?.(text)
-                const answer = job.share || question?.intent === 'direct' ? await look(question) :
-                    await agent.answer({
-                        text, history, style, memory, getDevices, controls, toolPolicy, signal, check, send, onText,
-                        inspectCamera: question ? () => look(question) : undefined,
-                    })
+                const forgotten = !job.share && memory?.forget?.(text)
+                const answer = forgotten ? forgotten.answer : await askAgent()
                 check()
                 clearTimeout(timer)
                 send({ type: 'transcript', role: 'assistant', id, text: answer, final: true })
                 check()
-                // Keep completed text available for "repeat that" even if the
-                // speaker is interrupted or synthesis fails. Never retain images.
-                if (!visual) {
+                // Both captions are final. Playback can fail or be interrupted
+                // independently, so commit this pair before starting synthesis.
+                const eligible = !visual && !forgotten && !isSensitiveMemory(text) && !isSensitiveMemory(answer)
+                if (eligible && persistent) {
+                    try {
+                        memory.appendExchange(text, answer)
+                    } catch {
+                        send({ type: 'notice', message: '本轮通话文字未能保存，请检查本机存储。' })
+                    }
+                } else if (eligible) {
+                    // Shared calls have only the current call's temporary context.
                     history.push({ role: 'user', content: text }, { role: 'assistant', content: answer })
                     if (history.length > 8) history.splice(0, 2)
                 }
@@ -208,7 +275,7 @@ export function createVoiceCall({
                 synthesis.append(answer)
                 await synthesis.finish()
                 check()
-                if (!visualContext && memory?.capture && !isSensitiveMemory(text) && !isSensitiveMemory(answer)) {
+                if (!persistent && eligible && !visualContext && memory?.capture) {
                     try {
                         memory.capture({ role: 'user', id: job.id, text })
                         memory.capture({ role: 'assistant', id, text: answer })
@@ -219,10 +286,12 @@ export function createVoiceCall({
                 if (!live(job)) return
                 job.controller.abort()
                 const message = phase === 'tts' ? '语音合成失败，请查看字幕并检查百炼音色和模型权限。'
-                    : phase === 'vision' ? '暂时看不到摄像头画面，请检查共享状态。'
+                    : phase === 'sharing' ? '暂时看不到摄像头画面，请检查共享状态。'
+                    : phase === 'vision' ? '这次摄像头操作未能完成。如已调整云台，请先核对位置。'
                     : '文字管家未能完成回复，请检查模型配置。如已操作设备，请先核对状态。'
                 send({ type: 'notice', message })
             } finally {
+                job.share?.controller.signal.removeEventListener('abort', stopSharedTurn)
                 clearTimeout(timer)
             }
         }

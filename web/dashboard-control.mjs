@@ -88,6 +88,7 @@ export function matchesReadback(request, observed) {
 
 function waterResult(result) {
     const failures = {
+        credentials: [503, '飞利浦授权已失效，请到管家配置 → 基础设置 → 飞利浦净水器重新登录。'],
         busy: [409, '饮水机正在工作，请稍后再设置。'],
         permission_denied: [403, '当前账号无权修改饮水机预设。'],
         unsupported: [400, '饮水机不支持该档位，请刷新后重新选择。'],
@@ -153,6 +154,9 @@ export async function executeDeviceControl(snapshot, input, runtime, { approved 
         unconfirmed: '暂时无法确认结果，请先刷新核对。没有自动重试。',
     }
     if (request.service === 'press') messages.submitted = '按键指令已提交，请在电视上确认。'
+    if (request.service === 'set_preset' && snapshot.devices.find(d => d.id === request.deviceId)?.philipsDirect) {
+        messages.unconfirmed = '设备尚未确认预设，管家会自动复查，不会重复发送。请核对机器面板。'
+    }
     runtime.recordAudit({ ...audit, outcomeStatus: outcome.status, observed: outcome.observed })
     return { ...outcome, message: messages[outcome.status] }
 }

@@ -75,7 +75,7 @@ function listenPair(address, subnet, port, handleDashboard, handleUpgrade, tls) 
   const protocol = secure ? 'https' : 'http'
   const page = new URL(`${protocol}://${address}:${port}`)
   const ha = new URL(`${protocol}://${address}:${secure ? 8124 : new URL(haOrigin).port}`)
-  const site = { origin: page.origin, authorizeOrigin: ha.origin, secure, setup: secure, cookiePrefix: secure ? '__Host-' : '' }
+  const site = { origin: page.origin, authorizeOrigin: ha.origin, secure, lan: true, setup: secure, cookiePrefix: secure ? '__Host-' : '' }
   const listen = secure ? (handler) => createSecureServer(tls.options, handler) : createServer
   const allowed = (request, host) => request.headers.host === host && subnet.check(request.socket.remoteAddress)
   const pageSite = (request) => allowed(request, page.host) ? site : null

@@ -47,6 +47,9 @@ export async function passkeyRequest(page, post, token) {
     const api = page.PublicKeyCredential
     const credentials = page.navigator.credentials
     if (!page.isSecureContext || !api || !credentials) {
+        if (page.navigator.userAgent?.includes('HouseholdAndroid/1')) {
+            throw new Error('请更新 Android System WebView，并核对管家的 HTTPS 域名和 APK 签名指纹。')
+        }
         throw new Error('请使用支持通行密钥的系统浏览器打开家庭管家的 HTTPS 网址。')
     }
     const action = token ? 'register' : 'login'
@@ -136,7 +139,9 @@ export function createRemoteAccess({ byId, jsonRequest, sessionStamp, onExpired,
                 // A registration challenge is single-use, even if the user closed the system prompt.
                 token = ''
                 authenticate.hidden = true
-                notice('error', '未完成注册。请使用支持通行密钥的系统浏览器，在家中取消本次配对并重新授权。')
+                notice('error', page.navigator.userAgent?.includes('HouseholdAndroid/1')
+                    ? '注册未完成。请核对手机的通行密钥服务和公网域名关联，在家中取消本次配对并重新授权。'
+                    : '未完成注册。请使用支持通行密钥的系统浏览器，在家中取消本次配对并重新授权。')
             } else {
                 notice('error', message(error))
             }

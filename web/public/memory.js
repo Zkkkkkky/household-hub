@@ -95,7 +95,7 @@ export function createMemoryCenter({ byId, element, jsonRequest, formatTime, ses
         get('family-settings').hidden = data?.isAdmin !== true
         settings.householdLearning.disabled = !data?.isAdmin
         const labels = [
-            '按住说话与打字共用记忆',
+            settings.voiceMemory.checked ? '个人通话共用聊天记录' : '个人通话已关闭',
             settings.habitLearning.checked ? '个人习惯学习中' : '个人习惯已关闭',
         ]
         let readiness = ''
@@ -135,7 +135,7 @@ export function createMemoryCenter({ byId, element, jsonRequest, formatTime, ses
         const temporary = get('kind').value === 'temporary'
         get('expiry').required = temporary
         get('expiry-label').textContent = temporary ? '到期时间（必填）' : '到期时间（可选）'
-        get('hint').textContent = (shared ? '家庭成员都能看到这条记忆。' : '只有当前 Home Assistant 账号可见。') +
+        get('hint').textContent = (shared ? '家庭成员都能看到这条记忆。' : '只有当前管家账号可见。') +
             (editing ? explanation : '保存记忆不会自动执行设备操作。')
     }
 
@@ -249,7 +249,7 @@ export function createMemoryCenter({ byId, element, jsonRequest, formatTime, ses
         }
         const hint = filter === 'pending' ? '确认后管家才会使用这些记忆。'
             : !auto.checked ? '已关闭自动记忆，仍可手动添加或说「请记住」。'
-                : '管家会自动记住文字和按住说话中明确的偏好。多次问到同一话题，也会生成摘要。'
+                : '管家会自动记住文字、按住说话' + (settings.voiceMemory.checked ? '和个人通话' : '') + '中明确的偏好。多次问到同一话题，也会生成摘要。'
         status.textContent = message || '共 ' + items.length + ' 条 · ' + hint
     }
 

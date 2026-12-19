@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const defaultProjectRoot = fileURLToPath(new URL('..', import.meta.url))
 const allowedRootExtensions = new Set(['.md', '.sh', '.ps1'])
 const allowedRootExact = new Set(['.gitignore'])
-const allowedSubtrees = new Set(['web', 'home-assistant', 'skills', 'archive'])
+const allowedSubtrees = new Set(['web', 'home-assistant', 'skills', 'archive', 'docs'])
 const allowedExactRelative = new Set(['migration/restore-home-assistant.mjs'])
 const deniedPathSegments = new Set(['.git', 'node_modules', 'runtime'])
 const deniedExtensions = new Set(['.env', '.key', '.gpg', '.sqlite', '.sqlite-wal', '.sqlite-shm', '.db', '.pem', '.p12', '.pfx'])
@@ -46,6 +46,7 @@ function isAllowedRelativePath(posixRel) {
     }
     if (!allowedSubtrees.has(segments[0])) return false
     const ext = extname(posixRel).toLowerCase()
+    if (segments[0] === 'docs') return ext === '.md'
     return allowedTextExtensions.has(ext)
 }
 

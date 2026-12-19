@@ -1,8 +1,11 @@
 import { readFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createMetrics } from './system.mjs'
 import { createDeviceState } from './devices/state.mjs'
 import { handleCameraSettings } from './camera-settings.mjs'
 import { createTrustedAccess } from './auth/bindings.mjs'
+import { ANDROID_LINKS_PATH } from './auth/android-app.mjs'
 import { watchWindowsStop } from './windows-stop.mjs'
 import { pipeline } from 'node:stream/promises'
 import { agentStatus, classifyControlTargets, resolveAgentConfig, sanitizeControlParams } from './agent.mjs'
@@ -16,8 +19,18 @@ import { createHabitEvents, memberKey } from './habit-events.mjs'
 import { confirmationText, reviewControl } from './proactive-butler.mjs'
 import { createProvider } from './devices/provider.mjs'
 import { createDirectService } from './devices/direct.mjs'
+import { createPhilipsWater, isWaterId, readInventory, waterAccess, withoutHAWater, withWater } from './devices/philips-water.mjs'
+import { waterStore } from './devices/philips-cloud.mjs'
 import { createTplinkCamera } from './devices/tplink-camera.mjs'
+import { createHaimababiCamera } from './devices/haimababi-camera.mjs'
+import { createHaimababiProvider } from './devices/providers/haimababi.mjs'
+import { createKudoudingProvider } from './devices/providers/kudouding.mjs'
+import { createKudoudingCamera } from './devices/kudouding-camera.mjs'
+import { kudoudingBinding, withoutBackupVideo } from './devices/kudouding-binding.mjs'
+import { cameraOptions } from './camera-options.mjs'
 import { createChildActivity } from './child-activity.mjs'
+import { createCameraTools } from './cameras/agent-tools.mjs'
+import { applyCameraGroups, readCameraGroups } from './cameras/source-groups.mjs'
 import { haOrigin, HomeAssistantError, openCameraStream, readCurrentMember, readDeviceDiagnostics, readDevices } from './home-assistant.mjs'
 import { listenDashboard, localSites, remoteSite, startLocal } from './network/sites.mjs'
 import { remoteSettings } from './network/remote-settings.mjs'
@@ -26,6 +39,7 @@ import { voiceUpgrade } from './network/voice-upgrade.mjs'
 import { createEventStreams } from './network/streams.mjs'
 import { cookie, cookies, nonce, sessionCookie } from './auth/cookies.mjs'
 import { createOAuth } from './auth/oauth.mjs'
+import { createAppLogin } from './auth/app-login.mjs'
 import { createRemoteAuth, verifyMember } from './auth/remote.mjs'
 import { accessToken, createSessions, isCurrent, requireSession, revoke, withHomeAssistant } from './auth/sessions.mjs'
 import { cameraPath, createRemotePolicy, remoteApprovals, robotPath } from './remote-policy.mjs'
@@ -36,7 +50,6 @@ import { createResidentButler } from './resident-butler.mjs'
 import { streamRobotVideo } from './robot-video.mjs'
 import { streamCompatibleCamera } from './camera-playback.mjs'
 import { cameraFrames } from './camera-frames.mjs'
-import { cameraRequest, cameraTool, inspectCamera } from './camera-inspection.mjs'
 import { createScheduler } from './scheduler.mjs'
 import { createSelfInspectTools } from './self-inspect.mjs'
 import { createSkillRegistry } from './skill-loader.mjs'
@@ -62,9 +75,12 @@ const streams = createEventStreams()
 const broadcastEvent = streams.emit
 const logins = createSessions({ onEnd })
 const { sessions, sessionFor, endSession } = logins
-const tplinkCamera = runtimeMode === 'hybrid' ? createTplinkCamera() : null
+const cameras = cameraOptions()
+const cameraAgentEnabled = ['read', 'ptz'].includes(cameras.agentCamera)
+const tplinkCamera = runtimeMode === 'hybrid' ? createTplinkCamera({ ptz: cameras.ptz }) : null
 const oauth = createOAuth({
   ...logins,
+  authorizeApp: async (flow, grant, token) => appGrant.install(flow, grant, await readCurrentMember(token), accounts),
   enroll: (...args) => remote.auth.enroll(...args),
   discard: grant => remote.auth.keys.discard(grant),
 })
@@ -87,6 +103,7 @@ const assets = new Map([
   ['/catalog.css', ['catalog.css', 'text/css; charset=utf-8']],
   ['/camera-settings.js', ['camera-settings.js', 'text/javascript; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/account.js', ['account.js', 'text/javascript; charset=utf-8']],
   ['/capabilities.js', ['capabilities.js', 'text/javascript; charset=utf-8']],
   ['/memory.js', ['memory.js', 'text/javascript; charset=utf-8']],
   ['/memory.css', ['memory.css', 'text/css; charset=utf-8']],
@@ -97,6 +114,7 @@ const assets = new Map([
   ['/omni.js', ['omni.js', 'text/javascript; charset=utf-8']],
   ['/vision.js', ['vision.js', 'text/javascript; charset=utf-8']],
   ['/child-activity.js', ['child-activity.js', 'text/javascript; charset=utf-8']],
+  ['/camera-ptz.js', ['camera-ptz.js', 'text/javascript; charset=utf-8']],
   ['/omni-picker.js', ['omni-picker.js', 'text/javascript; charset=utf-8']],
   ['/omni-audio.js', ['omni-audio.js', 'text/javascript; charset=utf-8']],
   ['/omni-capture.js', ['omni-capture.js', 'text/javascript; charset=utf-8']],
@@ -108,30 +126,68 @@ const assets = new Map([
 ])
 
 const memoryStore = createMemoryStore()
-const { catalog, commands } = memoryStore
+const { catalog, commands, accounts, appGrant } = memoryStore
+const haimababiProvider = runtimeMode === 'hybrid' ? createHaimababiProvider() : null
+const haimababi = haimababiProvider && createHaimababiCamera({
+  provider: haimababiProvider, memberAllowed: session => Boolean(accounts.resolve(session)),
+})
+const kudoudingProvider = runtimeMode === 'hybrid' ? createKudoudingProvider() : null
+const kudouding = kudoudingProvider && createKudoudingCamera({
+  provider: kudoudingProvider, ptz: cameras.kudoudingPtz, memberAllowed: session => Boolean(accounts.resolve(session)),
+})
+const cameraRuntime = fileURLToPath(new URL('../runtime/', import.meta.url))
+const appLogin = createAppLogin({ accounts, appGrant, logins })
 const trusted = await createTrustedAccess({ local, logins, oauth,
   dbPath: memoryStore.dbPath, env: process.env, remoteKeys: () => remote?.auth.keys })
+const water = process.platform === 'win32' && memoryStore.dbPath !== ':memory:' ? createPhilipsWater({
+  store: waterStore(dirname(memoryStore.dbPath)),
+  lookupName: catalog.names.lookup,
+  onChange() {
+    for (const session of sessions.values()) {
+      if (waterAccess(session)) streams.emit('water_changed', {}, session)
+    }
+  },
+  onFilterLow(percent) {
+    void daemon.emitAlert({ source: 'philips-water', alertKey: 'philips:filter_life',
+      title: '净水器滤芯剩余寿命偏低', severity: 'warning', cooldownMs: 86_400_000,
+      summary: '五合一滤芯剩余寿命为 ' + percent + '%，请准备更换滤芯。' }).catch(() => {})
+  },
+}) : null
+const projectHA = (snapshot, raw) => catalog.names.project(water ? withoutHAWater(snapshot) : catalog.project(snapshot, raw))
+function projectMemberDevices(snapshot, raw, session) {
+  const visible = projectHA(snapshot, raw)
+  if (!kudouding || session.site.remote || !(session.site.secure || session.site.setup)) return visible
+  const version = kudoudingProvider.version()
+  const binding = kudoudingBinding(cameraRuntime, version)
+  return binding ? withoutBackupVideo(visible, binding, catalog.names.lookup('kudouding', version)) : visible
+}
 const deviceState = createDeviceState({
-  project: catalog.project,
+  project: projectMemberDevices,
+  projectionVersion: () => catalog.names.externalVersion() + ':' + (kudoudingProvider?.version() ?? ''),
   emit: streams.emit, restrict: snapshot => remote.policy.restrict(snapshot),
   onInvalidate(session, reason) {
     session.cameraPlayback?.abort()
     delete session.cameraPlayback
     session.cameraStreams?.clear()
     delete session.voiceGrant
-    if (reason !== 'offline') chatVoice.clear(session)
+    if (reason !== 'offline') {
+      chatVoice.clear(session)
+      cameraTools.cancel(session)
+      haimababi?.cancel(session)
+      kudouding?.cancel(session)
+    }
     if (reason !== 'offline') session.omni?.stop('设备授权已变化，请重新拨打。')
   },
   mode: process.env.HOUSEHOLD_DEVICE_SYNC || (runtimeMode === 'hybrid' ? 'events' : 'poll'),
 })
 const direct = createDirectService({
-  catalog, commands, history: memoryStore.indexDeviceHistory, recordAudit: memoryStore.recordActionAudit,
+  catalog, commands, water, history: memoryStore.indexDeviceHistory, recordAudit: memoryStore.recordActionAudit,
   onChange() {
     for (const session of sessions.values()) deviceState.invalidate(session)
   },
 })
 const provider = createProvider({
-  commands, catalog, readFresh: getDevices, invalidate: deviceState.invalidate, remotePolicy: () => remote.policy,
+  commands, catalog, water, readFresh: getHADevices, invalidate: deviceState.invalidate, remotePolicy: () => remote.policy,
   noteCommand: id => habits.noteCommand(id),
   isApproved(session, approval) {
     const { store } = approvals(session)
@@ -153,24 +209,48 @@ const voiceStatus = {
 }
 const vision = createOmniVision({ getPersona: personas.current })
 const childActivity = createChildActivity({ camera: tplinkCamera, vision, emit: streams.emit })
+const cameraTools = createCameraTools({
+  camera: tplinkCamera, haimababi, kudouding, vision, options: cameras, getDevices: getHADevices, frames: visionFrames,
+  lookupName: catalog.names.lookup,
+  canViewRemote: id => remote.policy?.canView(id),
+})
+
+function canUseCameraAgent(site) {
+  return cameraAgentEnabled && (!site.remote || remote.policy.vision) && (site.secure || site.origin === origin)
+}
 
 function canUseVoice(site) {
   return (!site.remote || remote.policy.voice) && (site.secure || site.origin === origin)
 }
 
+async function verifyVoiceAccess(session) {
+  // Keep the normal identity check. If HA cannot be reached, the bound local
+  // login can still talk to the directly connected appliance. Every HA device
+  // action continues to check its own delegation.
+  try { await verifyMember(session) }
+  catch (error) {
+    requireSession(session)
+    if (!session.trusted || !waterAccess(session) || ![502, 503, 504].includes(error.status) ||
+        session.trusted.state() === 'reconnect' || water?.cached()?.controlBlocked !== false) throw error
+  }
+}
+
 function onEnd(id, session) {
+  if (session.appSession) streams.emit('account-changed', {}, session)
   chatVoice.clear(session)
+  cameraTools.cancel(session)
   childActivity.cancel(session)
   tplinkCamera?.cancel(session)
+  haimababi?.cancel(session)
+  kudouding?.cancel(session)
   direct.cancel(session)
+  water?.cancel(session)
   deviceState.close(session)
   streams.close(session)
   session.ephemeral?.abort()
-  if (session.site.remote || !session.owner) return
-  if (![...sessions.values()].some(other => !other.site.remote && other.owner === session.owner)) {
-    memberAgents.get(session.owner)?.abort()
-    memberAgents.delete(session.owner)
-  }
+  memberAgents.get(session)?.abort()
+  memberAgents.delete(session)
+  if (session.site.remote || session.appSession || !session.owner) return
   return Promise.all([
     trusted.cancel(id, session),
     remote && session.site.setup && remote.auth.keys.cancel({ owner: session.owner, sessionId: id }),
@@ -244,7 +324,12 @@ async function buildRuntimeSummary(current, sessionKey) {
     checkedAt: new Date().toISOString(),
     nodeVersion: process.version,
     agent: agentInfo,
-    vision: { configured: vision.configured, model: vision.model, modes: ['对话中按需查看单帧'] },
+    vision: { configured: vision.configured, model: vision.model, modes: [
+      ...(cameraAgentEnabled && vision.configured ? ['主 Agent 按需选择和对照已授权的摄像头'] : []),
+      ...(cameraTools.catalog.some(tool => tool.name === 'control_ptz') ? ['允许控制已授权的直连云台'] : []),
+      ...(cameraAgentEnabled && agentInfo.configured && vision.configured && cameras.visionMinutes
+        ? ['本机或家庭 HTTPS 可追问近期观察，文字摘要最多保留 ' + cameras.visionMinutes + ' 分钟'] : []),
+    ] },
     voice: {
       ...voiceStatus,
       input: '按住录音，松开后识别为文字',
@@ -270,7 +355,7 @@ async function buildRuntimeSummary(current, sessionKey) {
 function makeButler(sessionKey, memberMemory = null, store = memoryStore) {
   const current = createResidentButler({
     getPersona: personas.current,
-    cameraConfigured: vision.configured,
+    toolCatalog: cameraTools.catalog,
     memoryStore: store,
     sessionKey,
     memberMemory,
@@ -292,39 +377,41 @@ function makeButler(sessionKey, memberMemory = null, store = memoryStore) {
 butler = makeButler('household')
 
 async function adminContext(session) {
-  return session.trusted ? verifyMember(session) : memberContext(session)
+  return session.trusted ? verifyMember(session) : identifyMember(session)
 }
 
 // A restored login can use its own records while HA is offline. Check the
 // current HA role separately before showing or changing shared settings.
 async function settingsContext(session) {
+  const stamp = session.sessionStamp
   const context = await memberContext(session)
-  if (!session.trusted) return context
+  if (!session.trusted || session.appSession) return context
   try {
     const identity = await verifyMember(session)
-    if (identity.isAdmin) return { ...context, isAdmin: true, memory: memoryStore.manager.forMember(session.owner, true) }
+    checkAccountStamp(session, stamp)
+    if (identity.isAdmin) return { ...context, isAdmin: true, memory: memoryStore.manager.forMember(context.owner, true) }
   } catch (error) {
-    requireSession(session)
+    checkAccountStamp(session, stamp)
     if (error.status === 401) throw error
   }
   return context
 }
 
-async function memberContext(session) {
+function checkAccountStamp(session, stamp) {
+  requireSession(session)
+  if (stamp !== session.sessionStamp) throw new HomeAssistantError('管家账号已切换，请刷新页面。', 409)
+}
+
+async function identifyMember(session) {
+  requireSession(session)
   if (session.trusted) {
-    requireSession(session)
-    const memory = memoryStore.manager.forMember(session.owner, false)
-    session.trustedChat ??= makeButler(session.owner, memory)
-    return { chat: session.trustedChat, memory, isAdmin: false }
+    registerAssistantMember(session)
+    return { isAdmin: false }
   }
   if (session.site.remote) {
-    await verifyMember(session)
-    const memory = memoryStore.manager.forMember(session.owner, false)
-    session.remoteChat ??= createResidentButler({
-      getPersona: personas.current, sessionKey: session.owner, memoryStore, memberMemory: memory,
-      cameraConfigured: remote.policy.vision && vision.configured, allowedTools: remote.policy.tools, allowPatrol: false,
-    })
-    return { chat: session.remoteChat, memory, isAdmin: false }
+    const identity = await verifyMember(session)
+    registerAssistantMember(session, identity.name)
+    return { isAdmin: false }
   }
   session.identifying ??= withHomeAssistant(session, readCurrentMember)
     .finally(() => { session.identifying = undefined })
@@ -335,26 +422,161 @@ async function memberContext(session) {
     if (error.status === 401) throw error
   }
   if (session.ended || session.mustEndAt <= Date.now()) throw new HomeAssistantError('请重新连接。', 401)
-  if (!identity) {
-    // Never fall back to a shared transcript when HA cannot identify the user.
-    session.ephemeral ??= makeButler('guest', null, null)
-    return { chat: session.ephemeral, memory: null }
-  }
+  if (!identity) return { isAdmin: false, unavailable: true }
   const owner = memberKey(identity.id)
   if (session.owner && session.owner !== owner) {
     throw new HomeAssistantError('家庭成员已变更，请重新连接。', 401)
   }
   session.owner = owner
   requireSession(session)
+  registerAssistantMember(session, identity.name)
+  return identity
+}
+
+function registerAssistantMember(session, name) {
+  accounts.rememberMember(session.owner, name)
+  session.accountState ??= assistantState(session)
+}
+
+function assistantState(session) {
+  const account = accounts.resolve(session)
+  if (account) return account.protected ? 'active' : 'legacy'
+  return accounts.setupRequired(session.owner) ? 'empty' : 'locked'
+}
+
+// The native panel writes through a separate SQLite connection. Recheck
+// on every request, before a socket upgrade, and while a client is idle.
+function syncAssistant(session) {
+  if (session?.accountState && session.accountState !== assistantState(session)) {
+    switchAssistant(session, null, true)
+  }
+  return session
+}
+
+function switchAssistant(session, next, passive = false) {
+  // A login may still own active streams, speech grants and callbacks for
+  // the outgoing account. A new account never inherits any of those.
+  delete session.voiceGrant
+  session.omni?.stop('管家账号已切换，通话已结束。')
+  session.remoteChat?.abort()
+  session.ephemeral?.abort()
+  memberAgents.get(session)?.abort()
+  memberAgents.delete(session)
+  delete session.remoteChat
+  delete session.ephemeral
+  session.suggestions?.clear()
+  session.pendingActions?.clear()
+  chatVoice.clear(session)
+  childActivity.cancel(session)
+  cameraTools.cancel(session)
+  haimababi?.cancel(session)
+  kudouding?.cancel(session)
+  session.assistant = next
+  session.accountState = assistantState(session)
+  session.sessionStamp = nonce()
+  if (passive) streams.emit('account-changed', { sessionStamp: session.sessionStamp }, session)
+  streams.close(session)
+}
+
+async function handleAccount(request, response, site, id, session) {
+  if (!session) return send(response, 401, { error: '请先连接 Home Assistant。' })
+  const stamp = session.sessionStamp
+  const secure = Boolean(site.secure || site.origin === origin)
+  const view = () => accounts.view(session, secure)
+  const check = () => checkAccountStamp(session, stamp)
+  const input = request.method === 'POST' ? await body(request, 2048) : null
+  check()
+  if (['list', 'create', 'reset', 'delete'].includes(input?.action)) {
+    return send(response, 403, { error: '账号管理仅限电脑控制后台的「管家配置 → 账号中心」。' })
+  }
+  // Locking only revokes access to this session. It must still work if HA
+  // goes offline while somebody is handing the device to another person.
+  if (input?.action !== 'lock') {
+    const identity = await identifyMember(session)
+    check()
+    if (identity.unavailable || !session.owner) {
+      if (request.method !== 'GET') return send(response, 503, { error: '暂时无法核实家庭成员身份。' })
+      const account = accounts.resolve(session)
+      return send(response, 200, { available: false, secure, sessionStamp: stamp,
+        locked: Boolean(session.owner && !account), protected: Boolean(session.owner && account?.protected !== false),
+        name: '', preferences: {} })
+    }
+  }
+  if (request.method === 'GET') return send(response, 200, view())
+  if (input?.sessionStamp !== stamp) return send(response, 409, { error: '登录已变化，请刷新页面。' })
+  const { action } = input
+  const fields = { login: ['name', 'password'], lock: [],
+    changePassword: ['oldPassword', 'password'], preferences: ['preferences'] }
+  if (typeof action !== 'string' || !Object.hasOwn(fields, action) ||
+      Object.keys(input).some(key => !['action', 'sessionStamp', ...fields[action]].includes(key))) {
+    return send(response, 400, { error: '账号操作参数无效。' })
+  }
+  if (action === 'preferences') {
+    accounts.preferences(session, input.preferences)
+    return send(response, 200, view())
+  }
+  if ((!secure && action !== 'lock') || (site.remote && action === 'changePassword')) {
+    return send(response, 403, { error: '请使用家中 HTTPS 看板或控制端修改密码，登录需使用 HTTPS 或控制端。' })
+  }
+  if (action === 'lock' && !accounts.resolve(session)?.protected) {
+    return send(response, 409, { error: '请先为默认账号设置名称和密码。' })
+  }
+  if (session.appSession && action === 'lock') {
+    response.setHeader('Set-Cookie', cookie(site, sessionCookie, '', 0))
+    await endSession(id, session)
+    return send(response, 200, { locked: true, sessionStamp: nonce() })
+  }
+  if (session.appSession && action === 'login') {
+    return send(response, 409, { error: '请先锁定当前账号，再登录其他账号。' })
+  }
+  const next = action === 'lock' ? null : await accounts.authenticate(session, input, check)
+  // A password change invalidates the previous version immediately, including
+  // in the delegated session's own guard. Only this request may advance it.
+  if (session.appSession && action === 'changePassword') session.assistant = next
+  check()
+  const newId = logins.rotate(id, session)
+  switchAssistant(session, next)
+  response.setHeader('Set-Cookie', cookie(site, sessionCookie, newId, Math.ceil((session.mustEndAt - Date.now()) / 1000)))
+  if (action === 'changePassword') {
+    for (const [otherId, other] of sessions) {
+      if (other === session || other.owner !== session.owner) continue
+      if (other.assistant?.owner !== next.owner) continue
+      if (other.appSession) void endSession(otherId, other).catch(() => {})
+      else switchAssistant(other, null, true)
+    }
+  }
+  return send(response, 200, view())
+}
+
+async function memberContext(session) {
+  const stamp = session.sessionStamp
+  const identity = await identifyMember(session)
+  checkAccountStamp(session, stamp)
+  const account = accounts.resolve(session)
+  if (session.owner && !account) throw new HomeAssistantError('请先登录管家账号。', 423)
+  if (identity.unavailable) {
+    // An unverifiable login never inherits a household or personal transcript.
+    session.ephemeral ??= makeButler('guest', null, null)
+    return { chat: session.ephemeral, memory: null }
+  }
+  const { owner } = account
   session.ephemeral = null
   const memory = memoryStore.manager.forMember(owner, identity.isAdmin)
-  if (!memberAgents.has(owner)) memberAgents.set(owner, makeButler(owner, memory))
-  return { chat: memberAgents.get(owner), memory, isAdmin: identity.isAdmin }
+  if (session.site.remote) {
+    session.remoteChat ??= createResidentButler({
+      getPersona: personas.current, sessionKey: owner, memoryStore, memberMemory: memory,
+      toolCatalog: cameraTools.catalog, allowedTools: remote.policy.tools, allowPatrol: false,
+    })
+    return { chat: session.remoteChat, memory, owner, isAdmin: false }
+  }
+  if (!memberAgents.has(session)) memberAgents.set(session, makeButler(owner, memory))
+  return { chat: memberAgents.get(session), memory, owner, isAdmin: identity.isAdmin }
 }
 
 daemon = createHomeAssistantDaemon({
   memoryStore,
-  project: catalog.project,
+  project: water ? snapshot => withWater(projectHA(snapshot), water.cached()) : projectHA,
+  ignorePhilips: Boolean(water),
   butler,
   onAlert: (record) => broadcastEvent('patrol', record),
   onStateChange: (eventData, { cachedSnapshot }) => {
@@ -388,6 +610,7 @@ scheduler = createScheduler({
 
 void pluginHost.loadAllEnabled().catch(() => {})
 daemon.start()
+water?.start()
 scheduler.start()
 updateReports()
 const reportTimer = setInterval(updateReports, 5 * 60_000)
@@ -398,15 +621,30 @@ function updateReports(snapshot) {
   catch { console.warn('家庭简报暂时无法更新。') }
 }
 
-async function getDevices(session, options) {
+function getDevices(session, options) {
+  return readInventory(session, water, () => getHADevices(session, options), options)
+}
+
+function dashboardDevices(session, options) {
+  return readInventory(session, water, () => deviceState.read(session, options), options)
+}
+
+async function getHADevices(session, options) {
   const start = performance.now()
   const scope = session.site.remote
   try {
-    const snapshot = await withHomeAssistant(session, token => readDevices(token,
-      { ...options, project: catalog.project, visibleOnly: true, includeDiagnostics: !scope && Boolean(options?.includeDiagnostics) }))
+    const snapshot = await withHomeAssistant(session, async token => {
+      const devices = await readDevices(token,
+        { ...options, project: (snapshot, raw) => projectMemberDevices(snapshot, raw, session),
+          visibleOnly: true, includeDiagnostics: !scope && Boolean(options?.includeDiagnostics) })
+      requireSession(session)
+      const visible = scope ? remote.policy.restrict(devices) : devices
+      if (options?.groupCameras) applyCameraGroups(visible, await readCameraGroups(token, visible, options.signal))
+      return visible
+    })
     requireSession(session)
     metrics.record('ha_fresh', performance.now() - start)
-    return scope ? remote.policy.restrict(snapshot) : snapshot
+    return snapshot
   } catch (error) {
     metrics.record('ha_fresh', performance.now() - start, error.status === 504 ? 'timeout' : 'error')
     throw error
@@ -423,43 +661,6 @@ async function* visionFrames(session, entityId, signal, snapshot) {
   yield* cameraFrames(token, snapshot, entityId, signal)
 }
 
-async function viewOnce(session, context, question, interrupted) {
-  if (session.looking) throw new HomeAssistantError('管家正在看图，请稍后再试。', 409)
-  if (session.ended) throw new HomeAssistantError('登录已结束，请重新连接。', 401)
-  if (question.childActivity) {
-    session.looking = true
-    try { return await childActivity.inspect(session, question.message, interrupted) }
-    finally { session.looking = false }
-  }
-  session.cameraPlayback ??= new AbortController()
-  const signal = AbortSignal.any([
-    interrupted, session.cameraPlayback.signal,
-    AbortSignal.timeout(Math.max(0, session.mustEndAt - Date.now())),
-  ])
-  session.looking = true
-  try {
-    signal.throwIfAborted()
-    const snapshot = await getDevices(session, { signal })
-    return await inspectCamera(context, question, {
-      snapshot, signal, ask: vision.ask,
-      frames: entityId => visionFrames(session, entityId, signal, snapshot),
-    })
-  } catch (error) {
-    if (signal.aborted && !interrupted.aborted) throw new HomeAssistantError('登录已结束，请重新连接。', 401)
-    throw error
-  } finally {
-    session.looking = false
-  }
-}
-
-async function viewFromChat(response, session, question) {
-  const disconnected = new AbortController()
-  response.once('close', () => disconnected.abort())
-  if (response.destroyed) disconnected.abort()
-  const { answer, label } = await viewOnce(session, session, question, disconnected.signal)
-  return { answer, tools: [cameraTool.name], ...(label && { cameraLabel: label }) }
-}
-
 async function respondWithVision(request, response, session) {
   const input = await body(request)
   if (response.destroyed) return
@@ -472,7 +673,31 @@ async function respondWithVision(request, response, session) {
       Object.keys(input).some(key => !['message', 'entityId', 'sessionStamp'].includes(key))) {
     return send(response, 400, { error: '请选择摄像头并提供不超过 1,000 字的问题。' })
   }
-  const { answer } = await viewFromChat(response, session, { message, entityId })
+  // Explicit, user-selected video source for older clients, independent of chat.
+  if (session.looking) throw new HomeAssistantError('管家正在看图，请稍后再试。', 409)
+  const disconnected = new AbortController()
+  response.once('close', () => disconnected.abort())
+  session.cameraPlayback ??= new AbortController()
+  const signal = AbortSignal.any([disconnected.signal, session.cameraPlayback.signal,
+    AbortSignal.timeout(Math.max(0, session.mustEndAt - Date.now()))])
+  let answer
+  session.looking = true
+  try {
+    let image
+    for await (const jpeg of visionFrames(session, entityId, signal)) {
+      image = jpeg
+      break
+    }
+    checkAccountStamp(session, input.sessionStamp)
+    if (image) answer = await vision.ask(message, image, signal, () => checkAccountStamp(session, input.sessionStamp))
+    checkAccountStamp(session, input.sessionStamp)
+    if (!answer) throw new HomeAssistantError('未能获取摄像头画面。', 502)
+  } catch (error) {
+    if (signal.aborted && !disconnected.signal.aborted) throw new HomeAssistantError('登录或设备授权已变化。', 401)
+    throw error
+  } finally {
+    session.looking = false
+  }
   if (!response.destroyed) send(response, 200, { answer })
 }
 
@@ -594,10 +819,11 @@ function approvals(session) {
 
 function controlRuntime(session, member, approval = null) {
   const { store, notify } = approvals(session)
+  const stamp = session.sessionStamp
   return {
     ...provider(session, approval),
     createPendingAction: input => {
-      requireSession(session)
+      checkAccountStamp(session, stamp)
       const record = store.createPendingAction(input)
       if (!session.site.remote) notify(record)
       return record
@@ -607,7 +833,7 @@ function controlRuntime(session, member, approval = null) {
       if (audit.outcomeStatus !== 'updated' || audit.source === 'schedule_approved' || member === null) return
       // Learning is optional. A failed observation must never cause a device retry.
       const record = memory => {
-        if (!session.ended && session.mustEndAt > Date.now()) memory?.observe(audit)
+        if (stamp === session.sessionStamp && isCurrent(session)) memory?.observe(audit)
       }
       try {
         if (member) record(member)
@@ -618,32 +844,44 @@ function controlRuntime(session, member, approval = null) {
 }
 
 async function handleDeviceControl(request, response, session) {
+  const stamp = session.sessionStamp
   const input = await body(request, 2048)
   if (!input || typeof input !== 'object' || Array.isArray(input)) return send(response, 400, { error: '无效的设备操作。' })
   if ((session.site.remote || input.sessionStamp !== undefined) && input.sessionStamp !== session.sessionStamp) {
     return send(response, 403, { error: '请刷新设备列表。' })
   }
   const { sessionStamp, operationId, ...command } = input
-  await verifyMember(session)
-  const snapshot = await getDevices(session)
+  const philipsOnly = Boolean(water && (isWaterId(command.deviceId) || command.action === 'set_preset'))
+  if (philipsOnly) {
+    requireSession(session)
+    if (!waterAccess(session) || !isWaterId(command.deviceId) || sessionStamp !== session.sessionStamp || !operationId) {
+      throw new HomeAssistantError('请在本机或家庭 HTTPS 看板刷新净水器后再操作。', 403)
+    }
+  } else await verifyMember(session)
+  const snapshot = philipsOnly ? await getDevices(session, { philipsOnly }) : await getHADevices(session)
   prepareDeviceControl(snapshot, command)
-  requireSession(session)
-  const scope = session.site.remote ? [session.owner, session.site.origin, session.sessionStamp] : commandScope(session)
-  const result = await commands.submit(scope, command, operationId,
-    () => executeDeviceControl(snapshot, command, controlRuntime(session)))
+  checkAccountStamp(session, stamp)
+  const scope = session.site.remote ? [session.owner, session.site.origin, session.sessionStamp] :
+    philipsOnly ? [session.site.origin, session.sessionStamp] : commandScope(session)
+  const result = await commands.submit(scope, command, operationId, () => {
+    checkAccountStamp(session, stamp)
+    return executeDeviceControl(snapshot, command, controlRuntime(session, philipsOnly ? null : undefined))
+  })
   requireSession(session)
   return send(response, result.status === 'pending_confirmation' ? 202 : 200, result)
 }
 
 async function handleProactive(request, response, session) {
+  const stamp = session.sessionStamp
   const post = request.method === 'POST'
   const input = post ? await body(request, 2048) : null
   if (post && input?.sessionStamp !== session.sessionStamp) {
     return send(response, 401, { error: '登录已切换，请刷新页面。' })
   }
-  const { memory } = await memberContext(session)
+  const { memory, owner } = await memberContext(session)
+  checkAccountStamp(session, stamp)
   if (!memory) return send(response, 503, { error: '暂时无法确认家庭成员身份。' })
-  const context = { session, memory, store: memoryStore }
+  const context = { session, owner, commandScope: commandScope(session), memory, store: memoryStore }
   const getSnapshot = () => getDevices(session, { signal: AbortSignal.timeout(12_000) })
   if (post) {
     const controls = controlRuntime(session, null)
@@ -656,14 +894,16 @@ async function handleProactive(request, response, session) {
     return send(response, 200, result)
   }
   let snapshot = null
-  try { snapshot = await deviceState.read(session, { signal: AbortSignal.timeout(12_000) }) }
+  try { snapshot = await dashboardDevices(session, { signal: AbortSignal.timeout(12_000) }) }
   catch (error) { if (error.status === 401) throw error }
-  if (session.ended || session.mustEndAt <= Date.now()) return send(response, 401, { error: '请重新连接。' })
+  checkAccountStamp(session, stamp)
   return send(response, 200, memoryStore.proactive.list({ ...context, snapshot }))
 }
 
 async function respondToChat(request, response, session, site, url) {
+  const stamp = session.sessionStamp
   const input = await body(request)
+  checkAccountStamp(session, stamp)
   if ((site.remote || input?.sessionStamp !== undefined) && input?.sessionStamp !== session.sessionStamp) {
     return send(response, 401, { error: '登录已切换，请刷新页面。' })
   }
@@ -676,44 +916,40 @@ async function respondToChat(request, response, session, site, url) {
   if (mode !== undefined && mode !== 'steer' && mode !== 'followUp') {
     return send(response, 400, { error: '无效的消息插入模式。' })
   }
-  const question = !mode && (childActivity.question(session, session, message) ?? cameraRequest(session, message))
-  const secure = site.secure || site.origin === origin
   const samePage = !url.search && (!request.headers['sec-fetch-site'] || request.headers['sec-fetch-site'] === 'same-origin')
-  const canInspect = (!site.remote || remote.policy.vision) && secure && samePage && vision.configured && input.sessionStamp === session.sessionStamp
+  if (!samePage) return send(response, 403, { error: '请从家庭管家对话页发起请求。' })
+  const offerTools = !mode && canUseCameraAgent(site) && input.sessionStamp === stamp
   const speak = input.speak === true && !mode && samePage && canUseVoice(site) &&
     speechOutput.configured && input.sessionStamp === session.sessionStamp
   const finalReply = result => speak && isCurrent(session) ? chatVoice.prepareReply(session, result) : result
-  // Clear requests can go straight to Qwen, even with no text model. For
-  // ambiguous wording the resident can elect the same zero-argument tool.
-  if (question?.intent === 'direct') {
-    if (site.remote && !remote.policy.vision) return send(response, 403, { error: '远程画面未开启。' })
-    if (!secure || !samePage) return send(response, 403, { error: '请通过 HTTPS 或本机回环地址的家庭管家对话页看图。' })
-    if (!vision.configured) return send(response, 503, { error: '请先配置阿里云百炼。' })
-    if (!canInspect) return send(response, 401, { error: '登录已切换，请刷新页面。' })
-    const result = await viewFromChat(response, session, question)
-    if (!response.destroyed) send(response, 200, finalReply(result))
-    return
-  }
   const thinking = input.thinking === true
   const stream = !mode && thinking && request.headers.accept?.split(',').some((part) => part.trim() === 'application/x-ndjson')
   const writeEvent = (event) => {
-    if (response.destroyed) return
+    if (response.destroyed || stamp !== session.sessionStamp) return
     if (!response.headersSent) {
       response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
     }
     response.write(`${JSON.stringify(event)}\n`)
   }
+  let turnTools
+  const disconnected = new AbortController()
+  const abort = () => disconnected.abort()
+  response.once('close', abort)
   try {
     let snapshot
     const { chat, memory } = await memberContext(session)
+    checkAccountStamp(session, stamp)
+    if (response.destroyed) return
+    if (offerTools) turnTools = cameraTools.turn(session, session, message, disconnected.signal)
     const controls = controlRuntime(session, memory)
     const result = await chat.send({
       message,
       thinking,
       mode,
-      inspectCamera: canInspect && question ? () => viewFromChat(response, session, question) : undefined,
+      turnTools,
       onReasoning: stream ? (text) => writeEvent({ type: 'reasoning', text }) : undefined,
-      getDevices: () => (snapshot ??= getDevices(session, { includeDiagnostics: true })),
+      getDevices: options => options?.philipsOnly && water ? getDevices(session, options)
+        : (snapshot ??= getDevices(session, { includeDiagnostics: true, signal: options?.signal })),
       getDiagnostics: site.remote ? undefined : (device, options) => withHomeAssistant(session, (token) => readDeviceDiagnostics(token, device, options)),
       setHumidity: async (entityId, humidity, options) => {
         try {
@@ -739,19 +975,25 @@ async function respondToChat(request, response, session, site, url) {
       createPendingAction: controls.createPendingAction,
       recordAudit: controls.recordAudit,
     })
+    checkAccountStamp(session, stamp)
     if (result.historyChanged) stopOutdatedCalls()
     if (result.queued) {
       return send(response, 202, result)
     }
-    if (!memory && !result.tools?.includes(cameraTool.name)) result.memoryWarning = '暂时无法确认家庭成员身份，本次仅使用临时对话，未读取或写入记忆。'
+    if (!memory && !result.cameraLabel) result.memoryWarning = '暂时无法确认家庭成员身份，本次仅使用临时对话，未读取或写入记忆。'
     if (response.destroyed) return
     const reply = finalReply(result)
     if (stream) writeEvent({ type: 'result', ...reply })
     else send(response, 200, reply)
   } catch (error) {
+    if (stamp !== session.sessionStamp && !response.headersSent) {
+      return send(response, 409, { error: '管家账号已切换。' })
+    }
     if (!response.headersSent) throw error
     writeEvent({ type: 'error', ...errorResponse(error) })
   } finally {
+    response.off('close', abort)
+    turnTools?.close()
     if (stream && response.headersSent && !response.destroyed) response.end()
   }
 }
@@ -773,7 +1015,12 @@ async function handlePluginAction(request, response) {
   }
 }
 
-function commandScope(session) { return [session.owner, session.site.origin] }
+function commandScope(session) {
+  const account = accounts.resolve(session)
+  const scope = [session.owner, session.site.origin]
+  if (!account && session.owner) return [...scope, 'locked', session.sessionStamp]
+  return account && account.owner !== session.owner ? [...scope, account.owner] : scope
+}
 
 function createMemberSchedule(session, input, now) {
   requireSession(session)
@@ -965,6 +1212,27 @@ async function route(request, response, site) {
   }
 
   if (method === 'GET' || method === 'HEAD') {
+    if (url.pathname.startsWith('/auth/app/')) {
+      if (method !== 'GET' || site.origin !== origin || request.socket?.remoteAddress !== local.host ||
+          Object.keys(request.headers).some(key => key === 'forwarded' || key === 'x-real-ip' || key.startsWith('x-forwarded-'))) {
+        return send(response, 403, { error: '请在电脑控制后台发起授权。' })
+      }
+      if (url.pathname === '/auth/app/setup') {
+        const appFlow = appGrant.consume(url.searchParams.get('ticket'))
+        return redirect(response, oauth.begin(response, site, { appFlow }))
+      }
+      const success = url.pathname === '/auth/app/complete' && appGrant.status().owner
+      response.writeHead(success ? 200 : 400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      return response.end(success ? '默认连接已授权。请回到电脑控制后台的账号中心，点击「刷新」。可以关闭此页。' :
+        '默认连接未完成。请回到电脑控制后台的账号中心重新授权。')
+    }
+    if (site.remote && url.pathname === ANDROID_LINKS_PATH) {
+      if (url.search) return send(response, 404, { error: '这个页面不存在。' })
+      const content = remote.policy.android.assetLinks
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(content) })
+      response.end(method === 'HEAD' ? undefined : content)
+      return
+    }
     // Bootstrap trust only over the existing private HTTPS service or loopback.
     // Serve the parsed DER certificate, never files from the key directory.
     if (url.pathname === '/household-lan.cer' && lan?.publicCertificate && (site.secure || site.origin === origin)) {
@@ -1000,13 +1268,30 @@ async function route(request, response, site) {
 
   const browserCookies = cookies(request, site)
   const id = browserCookies.get(sessionCookie)
-  const session = sessionFor(id, site, method === 'POST')
+  const session = syncAssistant(sessionFor(id, site, method === 'POST'))
+  if (url.pathname === '/api/app/login' && method === 'POST') {
+    if (session || url.search) return send(response, 409, { error: '连接已变化，请刷新后重试。' })
+    return appLogin.login(request, response, site)
+  }
+  if (session?.appSession && (url.pathname.startsWith('/api/remote/') || url.pathname.startsWith('/api/trusted/') ||
+      url.pathname === '/api/catalog')) {
+    return send(response, 403, { error: '默认连接不能用于管理设备授权。' })
+  }
   const stamp = request.headers['x-dashboard-session']
   if (stamp && session && stamp !== session.sessionStamp) {
     return send(response, 401, { error: '登录已切换，请重新打开管家。' })
   }
+  if (url.pathname === '/api/account' && ['GET', 'POST'].includes(method)) {
+    return handleAccount(request, response, site, id, session)
+  }
   if (url.pathname.startsWith('/api/trusted/')) return trusted.route(request, response, site, url, id, session)
   const catalogAvailable = runtimeMode === 'hybrid' && !site.remote && (site.secure || site.origin === origin)
+  if (catalogAvailable && url.pathname.startsWith('/api/direct/kudouding/')) {
+    return kudouding.route(request, response, session, url)
+  }
+  if (catalogAvailable && url.pathname.startsWith('/api/direct/haimababi/')) {
+    return haimababi.route(request, response, session, url)
+  }
   if (catalogAvailable && url.pathname === '/api/direct/tplink/activity') {
     return childActivity.route(request, response, session, url)
   }
@@ -1017,7 +1302,7 @@ async function route(request, response, site) {
     return direct.route(request, response, session, url)
   }
   if (url.pathname === '/api/camera-settings' && ['GET', 'POST'].includes(method)) {
-    return handleCameraSettings(request, response, session, { site, origin, memberContext: adminContext })
+    return handleCameraSettings(request, response, session, { site, origin, memberContext: adminContext, project: projectHA })
   }
   if (url.pathname === '/api/system/status' && method === 'GET' && !site.remote) {
     requireSession(session)
@@ -1058,21 +1343,39 @@ async function route(request, response, site) {
     if (url.pathname === '/api/health') return send(response, 200, { service: 'household-dashboard', status: 'ok' })
     if (url.pathname === '/auth/login') {
       const view = url.searchParams.get('view')
-      const destination = ['capabilities', 'memory'].includes(view) ? '/#' + view : '/'
+      const destination = ['capabilities', 'memory', 'account'].includes(view) ? '/#' + view : '/'
       return redirect(response, session ? destination : oauth.begin(response, site, { destination }))
     }
     if (url.pathname === '/auth/callback') return oauth.finishLogin(response, url.searchParams, browserCookies, site)
     if (url.pathname === '/api/session') {
-      const access = site.remote ? { remote: true } : remote && site.setup ? { remoteSetup: true } : {}
+      const access = session?.appSession ? { appSession: true } :
+        site.remote ? { remote: true } : remote && site.setup ? { remoteSetup: true } : {}
       Object.assign(access, trusted.describe(site, id, session))
-      if (!session) return send(response, 200, { authenticated: false, ...access })
+      if (!session) {
+        const app = request.headers['user-agent']?.includes('HouseholdAndroid/1') && appLogin.describe(site)
+        return send(response, 200, { authenticated: false, ...app, ...access })
+      }
       const { name, greeting } = personas.current()
+      if (catalogAvailable && !session.owner && (haimababiProvider.version() || kudoudingProvider.version())) await identifyMember(session)
+      const directCamera = catalogAvailable && tplinkCamera.authorization(session)
+      const babyCamera = catalogAvailable && haimababi.authorization(session)
+      const nurseryCamera = catalogAvailable && kudouding.authorization(session)
       return send(response, 200, {
         authenticated: true,
+        accounts: true,
         dashboardVersion: 3,
-        ...(catalogAvailable && { catalog: true }),
-        ...(catalogAvailable && tplinkCamera.describe(session)),
+        ...(water && waterAccess(session) && { philipsDirect: true }),
+        ...(catalogAvailable && !session.appSession && { catalog: true }),
+        ...((directCamera || babyCamera || nurseryCamera) && { cameraLayout: cameras.layout }),
+        ...(nurseryCamera && { kudoudingCamera: true, kudoudingPtz: cameras.kudoudingPtz,
+          kudoudingCameraName: catalog.names.lookup('kudouding', nurseryCamera) }),
+        ...(directCamera && { tplinkCamera: true, tplinkPtz: cameras.ptz, tplinkAutoplay: cameras.tplinkAutoplay,
+          tplinkCameraName: catalog.names.lookup('tplink', directCamera) }),
+        ...(babyCamera && { haimababiCamera: true, haimababiCameraName: catalog.names.lookup('haimababi', babyCamera) }),
         ...(catalogAvailable && { childActivity: childActivity.describe(session) }),
+        agentCamera: !canUseCameraAgent(site) ? 'off' :
+          (directCamera && cameras.ptz || nurseryCamera && cameras.kudoudingPtz) && cameras.agentCamera === 'ptz' ? 'ptz' : 'read',
+        visionMinutes: canUseCameraAgent(site) && !site.remote ? cameras.visionMinutes : 0,
         ...access,
         persona: { name, greeting },
         sessionStamp: session.sessionStamp,
@@ -1082,11 +1385,11 @@ async function route(request, response, site) {
         ttsConfigured: canUseVoice(site) && speechOutput.configured,
         omniConfigured: canUseVoice(site) && voiceCall.configured,
         callModel: voiceCall.model,
-        visionConfigured: (!site.remote || remote.policy.vision) && vision.configured && (site.secure || site.origin === origin),
+        visionConfigured: canUseCameraAgent(site) && vision.configured,
         omniVoices,
         omniDefaultVoice: voiceCall.defaultVoice,
         ...(site.remote ? { pendingActionsCount: approvals(session).store.listPendingActions().length } : {
-          butler: (memberAgents.get(session.owner) || session.ephemeral || butler).status(),
+          butler: (memberAgents.get(session) || session.ephemeral || butler).status(),
           daemon: daemon.status(),
           plugins: pluginHost.status(),
           scheduler: scheduler.status(),
@@ -1096,8 +1399,9 @@ async function route(request, response, site) {
       })
     }
     if (url.pathname === '/api/devices' && session) {
-      const snapshot = await deviceState.read(session, { force: url.searchParams.get('refresh') === '1' })
-      if (!site.remote) updateReports(snapshot)
+      const philipsOnly = Boolean(water && waterAccess(session) && url.searchParams.get('philips') === '1')
+      const snapshot = await dashboardDevices(session, { force: url.searchParams.get('refresh') === '1', philipsOnly })
+      if (!site.remote && !philipsOnly && !snapshot.haUnavailable) updateReports(snapshot)
       return send(response, 200, { ...snapshot, sessionStamp: session.sessionStamp })
     }
     if (url.pathname === '/api/proactive' && session && method === 'GET') return handleProactive(request, response, session)
@@ -1194,19 +1498,20 @@ async function route(request, response, site) {
     if (url.search || (request.headers['sec-fetch-site'] && request.headers['sec-fetch-site'] !== 'same-origin')) {
       return send(response, 403, { error: '请从家庭管家对话页查看画面。' })
     }
+    if (!cameraAgentEnabled) return send(response, 403, { error: '管家摄像头权限已关闭。' })
     if (!vision.configured) return send(response, 503, { error: '请先配置阿里云百炼。' })
     return respondWithVision(request, response, session)
   }
   if (method === 'POST' && url.pathname === '/api/memories' && session) {
     const input = await body(request, 4 * 1024 * 1024)
     if (input?.sessionStamp !== session.sessionStamp) return send(response, 401, { error: '登录已切换，请刷新页面。' })
-    const { memory, chat } = await settingsContext(session)
+    const { memory, chat, owner } = await settingsContext(session)
     if (!memory) return send(response, 503, { error: '暂时无法确认家庭成员身份，请稍后再试。' })
     if (chat.status().busy) return send(response, 409, { error: '管家正在回答，请回答结束后再修改记忆。' })
     const result = memory.manage(input)
     if (input.action === 'settings' && (input.voiceMemory === false || input.autoRemember === false)) {
       for (const current of sessions.values()) {
-        if (current.owner !== session.owner) continue
+        if (accounts.resolve(current)?.owner !== owner) continue
         delete current.voiceGrant
         if (current.omni?.personal) current.omni.stop('记忆授权已变更，请重新通话。')
       }
@@ -1223,7 +1528,7 @@ async function route(request, response, site) {
     const input = recognize ? null : await body(request, 512)
     const ownerStamp = recognize ? stamp : input?.sessionStamp
     if (ownerStamp !== session.sessionStamp) return send(response, 401, { error: '登录已切换，请刷新页面。' })
-    await verifyMember(session)
+    await verifyVoiceAccess(session)
     return recognize ? chatVoice.recognize(session, request, response) : chatVoice.synthesize(session, input, response)
   }
   if (method === 'POST' && (url.pathname === '/api/voice/memory-access' || url.pathname === '/api/voice/access')) {
@@ -1234,9 +1539,10 @@ async function route(request, response, site) {
     if (input?.sessionStamp !== session.sessionStamp) return send(response, 401, { error: '登录已切换，请刷新页面。' })
     const personal = url.pathname === '/api/voice/memory-access'
     let memory = null
-    if (personal && session.trusted) await verifyMember(session)
+    if (personal && session.trusted) await verifyVoiceAccess(session)
     if (personal) memory = (await memberContext(session)).memory
-    else await verifyMember(session)
+    else await verifyVoiceAccess(session)
+    checkAccountStamp(session, input.sessionStamp)
     if (personal && !memory?.preferences().voiceMemory) return send(response, 403, { error: '请先在记忆中心允许本人通话。' })
     if (session.omni) return send(response, 409, { error: '已有通话正在进行。' })
     // Bind the requesting tab to this login even if cookies change before upgrade.
@@ -1284,8 +1590,11 @@ function handleDashboard(request, response, site) {
     if (status === 401 && site) {
       const id = cookies(request, site).get(sessionCookie)
       const session = sessionFor(id, site)
-      if (session) endSession(id, session).catch(() => {})
-      response.setHeader('Set-Cookie', cookie(site, sessionCookie, '', 0))
+      // A late response to a retired cookie must not clear its replacement.
+      if (session) {
+        endSession(id, session).catch(() => {})
+        response.setHeader('Set-Cookie', cookie(site, sessionCookie, '', 0))
+      }
     }
     send(response, status, { error: message })
   })
@@ -1304,18 +1613,29 @@ function handleUpgrade(request, socket, head, site) {
   const reject = status => socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
   let access
   try {
-    access = voiceUpgrade(request, site, { origin, sessionFor, configured: voiceCall.configured, allowRemoteVoice: remote?.policy.voice })
+    access = voiceUpgrade(request, site, { origin, sessionFor: (...args) => syncAssistant(sessionFor(...args)),
+      configured: voiceCall.configured, allowRemoteVoice: remote?.policy.voice })
   } catch {
     return reject('503 Service Unavailable')
   }
   if (access.rejected) return reject(access.rejected)
   const { personal, session, member, voice } = access
+  const stamp = session.sessionStamp
+  const owner = accounts.resolve(session)?.owner
   let memory
   try {
     memory = createVoiceMemory({
       manager: memoryStore.manager, member,
-      history: personal ? memoryStore.recentTurns(session.owner, 6) : [],
-      active: () => isCurrent(session),
+      active: () => isCurrent(session) && stamp === session.sessionStamp &&
+        (!personal || accounts.resolve(session)?.owner === owner),
+      onHistoryChanged() {
+        if (!personal || !owner) return
+        for (const current of sessions.values()) {
+          if (accounts.resolve(current)?.owner !== owner) continue
+          // Notify the owner's tabs only. Each tab reloads under its own login.
+          streams.emit('chat-history', { sessionStamp: current.sessionStamp }, current)
+        }
+      },
     })
   } catch {
     return reject('503 Service Unavailable')
@@ -1324,16 +1644,19 @@ function handleUpgrade(request, socket, head, site) {
     const call = { personal, memory }
     const controls = controlRuntime(session, member)
     session.omni = call
-    const canView = (!site.remote || remote.policy.vision) && vision.configured
+    const canView = canUseCameraAgent(site) && vision.configured
     call.stop = voiceCall.start(client, {
       recordTiming: metrics.record,
       voice,
       memory,
       toolPolicy: site.remote ? remote.policy.tools : undefined,
       cameraFrames: canView ? (entityId, signal) => visionFrames(session, entityId, signal) : undefined,
-      askFrame: canView ? vision.ask : undefined,
-      cameraQuestion: text => childActivity.question(session, call, text) ?? cameraRequest(call, text),
-      inspectCamera: canView ? (question, signal) => viewOnce(session, call, question, signal) : undefined,
+      askFrame: canView ? async (question, jpeg, signal) => {
+        const scene = await vision.scene({ jpeg }, question, signal, () => requireSession(session))
+        return [scene.description, scene.answer].join(' ')
+      } : undefined,
+      createTurnTools: canUseCameraAgent(site)
+        ? (text, signal) => cameraTools.turn(session, call, text, signal) : undefined,
       getDevices: options => getDevices(session, options),
       controls: {
         callService: controls.callService,
@@ -1343,21 +1666,33 @@ function handleUpgrade(request, socket, head, site) {
         recordAudit: entry => controls.recordAudit({ ...entry, source: 'omni' }),
       },
       expiresAt: session.mustEndAt,
-      onClose() { if (session.omni === call) delete session.omni },
+      onClose() {
+        cameraTools.forget(call)
+        if (session.omni === call) delete session.omni
+      },
     })
   })
 }
 
 setInterval(() => {
   oauth.expire()
+  void appGrant.drain().catch(() => {})
   for (const id of sessions.keys()) sessionFor(id)
   stopOutdatedCalls()
 }, 30_000).unref()
+
+const accountTimer = setInterval(() => {
+  for (const [id, session] of sessions) {
+    if (session.appSession) sessionFor(id)
+    else syncAssistant(session)
+  }
+}, 1000).unref()
 
 let stopping = false
 function stop() {
   if (stopping) return
   stopping = true
+  clearInterval(accountTimer)
   clearInterval(reportTimer)
   deviceState.close()
   lan.close()
@@ -1365,12 +1700,16 @@ function stop() {
   daemon.stop()
   scheduler.stop()
   childActivity.close()
+  cameraTools.close()
   tplinkCamera?.close()
+  haimababi?.close()
+  kudouding?.close()
   streams.close()
   butler.abort()
   for (const agent of memberAgents.values()) agent.abort()
   Promise.allSettled([
     direct.close(),
+    water?.close(),
     commands.stop(),
     pluginHost.disposeAll(),
     ...[...sessions].map(([id, session]) => endSession(id, session)),
@@ -1394,7 +1733,7 @@ try {
     const { createPasskeys } = await import('./auth/passkeys.mjs')
     const { createVault } = await import('./auth/vault.mjs')
     const keys = await createPasskeys({
-      origin: config.origin, revoke, disconnect: logins.disconnect,
+      origin: config.origin, android: policy.android, revoke, disconnect: logins.disconnect,
       vault: createVault(settings.HOUSEHOLD_REMOTE_VAULT || undefined),
     })
     const auth = createRemoteAuth({ origin: config.origin, keys, oauth, ...logins })

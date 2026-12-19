@@ -247,10 +247,32 @@ test('denied permission releases pointer capture and offers a retry', async t =>
     ui.permission.reject(new DOMException('private detail', 'NotAllowedError'))
     await setImmediate()
     assert.match(ui.status.textContent, /权限被拒绝/)
+    assert.match(ui.status.textContent, /浏览器/)
     assert.ok(!ui.voice.busy && !ui.mic.disabled && !ui.mic.captured)
     assert.equal(ui.close.mock.callCount(), 1)
     assert.equal(ui.jsonRequest.mock.callCount(), 0)
 })
+
+for (const [name, hint] of [
+    ['NotAllowedError', /设置.*家庭管家.*权限/],
+    ['NotReadableError', /其他通话或录音.*更新家庭管家/],
+    ['NotFoundError', /未找到可用的麦克风/],
+]) {
+    test('Android hold gives actionable instructions for ' + name + ' and never sends audio', async t => {
+        const ui = fixture(t)
+        navigator.userAgent = 'Mobile HouseholdAndroid/1'
+        ui.touch('touchstart')
+        ui.permission.reject(new DOMException('private detail', name))
+        await setImmediate()
+        ui.touch('touchend')
+        assert.match(ui.status.textContent, hint)
+        assert.doesNotMatch(ui.status.textContent, /浏览器|private detail/)
+        assert.equal(ui.getUserMedia.mock.callCount(), 1)
+        assert.equal(ui.jsonRequest.mock.callCount(), 0)
+        assert.equal(ui.close.mock.callCount(), 1)
+        assert.ok(!ui.voice.busy && !ui.mic.disabled)
+    })
+}
 
 test('sliding up cancels on release, returning before release keeps the recording', async t => {
     const ui = fixture(t)

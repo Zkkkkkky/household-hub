@@ -7,7 +7,7 @@ Wire fields: https://github.com/hlhk2017/deerma_water/blob/
 
 from asyncio import Lock, timeout
 from contextlib import AsyncExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import re
 from secrets import token_hex
@@ -58,6 +58,7 @@ class ShadowState:
     timestamps: dict[str, int]
     version: int | None
     timestamp: int | None
+    pending_presets: dict[str, int] = field(default_factory=dict)
 
 
 def _broker_url(host: str) -> URL:
@@ -321,11 +322,25 @@ class PhilipsWaterShadow:
         for field, info in metadata.items():
             if isinstance(info, dict) and (stamp := _nonnegative_int(info.get("timestamp"))) is not None:
                 timestamps[field] = stamp
+        # The cloud can accept a preset long before the appliance reports it.
+        # Ignore an old desired value left over after a local panel change.
+        desired = _mapping(response.get("state"), "desired")
+        delta = _mapping(response.get("state"), "delta")
+        targets = _mapping(response.get("metadata"), "desired")
+        pending = {}
+        for field in _PRESETS:
+            code = _nonnegative_int(desired.get(field))
+            stamp = _nonnegative_int(_mapping(targets, field).get("timestamp"))
+            if (code is not None and _nonnegative_int(delta.get(field)) == code
+                    and stamp is not None and field in timestamps and stamp >= timestamps[field]
+                    and field in reported and str(reported[field]) != str(code)):
+                pending[field] = code
         return ShadowState(
             reported=reported,
             timestamps=timestamps,
             version=_nonnegative_int(response.get("version")),
             timestamp=_nonnegative_int(response.get("timestamp")),
+            pending_presets=pending,
         )
 
     async def async_publish_preset(self, mapping: dict[str, int]) -> None:

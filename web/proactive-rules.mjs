@@ -45,9 +45,9 @@ function targetsOf(snapshot) {
             const name = [device.name, entity.name].join(' ')
             const room = [entity.room, device.room, name].join(' ').match(rooms)?.[0]
             const variant = name.match(variants)?.[0]
-            const raw = [name, entity.room, device.room, entity.id].join(' ')
+            const raw = [name, entity.room, device.room, entity.id, device.originalName].join(' ')
             const blocked = device.controlBlocked || unsafe.test(raw) || sensitiveSwitchPattern.test(raw) ||
-                isSensitiveMemory([entity.room, device.room, name].join(' '))
+                isSensitiveMemory([entity.room, device.room, name, device.originalName].join(' '))
             const label = (room || '') + (variant || types[entity.domain])
             targets.push({ device, entity, room, variant, label, blocked })
         }

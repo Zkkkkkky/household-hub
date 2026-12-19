@@ -1,13 +1,17 @@
-"""One-time, exact ONVIF profile selection by the HA configuration owner."""
+"""ONVIF entity validation and initial profile selection by the HA owner."""
 
 import re
+
+
+def valid_camera_id(entity_id):
+    return isinstance(entity_id, str) and re.fullmatch(r"camera\.[a-z0-9_]{1,248}", entity_id) is not None
 
 
 def validate_profiles(profiles):
     if not isinstance(profiles, dict):
         raise ValueError("Expected a camera to entity registry ID mapping")
     for entity_id, source in profiles.items():
-        if (not isinstance(entity_id, str) or not re.fullmatch(r"camera\.[a-z0-9_]{1,248}", entity_id)
+        if (not valid_camera_id(entity_id)
                 or not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{32}", source)):
             raise ValueError("Expected an exact camera entity and its 32-digit registry ID")
     return dict(profiles)

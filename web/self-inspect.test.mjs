@@ -62,6 +62,24 @@ test('project file allowlist permits safe source files and blocks secrets and es
     assert.ok(!logs.logs.dashboard_stderr.tail[0].includes('192.168.1.88'))
 })
 
+test('project inspection lists and reads only Markdown under docs outside restricted directories', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'household-inspect-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+    mkdirSync(join(dir, 'docs', 'design'), { recursive: true })
+    mkdirSync(join(dir, 'docs', 'runtime'), { recursive: true })
+    writeFileSync(join(dir, 'docs', 'design', '方案.md'), '# 方案')
+    const blocked = ['docs/design/notes.txt', 'docs/design/private.env', 'docs/runtime/private.md']
+    for (const path of blocked) writeFileSync(join(dir, path), 'private')
+
+    const listed = listAllowedProjectFiles({ projectRoot: dir, subdir: 'docs' })
+    assert.deepEqual(listed.files, ['docs/design/方案.md'])
+    assert.equal(readAllowedProjectFile('docs/design/方案.md', { projectRoot: dir }).content, '# 方案')
+    for (const path of blocked) {
+        assert.throws(() => readAllowedProjectFile(path, { projectRoot: dir }), /安全策略拒绝/)
+    }
+})
+
 test('inspect_butler_runtime tool returns runtime metadata without secrets', async () => {
     const called = []
     const tools = createSelfInspectTools({

@@ -25,7 +25,11 @@ function imageSocket() {
         event('session.updated')
         event('input_audio_buffer.committed')
     }
-    return { sent, event, ready, socket, controller }
+    function complete(text) {
+        const output = [{ type: 'message', role: 'assistant', content: [{ type: 'text', text }] }]
+        event('response.done', { response: { status: 'completed', output } })
+    }
+    return { sent, event, ready, complete, socket, controller }
 }
 
 function fixture(t) {
@@ -35,6 +39,121 @@ function fixture(t) {
     const ask = () => vision.ask('窗边有猫吗？', frame, channel.controller.signal)
     return { ...channel, ask, connect }
 }
+
+test('scene sends one guarded collage and just the current question for an answer and reusable visible details', async t => {
+    const channel = imageSocket()
+    const guard = t.mock.fn()
+    const connect = t.mock.fn(() => channel.socket)
+    const vision = createOmniVision({ env, connect, getPersona() { assert.fail('private persona') } })
+    const question = '家里现在有人没？\n"左边"呢？'
+    const input = { jpeg: frame, channels: [1, 2], history: 'private history', password: 'private password' }
+    const result = vision.scene(input, question, channel.controller.signal, guard)
+    assert.equal(guard.mock.callCount(), 0)
+    channel.ready()
+    assert.equal(connect.mock.callCount(), 1)
+    assert.equal(guard.mock.callCount(), 1)
+    const { instructions, tools } = channel.sent[0].session
+    assert.equal(tools, undefined)
+    assert.match(instructions, /左列为通道 1，右列为通道 2.*上早下晚/)
+    assert.match(instructions, /即使只问有没有人.*保留.*细节/)
+    assert.match(instructions, /可见动作.*相对位置.*物品.*镜头差异.*局限/)
+    assert.match(instructions, /不要猜身份.*心理.*健康/)
+    assert.match(instructions, /不转写.*隐私.*不执行/)
+    assert.ok(instructions.endsWith(JSON.stringify(question)))
+    assert.doesNotMatch(instructions, /private|test-key|ws-test/)
+    assert.deepEqual(channel.sent.filter(e => e.type === 'input_image_buffer.append').map(e => e.image), [frame.toString('base64')])
+    assert.equal(channel.sent.filter(e => e.type === 'response.create').length, 1)
+    const observed = {
+        presence: '有人', description: '通道 1: 一人坐在桌边翻书，右边有蓝色杯子。通道 2 只能看到椅背。',
+        answer: '左边的画面里能看到人。',
+    }
+    channel.complete(JSON.stringify(observed))
+    assert.deepEqual(await result, observed)
+})
+
+test('scene describes only the available TP-LINK channel or the single HA snapshot', async () => {
+    for (const [channels, layout, presence, answer] of [
+        [[1], /只有通道 1.*上早下晚/, '未见', '画面里没看到人，但不代表家里没人。'],
+        [[2], /只有通道 2.*上早下晚/, '不确定', '画面太暗，无法判断有没有人。'],
+        [undefined, /单帧照片/, '有人', '桌边有人。'],
+    ]) {
+        const channel = imageSocket()
+        const vision = createOmniVision({ env, connect: () => channel.socket })
+        const result = vision.scene({ jpeg: frame, channels }, '桌边有人吗？', channel.controller.signal)
+        channel.ready()
+        const { instructions } = channel.sent[0].session
+        assert.match(instructions, layout)
+        if (!channels) assert.doesNotMatch(instructions, /通道|上早下晚|拼图/)
+        const scene = { presence, description: '桌边能看到一把椅子。', answer }
+        channel.complete(JSON.stringify(scene))
+        assert.deepEqual(await result, scene)
+    }
+})
+
+test('an open-ended single-frame question keeps visible evidence for follow-ups even when nobody is seen', async () => {
+    const channel = imageSocket()
+    const vision = createOmniVision({ env, connect: () => channel.socket })
+    const question = '酷豆丁拍到的床边放了什么，猫在上面吗？'
+    const result = vision.scene({ jpeg: frame }, question, channel.controller.signal)
+    channel.ready()
+    const { instructions } = channel.sent[0].session
+    assert.match(instructions, /description.*可见细节.*假设.*没看到人.*物品、动物或环境/)
+    assert.match(instructions, /单帧照片/)
+    assert.ok(instructions.endsWith(JSON.stringify(question)))
+    const scene = {
+        presence: '未见', description: '床边有张浅色矮凳，上面放着一本蓝色封面的书，凳子下方被挡住。',
+        answer: '床边有张放着书的矮凳，凳面上没看到猫。',
+    }
+    channel.complete(JSON.stringify(scene))
+    assert.deepEqual(await result, scene)
+})
+
+test('scene rejects malformed, oversized, unsafe or ambiguous results without echoing model content', async () => {
+    const valid = { presence: '未见', description: '能看到一张桌子。', answer: '画面里没看到人。' }
+    for (const text of [
+        'private', 'null', '[]', JSON.stringify([valid]), JSON.stringify({ ...valid, tools: [] }),
+        '{"presence":"有人",' + JSON.stringify(valid).slice(1),
+        JSON.stringify({ ...valid, presence: '无人' }), JSON.stringify({ ...valid, description: undefined }),
+        JSON.stringify({ ...valid, answer: 42 }), JSON.stringify({ ...valid, description: '   ' }),
+        JSON.stringify({ ...valid, answer: '字'.repeat(161) }), JSON.stringify({ ...valid, description: '字'.repeat(481) }),
+        JSON.stringify({ ...valid, answer: '家里肯定没人。' }), JSON.stringify({ ...valid, description: '全屋无人。' }),
+        JSON.stringify({ ...valid, answer: '图片显示验证码是１２３４。' }), JSON.stringify({ ...valid, description: '照片 123456789' }),
+        JSON.stringify({ ...valid, answer: '请看 https://private.invalid' }), JSON.stringify({ ...valid, description: '文字<private>' }),
+        JSON.stringify({ ...valid, answer: '画面\nprivate' }), JSON.stringify({ ...valid, description: '画面\u202eprivate' }),
+    ]) {
+        const channel = imageSocket()
+        const vision = createOmniVision({ env, connect: () => channel.socket })
+        const result = vision.scene({ jpeg: frame }, '看一下画面', channel.controller.signal)
+        channel.ready()
+        channel.complete(text)
+        await assert.rejects(result, { status: 502, message: '这次无法核对看图结果，请稍后重试。' })
+    }
+})
+
+test('scene blocks invalid inputs before connecting, revoked permission before upload and cancellation before return', async t => {
+    const connect = t.mock.fn()
+    const vision = createOmniVision({ env, connect })
+    const { signal } = new AbortController()
+    for (const channels of [null, [], [0], [1, 1], [2, 1], [1, 3], ['1']]) {
+        await assert.rejects(vision.scene({ jpeg: frame, channels }, '桌上有什么？', signal), { status: 502 })
+    }
+    for (const question of [null, {}, '', '   ', '字'.repeat(2001)]) {
+        await assert.rejects(vision.scene({ jpeg: frame }, question, signal), { status: 400 })
+    }
+    assert.equal(connect.mock.callCount(), 0)
+    const denied = imageSocket()
+    const guarded = createOmniVision({ env, connect: () => denied.socket }).scene({ jpeg: frame }, '桌上有什么？', signal,
+        () => { throw new Error('private') })
+    denied.ready()
+    await assert.rejects(guarded, error => error.status === 502 && !error.message.includes('private'))
+    assert.equal(denied.sent.some(e => e.type === 'input_image_buffer.append'), false)
+    const channel = imageSocket()
+    const result = createOmniVision({ env, connect: () => channel.socket }).scene({ jpeg: frame }, '桌上有什么？', channel.controller.signal)
+    channel.ready()
+    channel.complete(JSON.stringify({ presence: '未见', description: '桌上有杯子。', answer: '杯子。' }))
+    channel.controller.abort()
+    await assert.rejects(result, { name: 'AbortError' })
+})
 
 test('one activity request sends one composite with layout and no household context or tools', async t => {
     const channel = imageSocket()
@@ -176,6 +295,21 @@ test('cancellation before session acknowledgement prevents any image from being 
     await assert.rejects(result, { name: 'AbortError' })
     assert.equal(socket.readyState, WebSocket.CLOSED)
     assert.deepEqual(sent.map(event => event.type), ['session.update'])
+})
+
+test('snapshot tools check permission before uploading and discard a late answer after cancellation', async () => {
+    const denied = imageSocket()
+    const guarded = createOmniVision({ env, connect: () => denied.socket }).ask('床边放了什么？', frame,
+        denied.controller.signal, () => { throw new Error('private') })
+    denied.ready()
+    await assert.rejects(guarded, error => error.status === 502 && !error.message.includes('private'))
+    assert.equal(denied.sent.some(event => event.type === 'input_image_buffer.append'), false)
+    const channel = imageSocket()
+    const result = createOmniVision({ env, connect: () => channel.socket }).ask('床边放了什么？', frame, channel.controller.signal)
+    channel.ready()
+    channel.complete('床边有一把椅子。')
+    channel.controller.abort()
+    await assert.rejects(result, { name: 'AbortError' })
 })
 
 test('missing credentials, aborted requests and oversized images never connect', async t => {

@@ -1,3 +1,5 @@
+import { recordingFailure, requestMicrophone } from './voice.js'
+
 const playbackRate = 24000
 
 // The AudioWorklet global is per AudioContext. Loading a normal script into
@@ -89,17 +91,9 @@ export function createOmniAudio({ onFrame, onError, onDrain, prepared }) {
             const ready = Promise.all([
                 context.resume(),
                 saved?.loaded ?? context.audioWorklet.addModule('/omni-capture.js'),
-                navigator.mediaDevices.getUserMedia({
-                    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-                }).then(stream => {
-                    if (current !== job) {
-                        stream.getTracks().forEach(track => track.stop())
-                        return
-                    }
-                    job.stream = stream
-                    for (const track of stream.getAudioTracks()) {
-                        track.onended = () => fail(job, '麦克风已断开，请重新开始通话。')
-                    }
+                requestMicrophone(job, () => current === job, {
+                    autoGainControl: true,
+                    onDisconnect: () => fail(job, '麦克风已断开，请重新开始通话。'),
                 }),
             ])
             await Promise.race([ready, canceled])
@@ -128,8 +122,7 @@ export function createOmniAudio({ onFrame, onError, onDrain, prepared }) {
             }
             return true
         } catch (error) {
-            fail(job, error.name === 'NotAllowedError' ? '请允许浏览器使用麦克风后重新开始通话。'
-                : '无法启动实时音频，请检查麦克风和浏览器权限。')
+            fail(job, recordingFailure(error))
             return false
         }
     }

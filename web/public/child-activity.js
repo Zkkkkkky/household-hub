@@ -1,5 +1,6 @@
+import { cameraChatAccess } from './camera-ptz.js'
+
 const endpoint = '/api/direct/tplink/activity'
-const privacy = '每次识别会把两个镜头的几帧画面拼成一张图发给阿里云千问，按调用计费。只返回文字，不录制视频。'
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 
 // Reminders are private to the login that enabled them. Keep the latest
@@ -34,6 +35,7 @@ export function createChildActivity({ byId, session, busy, ask, manage, jsonRequ
     function render() {
         const login = current()
         const status = login?.childActivity
+        const { read, minutes } = cameraChatAccess(login)
         const enabled = status?.enabled === true
         const automatic = status?.mode === 'ask-auto'
         const last = status?.last
@@ -46,22 +48,26 @@ export function createChildActivity({ byId, session, busy, ask, manage, jsonRequ
         }
         if (enabled || !automatic || confirming?.login !== login || confirming?.minutes !== status?.minutes) confirming = null
         device.hidden = !login
-        byId('child-vision-info').hidden = !login
-        view.disabled = !status?.configured || busy()
+        view.disabled = !read || busy()
         toggle.hidden = !automatic || Boolean(confirming)
         toggle.disabled = stop.disabled = Boolean(saving) || (!enabled && !status?.configured)
         toggle.textContent = enabled ? '停止自动提醒' : '开启自动提醒'
         consent.hidden = !confirming
         byId('child-frequency').textContent = enabled ? '每 ' + status.minutes + ' 分钟检查一次' : ''
-        byId('child-privacy').textContent = status?.configured ? privacy : '请先在 Windows 管家配置中设置阿里云百炼。'
+        const privacy = read
+            ? '看图时画面发给阿里云千问，观察文字交给当前对话模型推理，两个模型都可能按次计费。管家不保存图片。' +
+                (minutes ? '本次会话内存中的摘要保留 ' + minutes + ' 分钟，可继续追问。' : '本轮结束后不保留观察摘要。')
+            : '对话看图暂不可用。请检查对话模型、百炼配置和管家摄像头工具权限。'
+        byId('child-privacy').textContent = login ? privacy : ''
         latest.hidden = !summary
         latest.textContent = summary
-        chat.hidden = !login || !status.configured
+        chat.hidden = !login || (!read && !enabled && !summary && !notice.textContent)
         chat.toggleAttribute('data-reminder', Boolean(summary))
         link.hidden = enabled
         stop.hidden = !enabled
-        const message = !login ? '' : notice.textContent || summary || (enabled ? '已开启小朋友提醒，正在查看双摄…' :
-            '询问小朋友在做什么时，双摄拼图会发给千问，按调用计费。')
+        const hint = read ? '管家可按需查看或对照摄像头，画面发给千问，按次计费。' +
+            (minutes ? minutes + ' 分钟内可追问。' : '') : ''
+        const message = !login ? '' : notice.textContent || summary || (enabled ? '已开启小朋友提醒，正在查看双摄…' : hint)
         const text = byId('child-chat-text')
         if (text.textContent !== message) text.textContent = message
     }
@@ -113,7 +119,7 @@ export function createChildActivity({ byId, session, busy, ask, manage, jsonRequ
 
     view.addEventListener('click', () => {
         const login = current()
-        if (login?.childActivity.configured && !busy()) ask('小朋友现在在干嘛？')
+        if (cameraChatAccess(login).read && !busy()) ask('请看看 TP-LINK 双摄，小朋友在做什么？')
     })
     link.addEventListener('click', () => { if (current()) manage() })
     stop.addEventListener('click', () => { if (current()?.childActivity.enabled) void change(false) })

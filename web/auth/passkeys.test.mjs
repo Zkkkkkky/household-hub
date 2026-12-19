@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { authenticator } from './test-helpers.mjs'
+import { androidApp, androidFingerprint } from './android-app.mjs'
 import { createPasskeys, PasskeyError } from './passkeys.mjs'
 import { createVault } from './vault.mjs'
 
@@ -12,6 +13,8 @@ const home = { owner: 'member-one', sessionId: 'local-session' }
 const second = { owner: 'member-two', sessionId: 'second-session' }
 const grant = { ...home, clientId: 'https://lan.example.com:8766/', refreshToken: 'sample-1' }
 const invalid = error => error instanceof PasskeyError && error.status === 403
+const cert = 'fbff'.repeat(16)
+const appOrigin = 'android:apk-key-hash:-__7__v_-__7__v_-__7__v_-__7__v_-__7__v_-_8'
 
 function store() {
   let snapshot = null
@@ -96,6 +99,58 @@ test('registration rejects unverified, mismatched, framed and out-of-origin data
   }
   await service.sweep()
   assert.deepEqual(events, variants.map((_, i) => ['revoke', 'test-' + i]))
+})
+
+test('Android links and the exact base64url app origin share one validated SHA-256 signing fingerprint', () => {
+  const canonical = Array(16).fill('FB:FF').join(':')
+  assert.equal(androidFingerprint(), '')
+  assert.equal(androidApp(''), null)
+  for (const value of [cert, canonical, canonical.toLowerCase()]) {
+    assert.equal(androidFingerprint(value), canonical)
+    const app = androidApp(value)
+    assert.equal(app.origin, appOrigin)
+    assert.deepEqual(JSON.parse(app.assetLinks), [{
+      relation: ['delegate_permission/common.get_login_creds'],
+      target: { namespace: 'android_app', package_name: 'cn.household.hub', sha256_cert_fingerprints: [canonical] },
+    }])
+  }
+  for (const value of [null, 42, [cert], ' ', cert + '\n', cert.slice(1), cert + '0', 'zz'.repeat(32),
+    canonical.replace(':', ''), canonical + ':', cert + ',' + cert, appOrigin]) {
+    assert.throws(() => androidApp(value), /SHA-256/)
+  }
+})
+
+test('only the selected app can register and sign in, keeping the web RP, user verification and signature checks', async t => {
+  const android = androidApp(cert)
+  const { service, phone, login, config } = await setup(t, { android })
+  const client = { origin: appOrigin }
+  const other = { origin: androidApp('aa'.repeat(32)).origin }
+  for (const [i, variant] of [
+    { client: other }, { client: { ...client, crossOrigin: true } }, { client, rp: 'example.com' }, { client, flags: 0x41 },
+  ].entries()) {
+    const { pairingId } = await service.begin({ ...grant, refreshToken: 'invalid-app-' + i })
+    const options = await service.registrationOptions(pairingId)
+    await assert.rejects(service.register(pairingId, phone.response(options, variant)), invalid)
+  }
+  const { pairingId } = await service.begin(grant)
+  const options = await service.registrationOptions(pairingId)
+  assert.equal(options.rp.id, 'hub.example.com')
+  const { code } = await service.register(pairingId, phone.response(options, { client }))
+  await assert.rejects(login({ client }), invalid)
+  await service.confirm({ ...home, pairingId, code })
+  for (const variant of [
+    { client: other }, { client: { origin: appOrigin + '=' } }, { client: { ...client, crossOrigin: true } },
+    { client, flags: 1 }, { client, rp: 'example.com' }, { client, badSignature: true },
+  ]) await assert.rejects(login(variant), invalid)
+  assert.equal((await login({ client })).owner, home.owner)
+  assert.equal((await login({ counter: 2 })).owner, home.owner)
+  await service.close()
+  const restored = await createPasskeys({ ...config, android: null })
+  t.after(() => restored.close())
+  const challenge = await restored.authenticationOptions()
+  await assert.rejects(restored.authenticate(challenge.challengeId, phone.response(challenge.options, { client, counter: 3 })), invalid)
+  const browser = await restored.authenticationOptions()
+  assert.equal((await restored.authenticate(browser.challengeId, phone.response(browser.options, { counter: 3 }))).owner, home.owner)
 })
 
 test('a non-default port binds WebAuthn to the full origin but keeps the DNS-only RP ID', async t => {

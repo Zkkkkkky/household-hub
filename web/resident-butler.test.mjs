@@ -34,29 +34,50 @@ function withAgentEnv(t) {
     })
 }
 
-test('camera delegation finishes in one round and keeps observations out of the resident and memory', async t => {
+test('the main agent reasons over private results, cannot save tool data, and releases per-turn tools', async t => {
     withAgentEnv(t)
     const store = createMemoryStore(':memory:')
     t.after(() => store.close())
     const requests = []
+    const call = (name, args) => streamCompletion({ tool_calls: [{
+        index: 0, id: name, type: 'function', function: { name, arguments: JSON.stringify(args) },
+    }] }, 'tool_calls')
     t.mock.method(globalThis, 'fetch', async (url, options) => {
         const body = JSON.parse(options.body)
         requests.push(body)
-        if (requests.length > 1) return streamCompletion({ content: '你好' })
-        return streamCompletion({ tool_calls: [{
-            index: 0, id: 'inspect', type: 'function', function: { name: 'inspect_camera', arguments: '{}' },
-        }] }, 'tool_calls')
+        body.runtimeToolNames = resident.listActiveToolNames()
+        if (requests.length === 1) return call('inspect_camera', {})
+        if (requests.length === 2) return call('remember_household_fact', { category: 'preference', key: '观察', value: '画面中的猫' })
+        if (requests.length === 3) return streamCompletion({ content: '猫正在晒太阳。' })
+        return streamCompletion({ content: '你好' })
     })
-    const resident = createResidentButler({ memoryStore: store, cameraConfigured: true })
-    const inspectCamera = t.mock.fn(async () => ({ answer: '画面中的猫', tools: ['inspect_camera'] }))
-    const reply = await resident.send({ message: '帮我看看猫在干嘛', inspectCamera })
+    const turnTools = {
+        private: false, label: '酷豆丁', prompt: '本次专用说明', check() {}, finish: t.mock.fn(),
+        tools: [{
+            name: 'inspect_camera', label: '查看', description: '观察', parameters: { type: 'object', properties: {} },
+            async execute() {
+                turnTools.private = true
+                return { content: [{ type: 'text', text: '画面中的猫' }], details: {} }
+            },
+        }],
+    }
+    const resident = createResidentButler({ memoryStore: store, toolCatalog: turnTools.tools })
+    const reply = await resident.send({ message: '帮我看看猫在干嘛', turnTools })
     assert.ok(requests[0].tools.some(tool => tool.function.name === 'inspect_camera'))
-    assert.equal(requests.length, 1)
-    assert.equal(inspectCamera.mock.callCount(), 1)
-    assert.equal(reply.answer, '画面中的猫')
+    assert.match(JSON.stringify(requests[0]), /本次专用说明/)
+    assert.match(JSON.stringify(requests[1].messages.at(-1)), /画面中的猫/)
+    assert.match(JSON.stringify(requests[2].messages.at(-1)), /私密观察/)
+    assert.equal(reply.answer, '猫正在晒太阳。')
+    assert.equal(reply.cameraLabel, '酷豆丁')
+    assert.equal(turnTools.finish.mock.callCount(), 1)
     assert.deepEqual(resident.history(), [])
+    assert.deepEqual(store.listMemories(10), [])
     await resident.send({ message: '你好' })
-    assert.doesNotMatch(JSON.stringify(requests[1]), /帮我看看猫|画面中的猫/)
+    assert.doesNotMatch(JSON.stringify(requests[3]), /帮我看看猫|猫正在|画面中的猫|本次专用说明/)
+    assert.ok(!requests[3].tools.some(tool => tool.function.name === 'inspect_camera'))
+    for (const body of requests) {
+        assert.deepEqual(new Set(body.runtimeToolNames), new Set(body.tools.map(tool => tool.function.name)))
+    }
 })
 
 test('memory store persists turns, memories, and patrol events across restarts', (t) => {

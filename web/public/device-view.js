@@ -1,3 +1,35 @@
+// Use the player's HA class, independent of the user-editable device name.
+// The dashboard and household tools both work from the current member's view.
+const mediaClasses = new Map([
+    ['tv', ['电视', '电视机', 'tv']],
+    ['speaker', ['音箱', 'speaker']],
+    ['receiver', ['功放', 'receiver']],
+])
+
+export function mediaCategory(entity) {
+    if (entity.domain === 'media_player') return mediaClasses.get(entity.attributes?.device_class)?.[0]
+}
+
+export function mediaNames(device, entity) {
+    if (entity.domain !== 'media_player') return []
+    const types = mediaClasses.get(entity.attributes?.device_class) ?? []
+    const prefixes = new Set([device.manufacturer, entity.room || device.room].filter(Boolean))
+    if (device.model?.startsWith('xiaomi.')) {
+        prefixes.add('小米')
+        prefixes.add('米家')
+    }
+    return ['播放器', ...types, ...[...prefixes].flatMap(prefix => types.map(type => prefix + type))]
+}
+
+export function mediaFilters(devices) {
+    const counts = new Map()
+    for (const device of devices) {
+        const categories = new Set(device.entities.map(mediaCategory).filter(Boolean))
+        for (const category of categories) counts.set(category, (counts.get(category) ?? 0) + 1)
+    }
+    return [...counts].filter(([, count]) => count > 1)
+}
+
 // Apply only contiguous changes from the same filtered member view.
 // A missing delta or a restarted backend requires a fresh snapshot.
 export function applyChanges(snapshot, event) {
@@ -57,14 +89,14 @@ export function attachDeviceEvents(stream, { current, stamp, read, render, reset
     })
     listen('devices_reset', event => {
         if (!ready) return
-        reset(event.reason === 'denied' ? '设备权限需要重新验证。' : '设备服务正在重新同步。')
+        reset(event.reason === 'denied' ? '设备权限需要重新验证。' : '设备服务正在重新同步。', event.reason)
         if (event.reason === 'denied') void verify()
         else if (event.reason !== 'offline') reload()
     })
     listen('source_status', event => {
         if (!ready) return
         if (['offline', 'denied'].includes(event.sourceStatus)) {
-            reset(event.sourceStatus === 'denied' ? '设备权限需要重新验证。' : '设备服务暂不可用，正在重试。')
+            reset(event.sourceStatus === 'denied' ? '设备权限需要重新验证。' : '设备服务暂不可用，正在重试。', event.sourceStatus)
             return
         }
         const snapshot = read()

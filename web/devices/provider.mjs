@@ -5,6 +5,7 @@ import { confirmationText, reviewControl } from '../proactive-butler.mjs'
 import { HomeAssistantError, callHomeAssistantService, setTargetHumidity, setWaterDispenserPreset } from '../home-assistant.mjs'
 import { accessToken, requireSession } from '../auth/sessions.mjs'
 import { verifyMember } from '../auth/remote.mjs'
+import { isWaterId, waterAccess } from './philips-water.mjs'
 
 function denied() {
     throw new HomeAssistantError('设备、能力或授权已变化，请刷新后重新核对。', 403)
@@ -13,7 +14,7 @@ function denied() {
 function checkPreset(snapshot, device, data) {
     const keys = Object.keys(data)
     if (!device.philipsWater || !keys.length || (keys.includes('temperatureC') && keys.includes('temperatureMode'))) denied()
-    // Temperature and volume have separate HA sensors but must be submitted together.
+    // Temperature and volume have separate sensors but must be submitted together.
     for (const key of keys) {
         if (!['temperatureC', 'temperatureMode', 'volumeMl'].includes(key)) denied()
         const field = key === 'volumeMl' ? key : 'temperature'
@@ -98,9 +99,10 @@ function checkLocal(snapshot, request, approval) {
     return entity
 }
 
-export function createProvider({ commands, catalog, readFresh, remotePolicy, noteCommand, isApproved, invalidate }) {
+export function createProvider({ commands, catalog, water, readFresh, remotePolicy, noteCommand, isApproved, invalidate }) {
     return function forSession(session, approval) {
         async function write(key, request, options, execute) {
+            if (water && (request.domain === 'household_philips_water' || isWaterId(request.deviceId))) denied()
             const route = catalog?.routeTag(request)
             return commands.serial(key, async () => {
                 requireSession(session)
@@ -137,13 +139,25 @@ export function createProvider({ commands, catalog, readFresh, remotePolicy, not
                 })
             })
         }
+        function directPreset(deviceId, data, options) {
+            if (approval || !waterAccess(session) || !isWaterId(deviceId)) denied()
+            const request = { domain: 'household_philips_water', service: 'set_preset', deviceId, data }
+            return commands.serial('water:' + deviceId, async () => {
+                requireSession(session)
+                const device = await water.read(session)
+                if (!device || !device.philipsDirect || device.id !== deviceId) denied()
+                checkLocal({ devices: [device] }, request)
+                return commands.dispatch(session.owner ?? session.sessionStamp, request, undefined,
+                    () => water.write(session, deviceId, data, options))
+            }, true)
+        }
         return {
             callService: (request, options) => write(request.entityId, request, options,
                 token => callHomeAssistantService(token, request, options)),
             setHumidity: (entityId, humidity, options) => write(entityId,
                 { domain: 'humidifier', service: 'set_humidity', entityId, data: { humidity } }, options,
                 token => setTargetHumidity(token, entityId, humidity, options)),
-            setWaterPreset: (deviceId, data, options) => write('water:' + deviceId,
+            setWaterPreset: (deviceId, data, options) => water ? directPreset(deviceId, data, options) : write('water:' + deviceId,
                 { domain: 'household_philips_water', service: 'set_preset', deviceId, data }, options,
                 token => setWaterDispenserPreset(token, deviceId, data, options)),
         }

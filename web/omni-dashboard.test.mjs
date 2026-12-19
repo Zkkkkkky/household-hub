@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { testAccountPanel } from './account-test-helpers.mjs'
 import { EventEmitter } from 'node:events'
 import fs, { mkdtempSync, rmSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
-import { syncBuiltinESMExports } from 'node:module'
+import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import { join } from 'node:path'
 import { Duplex, Readable } from 'node:stream'
@@ -24,7 +25,7 @@ const pcm = Buffer.alloc(8000, 1)
 const recording = { 'content-type': 'audio/pcm;rate=16000;channels=1' }
 const sample = Buffer.concat([Buffer.from('RIFF\0\0\0\0WAVE'), Buffer.alloc(256, 1)])
 
-async function dashboard(t, defaultVoice, agentKey = 'mock-agent-secret', speechKey = 'mock-voice-secret') {
+async function dashboard(t, defaultVoice, agentKey = 'mock-agent-secret', speechKey = 'mock-voice-secret', env = {}) {
     const plugins = mkdtempSync(join(os.tmpdir(), 'household-omni-'))
     t.after(() => rmSync(plugins, { recursive: true, force: true }))
     t.mock.property(process, 'env', {
@@ -35,6 +36,7 @@ async function dashboard(t, defaultVoice, agentKey = 'mock-agent-secret', speech
         HOUSEHOLD_AGENT_API_KEY: agentKey, HOUSEHOLD_AGENT_MODEL: 'deepseek-flash',
         DASHSCOPE_API_KEY: speechKey, DASHSCOPE_WORKSPACE_ID: 'mock-workspace',
         ...(defaultVoice ? { HOUSEHOLD_OMNI_VOICE: defaultVoice } : {}),
+        ...env,
     })
     const samples = []
     const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -134,6 +136,176 @@ async function dashboard(t, defaultVoice, agentKey = 'mock-agent-secret', speech
     }
 }
 
+async function mockedDashboard(t, name, url, modules, ...options) {
+    // Only this server instance imports the substitutes, even if other tests
+    // import the same camera or model modules during startup.
+    const parent = new URL('./server.mjs?defaultVoice=' + name, import.meta.url).href
+    const hook = registerHooks({
+        resolve(specifier, context, next) {
+            if (context.parentURL === parent && modules.includes(specifier)) return { url, shortCircuit: true }
+            return next(specifier, context)
+        },
+    })
+    try {
+        return await dashboard(t, name, ...options)
+    } finally {
+        hook.deregister()
+    }
+}
+
+function complete(delta, finish = 'stop') {
+    const event = { choices: [{ index: 0, delta, finish_reason: finish }] }
+    return new Response('data: ' + JSON.stringify(event) + '\n\ndata: [DONE]\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } })
+}
+
+test('HTTPS chat drives camera tools from the model and gives it the results for reasoning and follow-ups', async t => {
+    mockIdentity(t)
+    const url = 'data:text/javascript,' + encodeURIComponent(
+        'export const camera = {}, vision = {}; export const createTplinkCamera = () => camera, createOmniVision = () => vision')
+    const { camera, vision } = await import(url)
+    const frame = { jpeg: Buffer.from('mock-collage'), channels: [1, 2] }
+    camera.describe = () => ({ tplinkCamera: true })
+    camera.authorization = () => 'fixture'
+    camera.capture = t.mock.fn(async () => frame)
+    camera.ptz = t.mock.fn(async () => ({ ok: true }))
+    vision.configured = true
+    vision.scene = t.mock.fn(async (input, message, signal, beforeUpload) => {
+        signal.throwIfAborted()
+        beforeUpload()
+        assert.equal(input, frame)
+        return { presence: '有人', description: '蓝色积木旁有人', answer: '有人' }
+    })
+    const forSite = await mockedDashboard(t, 'agent-camera-fixture', url,
+        ['./devices/tplink-camera.mjs', './aliyun-vision.mjs'], 'mock-agent-secret', '', { HOUSEHOLD_RUNTIME_MODE: 'hybrid' })
+    const { login, send, fetch, upstream } = forSite(secure)
+    const cookie = await login()
+    const { sessionStamp, agentCamera, visionMinutes, tplinkAutoplay } = JSON.parse((await send('/api/session', cookie)).data)
+    assert.equal(tplinkAutoplay, true)
+    assert.equal(agentCamera, 'ptz')
+    assert.equal(visionMinutes, 5)
+    const ask = (message, stamp = sessionStamp, headers = {}) => send('/api/chat', cookie, 'POST', headers, { message, sessionStamp: stamp })
+    assert.equal((await ask('看看', 'stale')).status, 401)
+    assert.equal((await ask('看看', sessionStamp, { origin: lan.origin })).status, 403)
+    assert.equal((await ask('看看', sessionStamp, { 'sec-fetch-site': 'cross-site' })).status, 403)
+    // Reproduce an earlier ungrounded refusal in the same login. Inspect the
+    // serialized provider request: an SDK may fold mid-conversation messages.
+    const previous = '我没有摄像头画面权限，也没取过任何画面。'
+    fetch.mock.mockImplementationOnce(async () => complete({ content: previous }))
+    assert.equal(JSON.parse((await ask('你都看到些什么')).data).answer, previous)
+    assert.equal(camera.capture.mock.callCount(), 0)
+    const steps = [
+        ['inspect_camera', {}], ['control_ptz', { camera: 'tplink', action: 'left' }],
+        ['inspect_camera', { camera: 'tplink' }], '转动后，画面里仍能看到人。',
+        ['recall_observation', {}], '刚才旁边还有蓝色积木。',
+        ['inspect_camera', {}], '现在看到了人。', '普通回答',
+    ]
+    const requests = []
+    fetch.mock.mockImplementation(async (_, options) => {
+        requests.push(JSON.parse(options.body))
+        const step = steps.shift()
+        if (typeof step === 'string') return complete({ content: step })
+        const [name, args] = step
+        return complete({ tool_calls: [{ index: 0, id: 'tool' + requests.length, type: 'function',
+            function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls')
+    })
+    const first = await ask('那边的情况怎样？帮我往左挪一点再核实。')
+    assert.equal(first.status, 200, String(first.data))
+    const latest = requests[0].messages.slice(-3)
+    assert.deepEqual(latest.map(item => item.role), ['assistant', 'system', 'user'])
+    assert.equal(latest[0].content, previous)
+    assert.match(latest[1].content, /已获准使用 inspect_camera/)
+    assert.doesNotMatch(latest[1].content, /我没有摄像头画面权限/)
+    assert.ok(requests[0].tools.some(tool => tool.function.name === 'inspect_camera'))
+    assert.equal(JSON.parse(first.data).answer, '转动后，画面里仍能看到人。')
+    assert.equal(JSON.parse(first.data).cameraLabel, 'TP-LINK 双摄')
+    assert.equal(camera.ptz.mock.calls[0].arguments[1], 'left')
+    assert.equal(camera.capture.mock.callCount(), 2)
+    assert.match(JSON.stringify(requests[1].messages.at(-1)), /蓝色积木/)
+    assert.match(JSON.stringify(requests[2].messages.at(-1)), /acknowledged/)
+    assert.match(JSON.stringify(requests[3].messages.at(-1)), /蓝色积木/)
+    const follow = await ask('还有什么呢？')
+    assert.equal(JSON.parse(follow.data).answer, '刚才旁边还有蓝色积木。')
+    assert.match(requests[4].messages.at(-2).content, /recall_observation/)
+    assert.doesNotMatch(JSON.stringify(requests[4]), /蓝色积木|往左挪一点/)
+    assert.match(JSON.stringify(requests[5].messages.at(-1)), /蓝色积木/)
+    assert.equal(camera.capture.mock.callCount(), 2)
+    assert.equal(JSON.parse((await ask('这会儿呢')).data).answer, '现在看到了人。')
+    assert.equal(camera.capture.mock.callCount(), 3)
+    assert.equal(vision.scene.mock.callCount(), 3)
+    assert.equal(upstream.mock.callCount(), 0)
+    assert.doesNotMatch(JSON.stringify(requests), /mock-collage|mock-access|mock-voice-secret/)
+    await send('/api/chat', cookie, 'POST', {}, { message: '家里现在有人没' })
+    assert.ok(!requests.at(-1).tools.some(tool => /camera|ptz|observation/.test(tool.function.name)))
+    assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /已获准使用 inspect_camera|双摄已配对/)
+    assert.equal(camera.capture.mock.callCount(), 3)
+})
+
+test('manual TP-LINK playback keeps the camera available and only advertises the preference to authorized sessions', async t => {
+    mockIdentity(t)
+    const url = 'data:text/javascript,' + encodeURIComponent(
+        'export const camera = {}; export const createTplinkCamera = () => camera')
+    const { camera } = await import(url)
+    camera.authorization = () => 'fixture'
+    const sites = await mockedDashboard(t, 'manual-dual', url, ['./devices/tplink-camera.mjs'], '', '',
+        { HOUSEHOLD_RUNTIME_MODE: 'hybrid', HOUSEHOLD_TPLINK_AUTOPLAY: '0' })
+    const { login, send } = sites(secure)
+    const cookie = await login()
+    const session = async () => JSON.parse((await send('/api/session', cookie)).data)
+    const manual = await session()
+    assert.equal(manual.tplinkCamera, true)
+    assert.equal(manual.tplinkAutoplay, false)
+    camera.authorization = () => null
+    const revoked = await session()
+    assert.equal(revoked.tplinkCamera, undefined)
+    assert.equal(revoked.tplinkAutoplay, undefined)
+})
+
+test('an SC-AI28 grant follows the current member on HTTPS, disappears on lock and cannot be used from HTTP LAN', async t => {
+    mockIdentity(t)
+    const panel = testAccountPanel(t)
+    const moduleUrl = 'data:text/javascript,' + encodeURIComponent(
+        'export const source = {}; export const createHaimababiProvider = () => source')
+    const { source } = await import(moduleUrl)
+    source.version = () => 'test-grant'
+    source.stream = t.mock.fn(() => Object.assign(new EventEmitter(), {
+        stdout: Readable.from([Buffer.from('--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\nABCD\r\n')]),
+        kill() {},
+    }))
+    const sites = await mockedDashboard(t, 'haimababi-only', moduleUrl, ['./devices/providers/haimababi.mjs'],
+        '', '', { HOUSEHOLD_RUNTIME_MODE: 'hybrid' })
+    const { login, send } = sites(secure)
+    const cookie = await login()
+    const session = async token => JSON.parse((await send('/api/session', token)).data)
+    const preview = (token, stamp) => send('/api/direct/haimababi/live.mjpeg', token, 'GET', { 'x-dashboard-session': stamp })
+    const original = await session(cookie)
+    assert.equal(original.haimababiCamera, true)
+    assert.doesNotMatch(JSON.stringify(original), /test-grant/)
+    assert.equal(source.stream.mock.callCount(), 0)
+    assert.equal((await preview(cookie, 'stale')).status, 401)
+    const wifi = sites(lan)
+    const insecure = JSON.parse((await wifi.send('/api/session', await wifi.login())).data)
+    assert.equal(insecure.haimababiCamera, undefined)
+    const account = { name: '镜头测试', password: 'test-login-only' }
+    await panel({ op: 'create', ...account })
+    const locked = await session(cookie)
+    assert.equal(locked.haimababiCamera, undefined)
+    assert.equal((await preview(cookie, locked.sessionStamp)).status, 403)
+    assert.equal(source.stream.mock.callCount(), 0)
+    const unlocked = await send('/api/account', cookie, 'POST', {}, { action: 'login', sessionStamp: locked.sessionStamp, ...account })
+    const active = unlocked.headers['set-cookie'].split(';')[0]
+    const { sessionStamp, haimababiCamera } = await session(active)
+    assert.equal(haimababiCamera, true)
+    const response = await preview(active, sessionStamp)
+    assert.equal(response.status, 200)
+    assert.match(response.data.toString(), /ABCD/)
+    assert.equal(source.stream.mock.callCount(), 1)
+    source.version = () => null
+    assert.equal((await session(active)).haimababiCamera, undefined)
+    assert.equal((await preview(active, sessionStamp)).status, 404)
+    assert.equal(source.stream.mock.callCount(), 1)
+})
+
 test('snapshot consent requires a current login, exact origin, secure transport and explicit camera', async t => {
     const forSite = await dashboard(t, 'vision-auth')
     const wifi = forSite(lan)
@@ -141,9 +313,7 @@ test('snapshot consent requires a current login, exact origin, secure transport 
     const wifiSession = JSON.parse((await wifi.send('/api/session', wifiCookie)).data)
     assert.equal(wifiSession.visionConfigured, false)
     const message = '请看看摄像头'
-    assert.equal((await wifi.send('/api/chat', wifiCookie, 'POST', {}, {
-        message, sessionStamp: wifiSession.sessionStamp,
-    })).status, 403)
+    assert.equal(wifiSession.agentCamera, 'off')
     assert.equal((await wifi.send('/api/vision', wifiCookie, 'POST')).status, 403)
     const { login, send, upstream, fetch } = forSite(secure)
     const cookie = await login()
@@ -218,11 +388,7 @@ test('the dashboard rechecks the HA registry, releases its single frame and abor
             frameSignal = options.signal
             return new Response(jpeg, { headers: { 'content-type': 'image/jpeg' } })
         })
-        // A normal message goes straight to the authorized camera, even in
-        // thinking mode. Never accept a camera ID selected by the model/client.
-        const pending = send('/api/chat', cookie, 'POST', { accept: 'application/x-ndjson' }, {
-            sessionStamp, message: '请帮我看看摄像头，猫在哪？', thinking: true, entityId: 'camera.unrelated',
-        })
+        const pending = ask(camera.entity_id)
         await started.promise
         assert.ok(frameSignal.aborted)
         assert.equal((await ask(camera.entity_id)).status, 409)
@@ -502,6 +668,176 @@ test('voice upgrades are origin-bound and stop on logout', { timeout: 10000 }, a
     assert.equal(mobile.upgrade(phoneCookie, secure.origin, path + '?voice=Eldric+Sage').status, 409)
     assert.equal((await mobile.send('/api/logout', phoneCookie, 'POST')).status, 200)
     assert.equal(abort.mock.callCount(), 2)
+})
+
+test('personal real-time captions and typed chat share the dashboard transcript in both directions', { timeout: 8000 }, async t => {
+    mockIdentity(t)
+    const { send, upgrade, login, fetch } = (await dashboard(t, 'voice-chat-history'))(local)
+    const cookie = await login()
+    const { sessionStamp } = JSON.parse((await send('/api/session', cookie)).data)
+    const post = (route, body) => send(route, cookie, 'POST', {}, { sessionStamp, ...body })
+    const prompts = []
+    const reply = content => fetch.mock.mockImplementationOnce(async (_url, options) => {
+        prompts.push(JSON.parse(options.body).messages)
+        const event = { choices: [{ index: 0, delta: { content }, finish_reason: 'stop' }] }
+        return new Response('data: ' + JSON.stringify(event) + '\n\ndata: [DONE]\n\n',
+            { headers: { 'Content-Type': 'text/event-stream' } })
+    })
+    assert.equal((await post('/api/memories', { action: 'settings', voiceMemory: true })).status, 200)
+    reply('选蓝色的纸。')
+    assert.equal((await post('/api/chat', { message: '我想折一只纸鹤。' })).status, 200)
+
+    // Simulate the speech provider only. The grant, socket upgrade, text
+    // model adapter, archive and history endpoint use their normal paths.
+    const on = WebSocket.prototype.on
+    const sendFrame = WebSocket.prototype.send
+    let recognition
+    const final = Promise.withResolvers()
+    t.mock.method(WebSocket.prototype, 'on', function (name, handler) {
+        if (name === 'message' && this.url?.includes('model=qwen3-asr')) {
+            recognition = this
+            Object.defineProperty(this, 'readyState', { value: WebSocket.OPEN, configurable: true })
+            // The mock provider never established an actual TCP connection.
+            t.mock.method(this, 'close', function () {
+                delete this.readyState
+                WebSocket.prototype.close.call(this)
+            })
+        }
+        return on.call(this, name, handler)
+    })
+    t.mock.method(WebSocket.prototype, 'send', function (data, ...args) {
+        if (this === recognition) return
+        const event = JSON.parse(data)
+        if (event.type === 'notice' || event.type === 'error') final.reject(new Error(event.message))
+        if (event.role === 'assistant' && event.final) final.resolve(event.text)
+        return sendFrame.call(this, data, ...args)
+    })
+    const { protocol } = JSON.parse((await post('/api/voice/memory-access')).data)
+    const call = upgrade(cookie, local.origin, path + '?personal=1', protocol)
+    assert.equal(call.status, 101)
+    const emit = (type, fields = {}) => recognition.emit('message', Buffer.from(JSON.stringify({ type, ...fields })))
+    emit('session.created')
+    emit('session.updated')
+    reply('先把蓝纸对折。')
+    const item = { item_id: 'unique-utterance' }
+    emit('input_audio_buffer.speech_started', item)
+    emit('conversation.item.input_audio_transcription.text', { ...item, text: '未完成的转写' })
+    emit('input_audio_buffer.speech_stopped', item)
+    const utterance = { ...item, transcript: '接下来怎么折？' }
+    emit('conversation.item.input_audio_transcription.completed', utterance)
+    emit('conversation.item.input_audio_transcription.completed', utterance)
+    assert.equal(await final.promise, '先把蓝纸对折。')
+    assert.match(JSON.stringify(prompts[1]), /折一只纸鹤.*选蓝色的纸.*接下来怎么折/)
+    const history = JSON.parse((await send('/api/chat/history', cookie)).data)
+    assert.deepEqual(history.turns.map(turn => turn.source), ['text', 'text', 'voice', 'voice'])
+    assert.deepEqual(history.turns.slice(-2).map(turn => turn.content), ['接下来怎么折？', '先把蓝纸对折。'])
+    call.socket.destroy()
+    await setImmediate()
+    reply('再沿对角线折。')
+    assert.equal((await post('/api/chat', { message: '然后呢？' })).status, 200)
+    assert.equal(prompts.length, 3)
+    assert.match(JSON.stringify(prompts[2]), /先把蓝纸对折.*然后呢/)
+    assert.doesNotMatch(JSON.stringify(prompts), /未完成的转写/)
+})
+
+test('all web entry points including loopback refuse account administration while mobile login works', async t => {
+    mockIdentity(t)
+    const panel = testAccountPanel(t)
+    const forSite = await dashboard(t, 'account-control-only')
+    const desktop = forSite(local)
+    const phone = forSite(secure)
+    const wifi = forSite(lan)
+    const direct = await desktop.login()
+    const mobile = await phone.login()
+    const plain = await wifi.login()
+    const profile = async (site, cookie, headers = {}) =>
+        JSON.parse((await site.send('/api/account', cookie, 'GET', headers)).data)
+    const account = { name: '小禾', password: 'assistant-test-key' }
+    const request = async (site, cookie, action, fields, headers = {}) => {
+        const { sessionStamp } = await profile(site, cookie, headers)
+        return site.send('/api/account', cookie, 'POST', headers, { sessionStamp, action, ...fields })
+    }
+    for (const [site, cookie, headers] of [
+        [desktop, direct, {}],
+        [phone, mobile, { 'x-forwarded-for': '127.0.0.1' }],
+        [wifi, plain, {}],
+        [desktop, direct, { forwarded: 'for=192.168.1.8' }],
+        [desktop, direct, { 'x-real-ip': '192.168.1.8' }],
+    ]) {
+        assert.equal((await profile(site, cookie, headers)).canCreate, undefined)
+        for (const action of ['list', 'create', 'reset', 'delete']) {
+            assert.equal((await request(site, cookie, action, account, headers)).status, 403)
+        }
+    }
+    assert.equal((await profile(desktop, direct)).protected, false)
+    await panel({ op: 'create', ...account })
+    assert.equal((await profile(phone, mobile)).locked, true)
+    const extra = { name: '小满', password: 'second-test-key' }
+    assert.equal((await request(phone, mobile, 'create', extra)).status, 403)
+    const loggedIn = await request(phone, mobile, 'login', account)
+    assert.equal(loggedIn.status, 200)
+    assert.equal(JSON.parse(loggedIn.data).canCreate, undefined)
+    const active = loggedIn.headers['set-cookie'].split(';')[0]
+    assert.equal((await request(phone, active, 'create', extra)).status, 403)
+    assert.equal((await request(phone, active, 'changePassword', {
+        oldPassword: account.password, password: 'changed-test-key',
+    })).status, 200)
+    const { owner, version } = (await panel()).accounts[0]
+    await panel({ op: 'delete', owner, version })
+    const empty = await profile(desktop, direct)
+    assert.ok(empty.locked && empty.protected && empty.setupRequired)
+    await panel({ op: 'create', ...extra })
+    assert.equal((await profile(desktop, direct)).setupRequired, false)
+    assert.equal((await request(desktop, direct, 'login', extra)).status, 200)
+})
+
+test('personal voice grants follow the active assistant account on a shared HA login', { timeout: 10000 }, async t => {
+    mockIdentity(t)
+    const panel = testAccountPanel(t)
+    const { send, login, upgrade } = (await dashboard(t, 'account-voice'))(local)
+    const first = { name: '小禾', password: 'voice-test-one' }
+    const second = { name: '小满', password: 'voice-test-two' }
+    const post = async (cookie, url, body) => {
+        const { sessionStamp } = JSON.parse((await send('/api/session', cookie)).data)
+        return send(url, cookie, 'POST', {}, { ...body, sessionStamp })
+    }
+    const switchAccount = async (cookie, action, credentials) => {
+        const result = await post(cookie, '/api/account', { action, ...credentials })
+        assert.equal(result.status, 200)
+        return [result.headers['set-cookie']].flat().find(value => value.startsWith('household_session=')).split(';')[0]
+    }
+    const enable = async (cookie, voiceMemory) => {
+        const result = await post(cookie, '/api/memories', { action: 'settings', voiceMemory })
+        assert.equal(result.status, 200)
+    }
+    const grant = async (cookie, expected = 200) => {
+        const result = await post(cookie, '/api/voice/memory-access', {})
+        assert.equal(result.status, expected)
+        return JSON.parse(result.data).protocol
+    }
+    const current = await login()
+    await send('/api/account', current)
+    await panel({ op: 'create', ...first })
+    const original = await switchAccount(current, 'login', first)
+    await enable(original, true)
+    const oldGrant = await grant(original)
+    await panel({ op: 'create', ...second })
+    const phone = await switchAccount(original, 'login', second)
+    const connect = protocol => upgrade(phone, local.origin, path + '?personal=1', protocol)
+    assert.equal(connect(oldGrant).status, 403)
+    await grant(phone, 403)
+    await enable(phone, true)
+    const fresh = await grant(phone)
+    const tablet = await switchAccount(await login(), 'login', first)
+    await enable(tablet, false)
+    const active = connect(fresh)
+    assert.equal(active.status, 101)
+    const { owner, version } = (await panel()).accounts.find(row => row.name === second.name)
+    await panel({ op: 'reset', owner, version, password: 'reset-from-pc' })
+    await grant(phone, 423)
+    await setImmediate()
+    assert.ok(active.socket.destroyed || active.writes.some(chunk => chunk[0] === 0x88))
+    await grant(tablet, 403)
 })
 
 test('personal voice needs a fresh session-specific grant and honors revocation across logins', { timeout: 10000 }, async t => {

@@ -1,6 +1,6 @@
 import { createOmniAudio, prepareOmniAudio } from './omni-audio.js'
 
-export function createOmni({ byId, beforeStart, onTranscript, onControlResult, onChange, onExpired, picker, jsonRequest, createAudio = createOmniAudio, recordTiming = () => {}, legacy = false }) {
+export function createOmni({ byId, beforeStart, onTranscript, onControlResult, onChange, onExpired, onEnableMemory, picker, jsonRequest, createAudio = createOmniAudio, recordTiming = () => {}, legacy = false }) {
     const bar = byId('omni-bar')
     const toggle = byId('omni-toggle')
     const label = byId('omni-label')
@@ -12,6 +12,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
     let configured = false
     let callModel
     let memoryStamp = null
+    let canEnableMemory = false
     let remoteStamp = null
     let login = null
     let redial = false
@@ -46,19 +47,20 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         bar.dataset.active = String(Boolean(call))
         toggle.disabled = !enabled
         toggle.setAttribute('aria-pressed', String(Boolean(call)))
-        label.textContent = call ? '挂断' : redial ? '重新拨打' : '实时通话'
+        label.textContent = call ? '挂断' : onEnableMemory ? '共享通话' : redial ? '重新拨打' : '实时通话'
         mute.hidden = !call
-        memory.hidden = Boolean(call) || !memoryStamp
+        memory.hidden = Boolean(call) || (!memoryStamp && !canEnableMemory)
         personal.disabled = memory.hidden
-        if (memory.hidden) personal.checked = false
+        if (onEnableMemory) personal.textContent = memoryStamp ? '个人通话 · 与文字共用记录' : '开启并拨打个人通话'
+        else if (memory.hidden) personal.checked = false
         mute.setAttribute('aria-pressed', String(Boolean(call?.muted)))
         mute.textContent = call?.muted ? '取消静音' : '静音'
-        const context = personal.checked ? '相关记忆和近期话题' : '相关共享记忆'
+        const context = onEnableMemory ? '对应的对话上下文' : personal.checked ? '相关记忆、近期原文和摘要' : '相关共享记忆'
         const disclosure = '通话可直接控制设备。阿里云百炼接收语音和回复文本，用于识别和朗读。转写和' +
             context + '会发给' + (callModel ? '文字模型 ' + callModel : '文字模型') + '。'
         const statusText = call?.muted ? ['麦克风已静音', call.notice].filter(Boolean).join(' · ')
             : call?.notice || picker?.notice || message || disclosure
-        const text = call?.personal && call.ready ? '个人记忆已启用 · ' + statusText : statusText
+        const text = !onEnableMemory && call?.personal && call.ready ? '个人记忆已启用 · ' + statusText : statusText
         if (status.textContent !== text) status.textContent = text
     }
 
@@ -74,11 +76,12 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
             message = ''
         }
         const stamp = enabled && configured && options.voiceMemory && options.sessionStamp || null
+        canEnableMemory = Boolean(onEnableMemory && enabled && configured && options.memberAvailable && !options.remote)
         if (stamp !== memoryStamp) personal.checked = false
         memoryStamp = stamp
         if (call && (call.login !== login || call.remoteStamp !== remoteStamp)) return stop('登录已切换，请重新通话。')
         if (call && (!enabled || !configured)) return stop()
-        if (call?.personal && call.personal !== memoryStamp) return stop('个人记忆授权已变化，通话已断开。')
+        if (call?.personal && call.personal !== memoryStamp && !call.enabling) return stop('个人记忆授权已变化，通话已断开。')
         if (!enabled) {
             prepared?.release()
             picker?.stop()
@@ -206,7 +209,11 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
                 break
             case 'lookup':
                 message = ({
+                    list_cameras: '正在查询可用摄像头…',
                     inspect_camera: '正在查看摄像头…',
+                    inspect_cameras: '正在对照多个摄像头…',
+                    recall_observation: '正在回顾近期画面…',
+                    control_ptz: '正在处理云台指令…',
                     get_weather: '正在查询天气…',
                     get_current_time: '正在查询时间…',
                     calculate: '正在计算…',
@@ -253,8 +260,9 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         }
     }
 
-    async function start() {
+    async function start(wantsMemory) {
         if (!enabled || call || globalThis.document?.hidden) return
+        if (wantsMemory && !memoryStamp && !canEnableMemory) return
         picker?.stop()
         if (!window.isSecureContext || !configured) {
             message = !window.isSecureContext ? '请用 HTTPS 或本机 127.0.0.1 打开看板。'
@@ -268,7 +276,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         const now = performance.now()
         const job = {
             login, remoteStamp, redial, ready: false, muted: false, playing: false,
-            voice: picker?.voice, personal: personal.checked ? memoryStamp : null,
+            voice: picker?.voice, personal: wantsMemory ? login : null, enabling: wantsMemory && !memoryStamp,
             started: now, since: now, phase: 'omni_mic',
         }
         redial = false
@@ -286,8 +294,12 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         try {
             // Resume audio within the click gesture. A late permission grant must not open a new call.
             if (call !== job) return
+            job.timer = setTimeout(() => {
+                if (call === job) stop('麦克风准备超时，请确认允许录音后重新拨打。')
+            }, 15_000)
             const started = await job.audio.start()
             if (call !== job) return
+            clearTimeout(job.timer)
             if (globalThis.document?.hidden) return interrupt()
             if (!started) return stop('无法启动麦克风，请重试。')
             milestone(job, 'omni_auth')
@@ -303,6 +315,22 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
             }, 12_000)
             let protocol
             try {
+                // The explicit "enable and call" gesture also starts audio. Do
+                // not persist the opt-in if the user denied the microphone.
+                if (job.enabling) {
+                    const saved = await jsonRequest('/api/memories', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ action: 'settings', voiceMemory: true, sessionStamp: job.login }),
+                        signal: job.access.signal,
+                    })
+                    if (call !== job) return
+                    if (globalThis.document?.hidden) return interrupt()
+                    if (!saved?.ok) return stop('无法开启个人通话，请稍后重试。')
+                    onEnableMemory(true)
+                    job.enabling = false
+                    if (call !== job) return
+                    if (memoryStamp !== job.login) return stop(failure)
+                }
                 // A running pre-v3 server may serve new static files before
                 // restart. Never retry a rejected grant on the old path.
                 const oldLocal = legacy && !job.personal && !job.remoteStamp
@@ -367,8 +395,9 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         }
     }
 
-    toggle.addEventListener('click', () => call ? stop() : void start())
-    personal.addEventListener('change', () => {
+    toggle.addEventListener('click', () => call ? stop() : void start(!onEnableMemory && personal.checked))
+    if (onEnableMemory) personal.addEventListener('click', () => void start(true))
+    else personal.addEventListener('change', () => {
         if (!call) message = ''
         display()
     })
@@ -386,6 +415,7 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
         render, stop, interrupt, prepare, shareCamera,
         get notice() { return message },
         get active() { return Boolean(call) },
+        get personal() { return Boolean(call?.personal) },
         get vision() { return call && { ready: call.ready, muted: call.muted, ...call.vision } },
     }
 }
