@@ -1,6 +1,8 @@
 ﻿#Requires -Version 5.1
 param(
     [string]$Gradle = 'gradle.bat',
+    [ValidatePattern('^household-hub(?:-[0-9]+\.[0-9]+\.[0-9]+)?$')]
+    [string]$OutputName = 'household-hub',
     [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
@@ -41,12 +43,13 @@ $signing = Join-Path $root 'runtime\android-signing'
 $store = Join-Path $signing 'household-hub.p12'
 $passwordFile = Join-Path $signing 'password.txt'
 $output = Join-Path $root 'output\android'
-$apk = Join-Path $output 'household-hub.apk'
-$receipt = Join-Path $output 'household-hub.sha256.txt'
+$apk = Join-Path $output "$OutputName.apk"
+$receipt = Join-Path $output "$OutputName.sha256.txt"
 $firstBuild = -not (Test-Path -LiteralPath $signing)
 
 if ($firstBuild) {
-    if ((Test-Path -LiteralPath $apk) -or (Test-Path -LiteralPath $receipt)) {
+    if ((Test-Path -LiteralPath $output) -and (Get-ChildItem -LiteralPath $output -File |
+            Where-Object { $_.Name -match '^household-hub(?:-[0-9.]+)?\.(apk|sha256\.txt)$' })) {
         throw '检测到已发行的 APK 或校验文件。请先从备份恢复 runtime\android-signing，以保留升级能力。'
     }
     # Never recreate a missing half of an existing pair, even after a failed run.

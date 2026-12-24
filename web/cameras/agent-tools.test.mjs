@@ -9,7 +9,7 @@ import { createMemoryStore } from '../memory-store.mjs'
 import { createResidentButler } from '../resident-butler.mjs'
 import { createCameraTools } from './agent-tools.mjs'
 
-function fixture(t, { shared = false, configured = true, provider, nurseryProvider, lookupName, ...config } = {}) {
+function fixture(t, { shared = false, configured = true, provider, nurseryProvider, lookupName, accessFor, ...config } = {}) {
     let time = Date.now()
     const session = { sessionStamp: 'A', site: { setup: true }, mustEndAt: time + 600_000 }
     const controller = new AbortController()
@@ -48,7 +48,7 @@ function fixture(t, { shared = false, configured = true, provider, nurseryProvid
     }
     const options = { agentCamera: 'ptz', ptz: true, visionMinutes: 5, ...config }
     const service = createCameraTools({
-        camera, haimababi, kudouding, vision, options, getDevices, frames, lookupName, now: () => time,
+        camera, haimababi, kudouding, vision, options, getDevices, frames, lookupName, accessFor, now: () => time,
         canViewRemote: id => id === 'camera.nursery',
     })
     t.after(service.close)
@@ -96,6 +96,44 @@ test('酷豆丁 and the TP-LINK pair are independently selectable and comparable
     assert.match(turn.label, /TP-LINK/)
     assert.equal((await use('control_ptz', { camera: entity.id, action: 'down' })).status, 'invalid')
     assert.equal(camera.ptz.mock.callCount(), 0)
+})
+
+test('account modules scope the camera catalog, PTZ targets, observations and recall independently', async t => {
+    const modules = {
+        tplink: new Set(['visible', 'preview', 'control']),
+        kudouding: new Set(['visible', 'preview']),
+        haimababi: new Set(['visible', 'preview', 'vision']),
+    }
+    const accessFor = () => ({ allows: (id, grant, name) => modules[id]?.has(name) })
+    const { open, camera, haimababi, vision } = fixture(t, { shared: true, accessFor,
+        nurseryProvider: { version: () => 'nursery', ptz: async () => ({ ok: true }) }, kudoudingPtz: true })
+    const first = open()
+    assert.deepEqual(first.turn.tools.find(tool => tool.name === 'control_ptz').parameters.properties.camera.enum, ['tplink'])
+    const { cameras } = await first.use('list_cameras')
+    assert.equal(cameras.find(source => source.id === 'tplink').available, false)
+    assert.ok(!cameras.some(source => source.id === 'kudouding'))
+    assert.equal((await first.use('inspect_camera', { camera: 'tplink' })).status, 'unavailable')
+    assert.equal((await first.move('left')).status, 'acknowledged')
+    assert.equal((await first.use('inspect_camera', { camera: 'haimababi' })).status, 'ok')
+    assert.equal(camera.capture.mock.callCount(), 0)
+    assert.equal(haimababi.capture.mock.callCount(), 1)
+    first.turn.finish('已检查。')
+    first.turn.close()
+    modules.haimababi.delete('vision')
+    modules.tplink.delete('control')
+    modules.tplink.add('vision')
+    const second = open()
+    assert.ok(!second.names.includes('recall_observation'))
+    assert.ok(!second.names.includes('control_ptz'))
+    assert.equal((await second.use('inspect_camera', { camera: 'haimababi' })).status, 'unavailable')
+    const pending = Promise.withResolvers()
+    camera.capture.mock.mockImplementationOnce(() => pending.promise)
+    const attempt = second.use('inspect_camera', { camera: 'tplink' })
+    modules.tplink.delete('vision')
+    pending.resolve({ jpeg: Buffer.alloc(1), channels: [1, 2] })
+    await assert.rejects(attempt, { status: 403 })
+    assert.equal(vision.scene.mock.callCount(), 1)
+    assert.throws(() => second.turn.finish('迟到的回答'), { status: 403 })
 })
 
 test('one confirmed ONVIF view is listed and inspected once, without replacing a revoked or hidden ID', async t => {

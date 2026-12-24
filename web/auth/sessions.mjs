@@ -9,6 +9,7 @@ export function revoke({ refreshToken }) {
 
 export function isCurrent(session, now = Date.now()) {
   return !session.ended && session.mustEndAt > now &&
+    (!session.phone || session.phone.active()) &&
     (!session.owner || !session.memberAllowed || session.memberAllowed(session.owner)) &&
     (!session.trusted || session.isBound()) &&
     (!session.site.remote || (session.idleUntil > now && session.isBound()))

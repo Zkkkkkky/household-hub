@@ -13,7 +13,7 @@ const video = { 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'video' }
 const actor = () => ({ sessionStamp: 'current', mustEndAt: Date.now() + 60_000, allowed: true,
     site: { origin, secure: true }, idleUntil: Date.now() + 60_000, isBound: () => true })
 
-function fixture(t, { ptz = true, command } = {}) {
+function fixture(t, { ptz = true, command, accessFor } = {}) {
     const children = []
     const provider = {
         version: () => 'paired',
@@ -27,25 +27,25 @@ function fixture(t, { ptz = true, command } = {}) {
             return child
         },
     }
-    const camera = createKudoudingCamera({ provider, ptz, memberAllowed: session => session.allowed })
+    const camera = createKudoudingCamera({ provider, ptz, accessFor, memberAllowed: session => session.allowed })
     t.after(camera.close)
     function play(session, path = original, headers = video, method = 'GET') {
         const res = Object.assign(new EventEmitter(), {
-            output: [], write(bytes) { this.output.push(bytes); return true },
+            output: [], write(bytes) { this.output.push(Buffer.from(bytes)); return true },
             writeHead(code, fields) { this.status = code; this.headers = fields; this.headersSent = true },
             end() { this.writableEnded = true },
         })
-        res.done = camera.route({ headers, method }, res, session, new URL(path, origin))
+        res.done = camera.route({ headers, method, url: path }, res, session, new URL(path, origin))
         return res
     }
     return { provider, camera, children, play }
 }
 
-function controls(t, { ptz = true, execute } = {}) {
+function controls(t, { ptz = true, execute, accessFor } = {}) {
     const command = t.mock.fn(execute ?? (async action => action === 'status'
         ? { supported: true, method: 'continuous', axes: ['pan', 'tilt'], token: 'private' }
         : { ok: true, url: 'private' }))
-    const service = fixture(t, { ptz, command })
+    const service = fixture(t, { ptz, command, accessFor })
     async function request(session, action, { headers, method, fields, query = '', input } = {}) {
         const data = action && { action, sessionStamp: session?.sessionStamp, ...fields }
         const req = input ?? Readable.from(data ? [Buffer.from(JSON.stringify(data))] : [])
@@ -180,6 +180,96 @@ test('direct 酷豆丁 uses fixed local endpoints and refuses locked, cross-site
     assert.equal(play(session, original + '?url=invalid').status, 403)
     assert.equal(play(session, original, video, 'POST').status, 403)
     assert.equal(children.length, 0)
+})
+
+test('酷豆丁 remote preview requires an exact, same-origin stamped GET and cannot use original video, capture or PTZ', async t => {
+    const { request, play, camera, provider, children, command } = controls(t, { accessFor: () => ({ allows: () => true }) })
+    const remote = { ...actor(), site: { origin, secure: true, remote: true } }
+    const headers = { 'sec-fetch-site': 'same-origin', 'x-dashboard-session': remote.sessionStamp }
+    assert.equal(camera.previewAuthorization(remote), 'paired')
+    assert.equal(camera.authorization(remote), null)
+    assert.equal(play(remote, original).status, 403)
+    assert.equal((await request(remote, 'up')).status, 403)
+    await assert.rejects(camera.ptz(remote, 'up'), { status: 403 })
+    await assert.rejects(camera.capture(remote, new AbortController().signal), { status: 403 })
+    for (const user of [{ ...remote, allowed: false }, { ...remote, site: { origin, remote: true, setup: true } }]) {
+        assert.equal(camera.previewAuthorization(user), null)
+        assert.equal(play(user, smooth, headers).status, 403)
+    }
+    for (const changed of [{ origin: 'https://outside.invalid' }, { 'sec-fetch-site': 'cross-site' },
+        { 'sec-fetch-site': undefined }, { 'x-dashboard-session': undefined }, { 'x-dashboard-session': 'old' }]) {
+        assert.equal(play(remote, smooth, { ...headers, ...changed }).status, 403)
+    }
+    for (const path of [smooth + '?', smooth + '?raw=1', smooth + '#', smooth.replace('live', 'other/../live')]) {
+        assert.equal(play(remote, path, headers).status, 403)
+    }
+    for (const method of ['HEAD', 'POST', 'PUT']) assert.equal(play(remote, smooth, headers, method).status, 403)
+    provider.version = () => null
+    assert.equal(play(remote, smooth, headers).status, 403)
+    assert.equal(children.length, 0)
+    assert.equal(command.mock.callCount(), 0)
+})
+
+test('酷豆丁 remote viewers share smooth playback with local viewers but lose access independently', async t => {
+    const headers = { origin, 'x-dashboard-session': 'current' }
+    const packet = Buffer.concat([Buffer.from('--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n'),
+        Buffer.from([255, 216, 255, 217, 13, 10])])
+    for (const revoke of [
+        user => user.modules.delete('preview'), user => user.modules.delete('visible'),
+        user => { user.allowed = false }, user => { user.isBound = () => false },
+        user => { user.sessionStamp = 'changed' }, user => { user.idleUntil = Date.now() },
+    ]) {
+        const accessFor = user => ({ allows: (source, version, module) =>
+            source === 'kudouding' && version === 'paired' && (!user.site.remote || user.modules.has(module)) })
+        const { play, camera, children, provider } = fixture(t, { accessFor })
+        const remote = { ...actor(), site: { origin, secure: true, remote: true }, modules: new Set(['visible', 'preview']) }
+        const here = play(actor(), smooth, headers)
+        const away = play(remote, smooth, headers)
+        assert.deepEqual(children.map(c => c.mode), ['smooth'])
+        const [child] = children
+        child.stdout.write(packet)
+        await setImmediate()
+        assert.deepEqual(Buffer.concat(away.output), packet)
+        revoke(remote)
+        child.stdout.write(packet)
+        await setImmediate()
+        assert.equal(away.writableEnded, true)
+        assert.deepEqual(Buffer.concat(away.output), packet)
+        assert.deepEqual(Buffer.concat(here.output), Buffer.concat([packet, packet]))
+        assert.equal(child.kill.mock.callCount(), 0)
+        provider.version = () => 'replacement'
+        assert.equal(camera.previewAuthorization({ ...actor(), site: remote.site, modules: new Set(['visible', 'preview']) }), null)
+        child.stdout.write(packet)
+        await setImmediate()
+        assert.equal(here.writableEnded, true)
+        assert.equal(child.kill.mock.callCount(), 1)
+    }
+})
+
+test('酷豆丁 household module grants cover both streams, PTZ and capture', async t => {
+    const modules = new Set(['visible', 'preview'])
+    const accessFor = () => ({ allows: (source, version, name) =>
+        source === 'kudouding' && version === 'paired' && modules.has(name) })
+    const { request, play, camera, children, command } = controls(t, { accessFor })
+    const user = actor()
+    const hd = play(user)
+    children[0].stdout.write('visible')
+    await setImmediate()
+    assert.equal((await request(user, 'left')).status, 403)
+    await assert.rejects(camera.ptz(user, 'up'), { status: 403 })
+    await assert.rejects(camera.capture(user, new AbortController().signal), { status: 403 })
+    assert.equal(command.mock.callCount(), 0)
+    modules.add('control')
+    assert.equal((await request(user, 'right')).status, 200)
+    assert.equal((await request({ ...user, site: { secure: true, remote: true } }, 'stop')).status, 403)
+    modules.delete('preview')
+    children[0].stdout.write('hidden')
+    await hd.done
+    assert.equal(Buffer.concat(hd.output).toString(), 'visible')
+    assert.equal(play(user).status, 403)
+    assert.equal(play(user, smooth, { 'x-dashboard-session': user.sessionStamp }).status, 403)
+    assert.equal((await request(user, 'stop')).status, 403)
+    assert.equal(children.length, 1)
 })
 
 test('original MP4 streams stop at account, pairing and membership changes or disconnect', async t => {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -9,6 +10,10 @@ import { fileURLToPath } from 'node:url'
 import { memberKey } from './habit-events.mjs'
 import { createAppGrant } from './auth/app-grant.mjs'
 import { createAssistantAccounts } from './auth/assistant-accounts.mjs'
+import { createDeviceAccess } from './auth/device-access.mjs'
+import { createRemoteComputers } from './auth/remote-computers.mjs'
+import { createTrustedPhones } from './auth/trusted-phones.mjs'
+import { deviceNameKey } from './devices/names.mjs'
 import { createMemoryStore } from './memory-store.mjs'
 import { panelAccounts } from './windows-accounts.mjs'
 
@@ -21,6 +26,12 @@ const create = { op: 'create', parent, name: '小禾', password }
 const list = { op: 'list' }
 const unlinked = { owner: '', label: '', pending: false }
 const target = ({ owner, version }) => ({ owner, version })
+
+function addTransfer(store, owner) {
+    const now = Date.now()
+    const id = store.transfers.reserve(owner, 'private-transfer.txt', 100, { maxFiles: 5, quotaBytes: 1024 }, now)
+    return store.transfers.publish(owner, id, 24, now)
+}
 
 function fixture(t) {
     const directory = mkdtempSync(join(tmpdir(), 'butler accounts-'))
@@ -41,7 +52,7 @@ function fixture(t) {
             encoding: 'utf8', windowsHide: true, timeout: 15_000,
         })
         assert.ifError(child.error)
-        assert.doesNotMatch(child.stdout + child.stderr, /local-test-密码|private-chat|private-memory|salt|verifier|password/i)
+        assert.doesNotMatch(child.stdout + child.stderr, /local-test-密码|private-chat|private-memory|private-transfer|salt|verifier|password/i)
         assert.equal(child.status, status, child.stdout)
         const value = JSON.parse(child.stdout)
         if (status) assert.deepEqual(Object.keys(value), ['error'])
@@ -92,6 +103,185 @@ test('the native list discovers separate historical HA identities and discloses 
     assert.notEqual(result.parents[0].label, result.parents[1].label)
 })
 
+test('the Windows panel lists active trust records without credentials and revokes only the selected browser', async t => {
+    const { store, db, cli, panel } = fixture(t)
+    const listComputers = { op: 'listComputers' }
+    assert.deepEqual(cli(listComputers), { computers: [], message: '' })
+    store.accounts.rememberMember(parent)
+    store.accounts.rememberMember(other)
+    const [account] = cli(create).accounts
+    const origin = 'https://example.test'
+    const start = Date.now() - 60_000
+    const lifetime = 30 * 24 * 60 * 60 * 1000
+    let time = start
+    const trust = createRemoteComputers(db, { now: () => time })
+    const first = trust.issue({ owner: parent, assistant: target(account), origin,
+        credentialId: 'test-key', device: 'Chrome · Windows' })
+    const second = trust.issue({ owner: other, origin, credentialId: 'other-key', device: 'Safari · macOS' })
+    time += 20_000
+    const restored = trust.rotate(first.token, origin, first)
+    const member = { id: second.id, name: '家庭成员', device: 'Safari · macOS',
+        createdAt: start, lastUsedAt: start, expiresAt: start + lifetime }
+    assert.deepEqual(cli(listComputers), { computers: [
+        { id: first.id, name: create.name, device: 'Chrome · Windows',
+            createdAt: start, lastUsedAt: time, expiresAt: start + lifetime },
+        member,
+    ], message: '' })
+    const revoke = { op: 'revokeComputer', id: first.id }
+    for (const id of [null, [], 'f'.repeat(31), 'A'.repeat(32), 'g'.repeat(32), restored.token]) {
+        await assert.rejects(panel({ ...revoke, id }), { status: 400 })
+    }
+    cli({ ...revoke, owner: account.owner }, 1)
+    cli({ ...listComputers, id: first.id }, 1)
+    assert.equal(trust.active(restored), true)
+    const result = cli(revoke)
+    assert.match(result.message, /立即断开/)
+    assert.deepEqual(result.computers, [member])
+    assert.equal(trust.active(restored), false)
+    assert.equal(trust.find(restored.token, origin), null)
+    assert.match(cli(revoke).message, /已失效或已撤销/)
+    assert.equal(trust.active(second), true)
+    assert.deepEqual(cli(listComputers).computers, [member])
+    assert.deepEqual(cli({ ...revoke, id: second.id }).computers, [])
+    assert.deepEqual(cli(list).accounts, [account])
+})
+
+test('trusted phones are listed without keys and revoked by exact record, independently of other entrances and browsers', async t => {
+    const { store, db, cli, panel } = fixture(t)
+    const query = { op: 'listPhones' }
+    assert.deepEqual(cli(query), { phones: [], message: '' })
+    store.accounts.rememberMember(parent)
+    const [account] = cli(create).accounts
+    const assistant = target(account)
+    const created = Date.now() - 60_000
+    const phones = createTrustedPhones(db, { now: () => created })
+    const origin = 'https://example.test:8443'
+    const device = '测试手机'
+    const issue = scope => phones.issue({
+        scope, origin: scope === 'home' ? 'https://192.168.50.100:8766' : origin,
+        owner: parent, assistant, device, binding: 'a'.repeat(64),
+        publicKey: generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+    })
+    const home = issue('home')
+    const remote = issue('remote')
+    const browser = createRemoteComputers(db).issue({ owner: parent, assistant, origin, credentialId: 'key', device: 'Chrome · Windows' })
+    const result = cli(query)
+    assert.equal(result.phones.length, 2)
+    assert.equal(result.message, '')
+    for (const [scope, record] of [['home', home], ['remote', remote]]) {
+        const row = result.phones.find(item => item.id === record.id)
+        assert.deepEqual(row, { id: record.id, name: create.name, scope, device, createdAt: created, lastUsedAt: created })
+    }
+    const revoke = { op: 'revokePhone', id: remote.id }
+    for (const id of [null, [], remote.id.slice(0, 8), 'A'.repeat(32), 'g'.repeat(32), 'a'.repeat(64)]) {
+        await assert.rejects(panel({ ...revoke, id }), { status: 400 })
+    }
+    cli({ ...revoke, owner: account.owner }, 1)
+    cli({ ...query, id: home.id }, 1)
+    assert.deepEqual(cli({ ...revoke, id: browser.id }).phones, result.phones)
+    assert.deepEqual(cli(query), result)
+    assert.equal(phones.active(remote), true)
+    const revoked = cli(revoke)
+    assert.match(revoked.message, /已撤销信任.*立即断开/)
+    assert.deepEqual(revoked.phones, result.phones.filter(row => row.id === home.id))
+    assert.equal(phones.active(remote), false)
+    assert.equal(phones.active(home), true)
+    assert.match(cli(revoke).message, /已失效或已撤销/)
+    assert.deepEqual(cli(query).phones, revoked.phones)
+    assert.equal(cli({ op: 'listComputers' }).computers[0].id, browser.id)
+    assert.deepEqual(cli({ ...revoke, id: home.id }).phones, [])
+    assert.deepEqual(cli(list).accounts, [account])
+})
+
+test('device permissions isolate sibling accounts and entrances, apply live and reject stale or impossible grants', async t => {
+    const { store, db, panel } = fixture(t)
+    store.accounts.rememberMember(parent)
+    const [first] = (await panel(create)).accounts
+    const second = (await panel({ ...create, name: '小满' })).accounts.find(row => row.owner !== first.owner)
+    const access = createDeviceAccess(db)
+    const camera = deviceNameKey('tplink', 'pairing-a')
+    const nursery = deviceNameKey('kudouding', 'pairing-b')
+    const lamp = deviceNameKey('ha', 'lamp')
+    const preview = ['visible', 'preview']
+    const all = ['visible', 'control', 'preview', 'vision']
+    const inventory = scope => ({
+        devices: [
+            { id: camera, directCamera: true, originalName: '双摄', room: '餐厅',
+                capabilities: scope === 'home' ? all : preview, defaults: scope === 'home' ? all : [] },
+            { id: nursery, directCamera: true, originalName: '酷豆丁', room: '卧室',
+                capabilities: scope === 'home' ? all : preview, defaults: scope === 'home' ? all : [] },
+            { id: lamp, originalName: '灯', room: '书房', capabilities: ['visible'], defaults: ['visible'] },
+        ], warning: '',
+    })
+    const read = { op: 'deviceAccess', ...target(first), scope: 'remote' }
+    const save = { ...read, op: 'saveDeviceAccess', revision: 0, changes: { [camera]: preview, [lamp]: [] } }
+    const run = request => panelAccounts(db, request, inventory)
+    const pick = result => result.devices.find(device => device.id === camera)
+    assert.deepEqual(pick(await run(read)).granted, [])
+    assert.equal(access.forOwner(first.owner, 'remote').allows('tplink', 'pairing-a', 'preview'), false)
+    const canPreview = (account, scope, version = 'pairing-b') =>
+        access.forOwner(account.owner, scope).allows('kudouding', version, 'preview')
+    assert.equal(canPreview(first, 'remote'), false)
+    assert.equal(canPreview(first, 'home'), true)
+    for (const invalid of [{ ...read, scope: 'all' }, { ...read, capabilities: all },
+        { ...save, changes: { [nursery]: all } }, { ...save, changes: { [nursery]: ['preview'] } },
+        { ...save, changes: { [camera]: all } }, { ...save, changes: { [camera]: ['visible'] } },
+        { ...save, changes: { [camera]: preview, [lamp]: ['visible', 'control'] } }]) {
+        await assert.rejects(run(invalid), { status: 400 })
+    }
+    assert.equal((await run(read)).revision, 0)
+    const saved = await run(save)
+    assert.equal(saved.revision, 1)
+    assert.equal(pick(saved).inherited, false)
+    assert.deepEqual(pick(saved).granted, preview)
+    assert.equal(access.forOwner(first.owner, 'remote').allows('tplink', 'pairing-a', 'preview'), true)
+    assert.equal(canPreview(first, 'remote'), false)
+    assert.equal(access.forOwner(first.owner, 'remote').allows('ha', 'lamp', 'visible'), false)
+    assert.deepEqual(pick(await run({ ...read, scope: 'home' })).granted, all)
+    assert.deepEqual(pick(await run({ ...read, ...target(second) })).granted, [])
+    await assert.rejects(run(save), { status: 409 })
+    const grant = await run({ ...save, revision: 1, changes: { [nursery]: preview } })
+    assert.deepEqual(grant.devices.find(d => d.id === nursery).granted, preview)
+    assert.equal(canPreview(first, 'remote'), true)
+    assert.equal(canPreview(first, 'remote', 'replacement'), false)
+    assert.equal(canPreview(second, 'remote'), false)
+    for (const module of ['control', 'vision']) {
+        assert.equal(access.forOwner(first.owner, 'remote').allows('kudouding', 'pairing-b', module), false)
+    }
+    const restore = { ...save, revision: 2, changes: { [camera]: null, [nursery]: null } }
+    await assert.rejects(panelAccounts(db, restore, () => ({ devices: [], warning: '' })), { status: 409 })
+    assert.equal(pick(await run(restore)).inherited, true)
+    assert.equal(canPreview(first, 'remote'), false)
+    assert.equal(canPreview(first, 'home'), true)
+    assert.equal(access.forOwner(first.owner, 'remote').allows('tplink', 'pairing-a', 'preview'), false)
+    assert.equal(access.forOwner(first.owner, 'remote').allows('ha', 'lamp', 'visible'), false)
+    await assert.rejects(panelAccounts(db, { ...save, revision: 3 }, async scope => {
+        await panel({ op: 'reset', ...target(first), password: changed })
+        return inventory(scope)
+    }), /账号已变更/)
+    await assert.rejects(run(read), /账号已变更/)
+    assert.equal((await run({ ...read, version: 2 })).revision, 3)
+    await panel({ op: 'delete', owner: first.owner, version: 2 })
+    assert.equal(access.read(first.owner, 'remote').revision, 0)
+})
+
+test('invalid permissions stop existing readers without affecting another entrance or account', async t => {
+    const { store, db, panel } = fixture(t)
+    store.accounts.rememberMember(parent)
+    const [first] = (await panel(create)).accounts
+    const second = (await panel({ ...create, name: '小满' })).accounts.find(row => row.owner !== first.owner)
+    const { deviceAccess } = store
+    const canRead = (account, scope) => deviceAccess.forOwner(account.owner, scope).allows('ha', 'lamp', 'visible')
+    assert.equal(canRead(first, 'home'), true)
+    db.prepare('INSERT INTO assistant_device_access VALUES (?,?,?,?)').run(first.owner, 'home', 1, '{')
+    assert.equal(canRead(first, 'home'), false)
+    assert.equal(canRead(first, 'remote'), true)
+    assert.equal(canRead(second, 'home'), true)
+    assert.throws(() => deviceAccess.read(first.owner, 'home'), { status: 403 })
+    db.prepare('UPDATE assistant_device_access SET revision=2, rules=? WHERE owner=?').run('{}', first.owner)
+    assert.equal(canRead(first, 'home'), true)
+})
+
 test('App authorization registers the first HA member without a dashboard login and keeps credentials private', async t => {
     const { db, cli } = fixture(t)
     const accounts = createAssistantAccounts(db)
@@ -137,6 +327,8 @@ test('native reset revokes old logins, preserves private data and rejects stale 
     store.accounts.preferences(phone, { autoSpeak: true })
     const second = cli({ ...create, name: '小满' }).accounts.find(row => row.name === '小满')
     const family = await login(second.name)
+    const file = addTransfer(store, first.owner)
+    const otherFile = addTransfer(store, second.owner)
     const reset = cli({ op: 'reset', ...target(first), password: changed })
     const current = reset.accounts.find(row => row.owner === first.owner)
     assert.equal(current.version, first.version + 1)
@@ -149,7 +341,12 @@ test('native reset revokes old logins, preserves private data and rejects stale 
     assert.match(cli({ op: 'delete', ...target(first) }, 1).error, /刷新/)
     await assert.rejects(panel({ op: 'reset', ...target(first), password }), /刷新/)
     assert.equal(store.accounts.resolve(next).owner, first.owner)
+    assert.deepEqual(store.transfers.list(first.owner, Date.now()), [file])
+    assert.deepEqual(store.transfers.collect(Date.now()), [])
     cli({ op: 'delete', ...target(current) })
+    assert.deepEqual(store.transfers.list(first.owner, Date.now()), [])
+    assert.deepEqual(store.transfers.list(second.owner, Date.now()), [otherFile])
+    assert.deepEqual(store.transfers.collect(Date.now()), [file.id])
     assert.equal(store.accounts.resolve(next), null)
     assert.equal(store.accounts.resolve(family).owner, second.owner)
     assert.equal(store.accounts.setupRequired(parent), false)
@@ -188,10 +385,13 @@ test('an interrupted private-data removal rolls back the login deletion too', as
     const [account] = cli(create).accounts
     const session = await login()
     store.appendExchange(account.owner, ['private-chat'], '你好')
+    const file = addTransfer(store, account.owner)
     db.exec(`CREATE TRIGGER block_delete BEFORE DELETE ON conversation_turns BEGIN
         SELECT RAISE(ABORT, 'private-chat'); END`)
     assert.ok(cli({ op: 'delete', ...target(account) }, 1).error)
     assert.equal(store.accounts.resolve(session).owner, account.owner)
+    assert.deepEqual(store.transfers.list(account.owner, Date.now()), [file])
+    assert.deepEqual(store.transfers.collect(Date.now()), [])
     assert.equal(store.historyPage(account.owner).turns.length, 2)
 })
 

@@ -53,6 +53,32 @@ function setup(t, options = {}) {
     return { session, store, invoke, onFilterLow, water, readHA, provider, state }
 }
 
+test('a water permission is checked on fresh and cached readings and before preset dispatch', async t => {
+    const modules = new Set()
+    const accessFor = () => ({ restricted: true, allows: (source, id, key) =>
+        source === 'philips' && id === fingerprint && modules.has(key) })
+    const { session, water, readHA, invoke } = setup(t, { accessFor })
+    assert.equal(await water.read(session), null)
+    assert.equal(invoke.mock.callCount(), 0)
+    modules.add('visible')
+    const [device] = (await readInventory(session, water, readHA, { philipsOnly: true })).devices
+    assert.equal(device.controlBlocked, true)
+    assert.match(device.controlNote, /只能查看/)
+    assert.equal(device.entities.some(e => e.controls.length), false)
+    assert.equal(water.canReadDevice(device.id, accessFor()), true)
+    await assert.rejects(water.write(session, device.id, { volumeMl: 300 }), { status: 403 })
+    modules.add('control')
+    assert.equal(water.cached(session).controlBlocked, false)
+    const pending = Promise.withResolvers()
+    const slow = readInventory(session, water, () => pending.promise)
+    modules.clear()
+    pending.resolve({ devices: [] })
+    assert.deepEqual((await slow).devices, [])
+    assert.equal(water.canReadDevice(device.id, accessFor()), false)
+    assert.equal(water.cached(session), null)
+    assert.equal(invoke.mock.callCount(), 1)
+})
+
 test('the six direct readings survive a HA outage, retain zero, timestamps and exact model options', async t => {
     const { session, invoke, onFilterLow, water, readHA } = setup(t)
     const [a, b] = await Promise.all([readInventory(session, water, readHA, { philipsOnly: true }),

@@ -19,7 +19,7 @@ function ui(options = {}) {
     const requests = [], asks = []
     const app = {
         login: {
-            authenticated: true, sessionStamp: 'local', tplinkCamera: true,
+            authenticated: true, sessionStamp: 'local', tplinkCamera: true, tplinkVision: true,
             agentConfigured: true, agentCamera: 'read', visionConfigured: true,
             childActivity: {
                 sessionStamp: 'local', mode: 'ask-auto', minutes: 5,
@@ -34,6 +34,7 @@ function ui(options = {}) {
         byId, session: () => app.login, busy: () => app.busy,
         ask: message => asks.push(message), manage: () => app.managed++,
         onUnavailable() { app.login.tplinkCamera = false; delete app.login.childActivity; panel.render() },
+        onVisionDenied() { app.login.tplinkVision = false; delete app.login.childActivity; panel.render() },
         onExpired() { app.expired++ },
         jsonRequest(path, options) {
             assert.equal(path, '/api/direct/tplink/activity')
@@ -165,8 +166,24 @@ test('automatic failure remains visible after stop, while failed authorization c
     assert.match(app.node('chat-text').textContent, /识别提示.*已停止/)
     app.response = async () => { throw Object.assign(new Error(), { status: 403 }) }
     await app.refresh()
-    assert.equal(app.login.tplinkCamera, false)
+    assert.equal(app.login.tplinkCamera, true)
+    assert.equal(app.login.tplinkVision, false)
     assert.equal(app.node('latest').textContent, '')
+})
+
+test('a vision revocation hides the watch, drops private results and keeps the preview grant', async () => {
+    const app = ui({ enabled: true, last: observed })
+    const previous = app.login.childActivity
+    app.accept({ sessionStamp: app.login.sessionStamp, tplinkVision: false })
+    app.accept(previous)
+    app.click('ask')
+    await app.refresh()
+    assert.equal(app.login.tplinkCamera, true)
+    assert.equal(app.node('activity').hidden, true)
+    assert.equal(app.node('latest').textContent, '')
+    assert.equal(app.node('chat-text').textContent, '')
+    assert.deepEqual(app.requests, [])
+    assert.deepEqual(app.asks, [])
 })
 
 test('a status read begun before confirmation cannot mask the outcome when the event stream is offline', async () => {

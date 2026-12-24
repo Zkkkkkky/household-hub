@@ -8,6 +8,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { testAccountPanel } from './account-test-helpers.mjs'
 import { appGrantCipher } from './auth/vault.mjs'
+import { phoneHeaders, phoneKey } from './auth/test-helpers.mjs'
 
 // Exercise the real dashboard, OAuth, HA member checks, account store and
 // session invalidation. Only sockets, the HA responses and DPAPI are fixtures.
@@ -16,7 +17,7 @@ test('one PC authorization lets the app log in by account and revokes device acc
     t.after(() => rmSync(root, { recursive: true, force: true }))
     t.mock.property(process, 'env', {
         HOUSEHOLD_STATE_DB: ':memory:', HOUSEHOLD_PLUGINS_DIR: join(root, 'plugins'),
-        HOUSEHOLD_SKILLS_DIR: join(root, 'skills'), HOUSEHOLD_DEVICE_SYNC: 'poll',
+        HOUSEHOLD_SKILLS_DIR: join(root, 'skills'), HOUSEHOLD_DEVICE_SYNC: 'poll', HOUSEHOLD_TASK_PUSH_ENABLED: '1',
     })
     const panel = testAccountPanel(t)
     const grants = new Map()
@@ -144,9 +145,65 @@ test('one PC authorization lets the app log in by account and revokes device acc
     assert.equal(lock.data.locked, true)
     assert.equal((await send(phone, '/api/devices', a)).status, 401)
     assert.equal((await profile(b)).authenticated, true)
+    await t.test('LAN phone restores the same account, revocation and lock cut off access, password changes clear trust', async () => {
+        const list = async () => (await panel({ op: 'listPhones' })).phones
+        const profileFor = async cookie => (await send(phone, '/api/session', cookie, null, phoneHeaders)).data
+        assert.equal((await profileFor()).phoneLogin, true)
+        assert.equal((await send(httpPhone, '/api/session', '', null, phoneHeaders)).data.phoneLogin, undefined)
+        assert.equal((await profileFor(b)).phoneEnroll, undefined, 'pre-existing logins cannot be upgraded')
+        const options = '/api/phone/options', verify = '/api/phone/verify'
+        async function enroll(subscribe = false) {
+            const key = phoneKey()
+            const cookie = (await send(phone, path, '', first, phoneHeaders)).cookies[0]
+            const state = await profileFor(cookie)
+            assert.ok(state.phoneEnroll && !state.trustedPhoneId)
+            const sessionStamp = state.sessionStamp
+            const headers = { ...phoneHeaders, 'x-dashboard-session': sessionStamp }
+            const token = subscribe && (await send(phone, '/api/task-push', cookie,
+                { action: 'subscribe', sessionStamp }, headers)).data.token
+            if (subscribe) assert.ok(token)
+            const input = { sessionStamp, action: 'enroll', publicKey: key.publicKey, device: '测试手机' }
+            assert.equal((await send(phone, options, cookie, input, phoneHeaders)).status, 403)
+            const prompt = await send(phone, options, cookie, input, headers)
+            assert.equal(prompt.status, 200)
+            const result = await send(phone, verify, cookie, { ...key.answer(prompt.data.challenge), sessionStamp }, headers)
+            assert.equal(result.status, 200)
+            assert.equal((await profileFor(cookie)).trustedPhoneId, result.data.trustedPhoneId)
+            assert.equal((await profileFor(cookie)).trustedPhonePublicKey, key.publicKey)
+            assert.equal((await profile(cookie)).trustedPhonePublicKey, undefined)
+            const [record] = await list()
+            assert.equal(record.scope, 'home')
+            assert.equal(record.name, first.name)
+            assert.equal(record.id.slice(0, 8), result.data.trustedPhoneId)
+            return { key, cookie, record, token }
+        }
+        const start = key => send(phone, options, '', { action: 'resume', publicKey: key.publicKey }, phoneHeaders)
+        const { key, cookie, record, token } = await enroll(true)
+        const feed = () => send(phone, '/api/task-feed', '', { after: 0, wait: false }, { authorization: 'Bearer ' + token })
+        const challenge = (await start(key)).data.challenge
+        const restored = await send(phone, verify, '', key.answer(challenge), phoneHeaders)
+        assert.equal(restored.status, 200)
+        assert.equal((await profileFor(cookie)).authenticated, false)
+        assert.equal((await profileFor(restored.cookies[0])).appSession, true)
+        assert.equal((await send(phone, '/api/account', restored.cookies[0])).data.name, first.name)
+        assert.equal((await feed()).status, 200)
+        await panel({ op: 'revokePhone', id: record.id })
+        assert.equal((await feed()).status, 401)
+        assert.equal((await start(key)).status, 403)
+        assert.equal((await profileFor(restored.cookies[0])).authenticated, false)
+        assert.equal((await profile(b)).authenticated, true)
+        const next = await enroll()
+        const lock = await send(phone, '/api/account', next.cookie, {
+            action: 'lock', sessionStamp: (await profileFor(next.cookie)).sessionStamp,
+        }, phoneHeaders)
+        assert.equal(lock.data.locked, true)
+        assert.deepEqual(await list(), [])
+        await enroll()
+    })
     const a2 = await login(first)
     const { owner, version } = (await panel()).accounts.find(row => row.name === first.name)
     await panel({ op: 'reset', owner, version, password: 'reset-password' })
+    assert.deepEqual((await panel({ op: 'listPhones' })).phones, [])
     assert.equal((await send(phone, '/api/devices', a2)).status, 401)
     assert.equal((await send(phone, path, '', first)).status, 403)
     const a3 = await login({ ...first, password: 'reset-password' })

@@ -1,7 +1,7 @@
 // The dashboard authorizes the devices. The butler account selects the
 // private assistant data behind that connection. No account secrets or
 // preferences are copied into browser storage.
-export function createAccount({ byId, jsonRequest, session, profile, onSwitch, onPreferenceError }) {
+export function createAccount({ byId, jsonRequest, session, profile, onSwitch, onPreferenceError, phone }) {
     const get = id => byId('account-' + id)
     const dialog = get('dialog')
     const form = get('form')
@@ -77,7 +77,8 @@ export function createAccount({ byId, jsonRequest, session, profile, onSwitch, o
         return jsonRequest('/api/account', {
             method: 'POST', redirect: 'error', cache: 'no-store',
             signal: AbortSignal.timeout(15000),
-            headers: { 'Content-Type': 'application/json', 'X-Dashboard-Session': stamp },
+            headers: { 'Content-Type': 'application/json', 'X-Dashboard-Session': stamp,
+                ...(data.action !== 'preferences' && { 'X-Household-Account-Switch': '1' }) },
             body: JSON.stringify({ ...data, sessionStamp: stamp }),
         })
     }
@@ -106,10 +107,14 @@ export function createAccount({ byId, jsonRequest, session, profile, onSwitch, o
                 const updated = await post({ action, ...fields })
                 if (!updated?.sessionStamp || updated.sessionStamp === stamp) throw new Error('账号状态未更新，请刷新页面。')
             }
+            if (!disposed && phone) await phone.forget()
             if (!disposed) onSwitch()
         } catch (failure) {
             if (disposed) return
-            if (!appLogin && (failure.status === 401 || failure.status === 423)) return onSwitch()
+            if (!appLogin && (failure.status === 401 || failure.status === 423)) {
+                if (action === 'lock' || action === 'logout') await phone?.forget()
+                return onSwitch()
+            }
             if (appLogin && (failure.status === 409 || failure.status >= 500)) get('retry').hidden = false
             error(failure.message)
             password.value = old.value = confirm.value = ''

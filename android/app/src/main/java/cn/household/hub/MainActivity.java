@@ -6,6 +6,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Insets;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -16,6 +17,7 @@ import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebStorage;
@@ -34,6 +36,10 @@ public final class MainActivity extends Activity {
     private static final String ACCOUNT = "cn.household.hub.ACCOUNT";
     private FrameLayout root;
     private Connections connections;
+    private TaskPushDialog taskPush;
+    final TransferPicker transfers = new TransferPicker(this);
+    final BrowserLogin browserLogin = new BrowserLogin(this);
+    final PhoneBridge phone = new PhoneBridge(this);
     private View settings;
     private WebView web;
     private Endpoint endpoint;
@@ -45,6 +51,14 @@ public final class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        // A callback cannot reconstruct a transaction after process death.
+        if (Intent.ACTION_VIEW.equals(getIntent().getAction())) {
+            getIntent().setData(null);
+            setIntent(new Intent(Intent.ACTION_MAIN));
+            Toast.makeText(this, "请回到家庭管家重新发起登录。", Toast.LENGTH_LONG).show();
+            finishAndRemoveTask();
+            return;
+        }
         root = new FrameLayout(this);
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
@@ -59,20 +73,42 @@ public final class MainActivity extends Activity {
             });
         }
         connections = new Connections(this);
+        taskPush = new TaskPushDialog(this);
         Endpoint last = connections.last();
         if (ACCOUNT.equals(getIntent().getAction())) openAccount();
+        else if (TaskPush.OPEN.equals(getIntent().getAction())) openTasks();
         else if (last == null || CONNECTIONS.equals(getIntent().getAction())) showSettings();
         else open(last);
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (CONNECTIONS.equals(intent.getAction())) {
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            String callback = intent.getDataString();
+            intent.setData(null);
+            browserLogin.receive(callback);
+        } else if (CONNECTIONS.equals(intent.getAction())) {
             hideVideo();
             showSettings();
         } else if (ACCOUNT.equals(intent.getAction())) {
             openAccount();
+        } else if (TaskPush.OPEN.equals(intent.getAction())) {
+            openTasks();
         }
+    }
+
+    private void openTasks() {
+        Endpoint last = connections.last();
+        if (last != null && last.secure && !last.remote) open(last, "#tasks");
+        else showSettings();
+    }
+
+    void showTaskPush(WebView view, Endpoint site) {
+        taskPush.show(view, site);
+    }
+
+    void checkTaskLogin(WebView view, Endpoint site) {
+        taskPush.checkLogin(view, site);
     }
 
     // Use only the saved origin. The dashboard verifies the current session
@@ -84,7 +120,7 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "请先连接 HTTPS 看板，再打开管家账号。", Toast.LENGTH_LONG).show();
             return;
         }
-        open(last, true);
+        open(last, "#account");
     }
 
     private void bars(boolean dashboard) {
@@ -98,6 +134,9 @@ public final class MainActivity extends Activity {
 
     void showSettings() {
         if (settings != null) return;
+        phone.invalidate();
+        browserLogin.cancel();
+        transfers.cancel();
         if (web != null) {
             web.setVisibility(View.INVISIBLE);
             web.onPause();
@@ -123,6 +162,8 @@ public final class MainActivity extends Activity {
     }
 
     void clearLogin() {
+        TaskPush.disable(this);
+        phone.clear();
         removeSettings();
         if (web != null) web.clearCache(true);
         disposeWeb();
@@ -134,11 +175,11 @@ public final class MainActivity extends Activity {
     }
 
     void open(Endpoint destination) {
-        open(destination, false);
+        open(destination, null);
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private void open(Endpoint destination, boolean account) {
+    private void open(Endpoint destination, String page) {
         removeSettings();
         disposeWeb();
         root.removeAllViews();
@@ -156,13 +197,11 @@ public final class MainActivity extends Activity {
         config.setAllowContentAccess(false);
         config.setGeolocationEnabled(false);
         config.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        config.setUserAgentString(config.getUserAgentString() + " HouseholdAndroid/1");
+        config.setUserAgentString(config.getUserAgentString() + " " + TaskFeed.APP + " HouseholdTransfer/1"
+            + (endpoint.remote ? " HouseholdBrowserLogin/1" : "")
+            + (phone.install(web, endpoint) ? " HouseholdPhone/1" : ""));
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
-        if (endpoint.remote) {
-            if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
-                fail(web, "需要更新系统 WebView", "公网登录需要通行密钥。请更新 Android System WebView 和系统凭据服务后再试。");
-                return;
-            }
+        if (endpoint.remote && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
             WebSettingsCompat.setWebAuthenticationSupport(config, WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_FOR_APP);
         }
         web.setWebViewClient(new DashboardClient(this, endpoint));
@@ -172,11 +211,11 @@ public final class MainActivity extends Activity {
         progress.setProgressTintList(getColorStateList(android.R.color.holo_green_light));
         int height = Math.round(3 * getResources().getDisplayMetrics().density);
         root.addView(progress, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height, Gravity.TOP));
-        web.loadUrl(account ? endpoint.origin + "/#account" : destination.initialUrl);
+        web.loadUrl(page == null ? destination.initialUrl : endpoint.origin + "/" + page);
     }
 
     boolean active(WebView view) {
-        return view == web && view != null && settings == null && !isFinishing() && !isDestroyed();
+        return view == web && view != null && settings == null && !stopped && !isFinishing() && !isDestroyed();
     }
 
     void fail(WebView source, String title, String message) {
@@ -198,6 +237,9 @@ public final class MainActivity extends Activity {
     }
 
     private void disposeWeb() {
+        phone.invalidate();
+        browserLogin.cancel();
+        transfers.cancel();
         denyMic();
         hideVideo();
         if (web == null) return;
@@ -210,6 +252,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        browserLogin.cancel();
         if (video != null) { hideVideo(); return; }
         if (settings != null) { closeSettings(); return; }
         if (web == null) { showSettings(); return; }
@@ -242,6 +285,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
+        if (code == TaskPushDialog.NOTIFY) {
+            taskPush.permission(results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED);
+            return;
+        }
         if (code != RECORD || mic == null) return;
         if (results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED && canRecord(mic)) {
             mic.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
@@ -252,9 +299,18 @@ public final class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        transfers.result(requestCode, resultCode, data);
+    }
+
     private final class MediaClient extends WebChromeClient {
         private final WebView owner;
         MediaClient(WebView owner) { this.owner = owner; }
+
+        @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+            return view == owner && transfers.choose(view, endpoint, callback, params.getMode());
+        }
 
         @Override public void onProgressChanged(WebView view, int percent) {
             if (view != web || progress == null) return;
@@ -303,8 +359,19 @@ public final class MainActivity extends Activity {
         callback.onCustomViewHidden();
     }
 
+    @Override protected void onPause() {
+        browserLogin.pause();
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        browserLogin.resume();
+    }
+
     @Override protected void onStop() {
         stopped = true;
+        phone.invalidate();
         if (web != null) {
             hideVideo();
             denyMic();
@@ -318,9 +385,11 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         stopped = false;
+        TaskPush.resume(this);
         if (web != null && settings == null) {
             web.setVisibility(View.VISIBLE);
             web.onResume();
+            checkTaskLogin(web, endpoint);
         }
     }
 

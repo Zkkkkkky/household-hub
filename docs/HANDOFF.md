@@ -1,26 +1,24 @@
-# 项目交接与现状记录（Agent Handoff）
+# 开发交接与回归
 
-更新日期：2026-12-12  
-当前工作分支：`codex/ha-windows-migration`（最新功能提交：`0256769`）
+更新于 2026-12-24，工作分支为 `codex/app-shell`。
 
-本文记录上述分支在交接时的架构、进度、安全要求和待办事项。文中的路径均相对仓库根目录。当前使用说明见[项目首页](../README.md)，各版本的升级和验收步骤见[文档索引](README.md)。
-
----
+[项目架构与模块划分](design/项目架构.md) · [日常操作](operations/使用手册.md) · [文档索引](README.md)
 
 ## 1. 当前状态总览
 
-项目「家庭管家」已完成以下核心里程碑：
+[Android 1.3.0 可信手机](releases/V1.3.0升级与验收.md)支持首次验证后按入口长期登录。看板与家中 Caddy 需同步升级，Windows 重新打开「管家配置 → 账号中心 → 可信手机」可按授权编号撤销。手机端需要覆盖安装并由本人首次确认。验收时区分签名测试、模拟 WebView 和真机，重点检查断网恢复、后台切换、撤销时的相机停流及关联任务通知。账号的设备授权仍按入口独立生效。
 
-1. **Home Assistant 底座与设备集成**
-   - Mac 试用环境使用独立 `household` Colima + Home Assistant `2026.12.1` + Xiaomi Home `v0.5.0`（保留 `HOUSEHOLD_XIAOMI_PROXY` 代理转发及 TLS 校验）。
-   - 自研并接入 **科沃斯扫地机器人**（`home-assistant/custom_components/household_ecovacs/`，`0.2.1`，区分充电中与已停靠，支持电量、脱敏错误码、全屋扫拖、暂停、继续、停止和回充）与 **飞利浦水健康饮水机**（`home-assistant/custom_components/household_philips_water/`，`0.2.0`，短信验证码授权、5 分钟用水统计、型号档位与 `set_preset` 实际回读）。启动脚本通过 `home-assistant/sync-components.mjs` 备份并升级未改动的旧版。
-   - 支持酷豆丁 ONVIF 摄像头实时 HLS 画面与 Mac 局域网端口转发（`resume-onvif-camera.sh`）。
-   - 支持桌面/手机双布局（手机端单栏页签、切页暂停摄像头取流）与 Windows + Tailscale Serve 私有 HTTPS 访问。
-2. **Windows 迁移准备**
-   - 已在 `migration/home-assistant-config.tar.gz.gpg` 保存 Home Assistant 加密配置快照，配套恢复脚本 `migration/restore-home-assistant.mjs`（密钥文件独立保存于仓库外）。
-3. **Agent 框架已从 DSH 全面迁移至 Pi，并落地常驻化 + 轻插件平台（Phase 1–4 全部完成）**
-   - 依赖收敛至 `web/package.json`：`@earendil-works/pi-ai@1.9.1`、`@earendil-works/pi-agent-core@1.9.1`、`hls.js@1.7.5`（不再依赖 `runtime/dsh-smoke`）。
-   - 实现常驻会话、Node 原生 `node:sqlite` 持久化记忆、运行中插话纠偏（`steer`）、24×7 后台只读 HA 事件巡检守护进程、以及受控只读轻插件外壳与人工审批闭环。
+### 本次整理后的代码入口
+
+| 维护任务 | 主要文件和约束 |
+| --- | --- |
+| 检查看板启动、页面路由或公网资源 | [看板装配](../web/server.mjs)保留启动路径。[静态资源表](../web/network/assets.mjs)区分家庭侧资源与网关共享资源。更新公开清单后运行[资源一致性测试](../web/network/assets.test.mjs) |
+| 核对持续登录 | [设备信任](../web/auth/device-trust.mjs)统一手机和电脑的授权摘要及成员、入口校验。手机与电脑仍各用各的表、恢复方式和撤销入口。详细流程见[访问控制设计](design/客户端与访问控制.md) |
+| 修改计划、对话或语音 | [任务接口](../web/tasks/routes.mjs)负责登录上下文、可见范围、创建和操作。[调度器](../web/scheduler.mjs)执行计划。互动工具和后台只读诊断分开组装。共享与个人通话都先取一次性授权。详见[管家与数据服务](design/管家与数据服务.md) |
+| 排查摄像头播放、配对或云台 | 三个品牌的公共进程管理、单摄访问和 ONVIF 操作在 [providers](../web/devices/providers/)。[单摄会话](../web/devices/single-camera.mjs)与[云台操作](../web/devices/camera-ptz.mjs)负责上层权限和会话。详见[设备设计](design/设备与适配器.md) |
+| 清理工作区 | 先核对 `git status --short` 和文件引用。运行数据和签名仅存本机，保留迁移快照与独有产物。模拟上传在独立临时目录执行，测试后仓库根目录不应再出现 `undefined/temp` |
+
+本项目在 Windows 上使用 Docker Desktop 与本机看板，Mac 试用环境使用独立的 `household` Colima。Windows 迁移工具和加密快照见[恢复说明](../README.md#在-windows-恢复-home-assistant-快照)。保留小米集成的代理与 TLS 校验。巡检和主 Agent 使用 Pi，早期 DSH 工具只作历史参考。
 
 ---
 
@@ -36,12 +34,15 @@
 - `archive/dsh-smoke/`：早期 DSH + stdio MCP 验证脚本（已归档，看板已不再依赖）。
 
 ### Web 看板与常驻 Pi 管家（`web/`）
+- [文件中转站](../README.md#文件中转站)由 `web/transfers/`、`web/public/transfers.js` 和 Android 1.2.0 的 `TransferPicker` 实现。`/api/transfers` 只接受本机或家庭 HTTPS 的本人会话。SQLite 预留容量并记录清理队列，文件单独存放。主 Agent 的 `read_transfer_status` 只读汇总数据。Windows 在「基础设置」管理开关和限额。
 - `web/server.mjs`：HTTP/SSE 入口、HA OAuth2 + PKCE 会话管理（8 小时内存会话）、摄像头 HLS 代理，并装配 `memoryStore`、`pluginHost`、`skillRegistry`、`butler`、`daemon`、`scheduler`。
+- [公网可信电脑](../README.md#公网可信电脑)由 `web/auth/remote-computers.mjs` 维护 30 天固定有效期和撤销记录，`web/auth/remote-computer-login.mjs` 负责浏览器凭据。恢复时通过现有公网登录接口核对原通行密钥绑定、HA 成员与管家账号版本。Windows 账号中心在独立数据库连接中撤销，在线会话会复核授权并断开。验收覆盖 `web/auth/remote-computers.test.mjs`、`web/remote-access.test.mjs`、`web/remote-ui.test.mjs` 和 Windows 面板测试。
+- [按账号分配设备权限](../README.md#按账号分配设备权限)在 Windows 账号中心管理。由 `web/windows-devices.mjs` 按入口列出能力，`web/auth/device-access.mjs` 保存账号授权，`web/devices/device-scope.mjs` 过滤 HA 设备。看板会在授权变化时终止旧会话中的取流、待确认操作和对话。双摄与酷豆丁公网直连预览各自默认关闭，按账号和当前配对分别授权。升级需同步加载 `gateway/Caddyfile` 和看板代码。分别验证只授权一台、两台同时授权和撤权停流，公网酷豆丁仅开放静音 MJPEG，原画、云台和管家看图保持关闭。
   - 关键 API：`/api/session`、`/api/devices`、`/api/chat`（支持普通 JSON、思考模式 NDJSON、运行中 `mode: 'steer' | 'followUp'` 返回 202）、`/api/chat/history`、`/api/events`（SSE）、`/api/patrol`、`/api/patrol/ack`、`/api/plugins`、`/api/plugins/action`、`/api/skills`、`/api/schedules`、`/api/schedules/action`、`/api/actions/pending`、`/api/actions/decision`。
 - `web/agent.mjs`：Pi 模型配置解析（多 provider 路由 + DeepSeek `thinkingFormat` 兼容）、全屋总览（`list_home_overview`）、核心查询/排障与分级设备控制工具（`read_home_device`、`diagnose_home_device`、`set_home_target_humidity`、`set_water_dispenser_preset`、`control_home_device`、`run_home_scene_or_script`）。
 - `web/self-inspect.mjs`：管家运行时自检与脱敏只读代码/日志诊断工具（`inspect_butler_runtime`、`list_project_files`、`read_project_file`、`read_runtime_logs`），通过路径白名单 + `realpath` 防符号链接穿透 + 敏感内容掩码严格隔离凭据。
 - `web/skill-loader.mjs` + `skills/*/SKILL.md`：标准 `SKILL.md` 渐进式技能发现与按需加载（支持 `runtime/skills/` 本机覆盖）。
-- `web/scheduler.mjs`：零依赖定时任务引擎（支持一次性延迟/ISO 时间与 5 段 Cron、`Asia/Shanghai` 默认时区），驱动站内 SSE 主动提醒、定时只读巡检与到期确认卡片。
+- `web/scheduler.mjs` 按一次性延迟、ISO 时间和五段 Cron 调度，默认北京时间。`web/tasks/` 实现独立的只读主 Agent、个人结果、限额与手机订阅。新个人任务按管家账号隔离，旧提醒和全家巡检保留原范围。Android 1.1.0 在家庭 HTTPS 入口订阅，使用前台服务接收和系统作业补收。配置、保留期及验收见[定时自主任务与手机通知](../README.md#定时自主任务与手机通知)。
 - `web/memory-store.mjs` 使用 Node 内置 `node:sqlite`，默认落盘 `runtime/butler.sqlite`，测试支持 `:memory:`。除对话、巡检、定时任务、待审批操作和审计日志外，还通过 `web/memory-manager.mjs` 管理记忆、成员设置、来源和摘要关联。旧版家庭记忆保留为共享记录，旧对话不分配给新成员。
 - `web/memory-extractor.mjs` 负责本地中文规则提取、敏感信息过滤和话题摘要。`web/memory-retriever.mjs` 通过 SQLite FTS5 和本地概念词表召回。插入、更新和删除需使用注册了检索函数的连接，以同步索引。
 - `web/public/memory.js` 和 `web/public/memory.css` 实现 `/#memory`。登录后调用 `GET /api/memories` 查看本人和家庭共享记忆。`POST /api/memories` 需携带本次登录的 `sessionStamp`。服务端通过 HA `auth/current_user` 确认成员身份和管理员权限，每个成员使用独立的常驻对话实例。后台进程只能读取已确认的共享记忆。
@@ -80,7 +81,7 @@
 
 ## 4. 本机运行环境变量参考（`runtime/dashboard.env`）
 
-> 所有实际值仅存放在 Git 忽略的 `runtime/dashboard.env` 中，绝不提交进仓库。
+> 本表只列常用选项。Windows 优先在「管家配置」管理，公网独立配置和受保护凭据另存于本机。实际值、家庭数据和签名材料不要放入仓库。
 
 | 变量名 | 是否必填 | 默认值 / 说明 |
 | --- | --- | --- |
@@ -96,30 +97,25 @@
 
 ---
 
-## 5. 验证命令与基线结果
+## 验证方法
 
-当前已验证通过（Node `v25.0.0`，项目要求 Node `>= 24`）：
+在仓库根目录使用 Node.js 24 或更新版本。首次安装运行 `npm ci --prefix web`。以下命令覆盖根模块和各子目录，启动预检在打开数据库与启动监听前退出。
 
-```sh
-sh -n resume.sh
-node --test web/*.test.mjs
+```powershell
+node --no-warnings web/server.mjs --check-dashboard-startup
+node --test --test-concurrency=5 "web/**/*.test.mjs" "gateway/*.test.mjs" "home-assistant/tests/*.test.mjs"
+python -B -m unittest discover -s home-assistant/tests -p "test_*.py"
 ```
 
-- 12 个测试文件共 **38 项单元测试全部通过**（`diagnostics`、`humidity-recovery`、`humidity-target`、`thinking-mode`、`water-preset`、`resident-butler`、`ha-daemon`、`plugin-host`、`self-inspect`、`device-control`、`scheduler`、`skill-loader`）。
+- 已有 Caddy 时，在测试进程中设置 `HOUSEHOLD_TEST_CADDY` 为可执行文件的绝对路径，`HOUSEHOLD_TEST_REMOTE_ORIGIN` 可使用测试来源 `https://home.example.test:8443`。真实 NGINX 双向中继测试需设置支持 stream 的 `HOUSEHOLD_TEST_NGINX`。查看测试摘要中的跳过项。
+- [设备测试](design/设备与适配器.md#维护和验证)使用各自的 Python 环境。局域网证书测试另需安装 `cryptography`，执行 `python -B -m unittest discover -s web -p "test_*.py"`。修改 Mac 脚本还需 `sh -n resume.sh`。
+- [Android 验证](../android/README.md#验证)包括原生单测、入口检查和可选浏览器测试。Windows 面板测试在 Windows 上运行。修改会话后要核对普通网页、Android 和控制窗口三处行为。
+- [中转站连续对话测试](../web/omni-dashboard.test.mjs)让主 Agent 先从真实中转站读取汇总，再通过计算工具处理返回值。模型与 HA 使用模拟回复。验收时同时检查跨账号、部分失败、权限撤销、输出内容和工具调用顺序。
+- 修改文档后检查相对链接、标题锚点、启动命令和源码路径。交付前运行 `git diff --check` 和 `git status --short`，不要将临时产物、配置或凭据提交。
 
----
+## 真机和部署验收
 
-## 6. 接手后的建议下一步（待实测与待整理项）
-
-1. **端到端真机实测（最高优先级）**
-   - 在本机（Mac 或迁移后的 Windows）运行 `npm ci --prefix web` 并重启看板，使用真实 `deepseek-v4-flash` 端到端验证：
-     - 普通对话、思考模式流式展开、刷新页面恢复 `runtime/butler.sqlite` 历史；
-     - 慢查询/工具执行期间使用「插话」（`steer`）；
-     - 配置 `HOUSEHOLD_HA_DAEMON_TOKEN` 后验证 24×7 只读订阅、异常状态触发巡检提醒与 SSE 推送；
-     - 对话触发 `propose_plugin` 生成一只读插件草稿 → 在页面审核代码 → 点击「批准启用」→ 在对话中调用 `ext_*` 工具 → 停用/删除。
-2. **Windows 迁移与开箱即用验收**
-   - 在 Windows 上按 `README.md` 验证 `migration/restore-home-assistant.mjs` 恢复快照、摄像头直连及 Tailscale 手机访问。
-   - `start-windows.ps1` 已补齐首次启动自动复制 `household_philips_water` 与 `HOUSEHOLD_PHILIPS_WATER_PROXY` 透传。
-3. **合入 `main` 分支前的清理决策**
-   - `migration/home-assistant-config.tar.gz.gpg`（约 3 MB）属于迁移分支临时加密快照，合入 `main` 前建议向用户确认是否从主干移除并仅留迁移脚本。
-   - `dsh-smoke/` 已归档至 `archive/dsh-smoke/`；合入前确认是否同步更新早期设计文档[家庭管家技术方案](design/家庭管家技术方案.md)（部分段落仍停留在早期只读 DSH 阶段）。
+1. 在授权测试环境中打开看板，核对 HA 的指定测试设备状态。执行一次允许的操作，刷新后对照实际读数。HA 离线时再核对混合模式的降级提示。
+2. 按[管理与撤销](../README.md#可信手机)核对实际手机首次验证、App 关闭重开、重启、家庭与公网入口隔离、撤权停流。真实公网可达性需要从移动网络确认。
+3. 有明确的模型和设备授权时再做真实对话、实时通话、语音切换、摄像头识别与任务通知。只读后台的令牌独立配置，插件草稿经人工批准后才运行。模拟测试无法证明外部账号、网络、实际设备或模型服务当前可用。
+4. 维护运行主机前先保存窗口草稿和必要备份。检查[网关](../gateway/README.md)与主机分别是否需要更新，避免在正在播放或通话时中断会话。

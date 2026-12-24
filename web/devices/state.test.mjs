@@ -6,6 +6,7 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate as turn } from 'node:timers/promises'
+import { scopeDevices } from './device-scope.mjs'
 import { createDeviceState } from './state.mjs'
 import { mergeHomeEvent } from './state-channel.mjs'
 import { createEventStreams } from '../network/streams.mjs'
@@ -207,6 +208,42 @@ function addCameraProfiles(home) {
     home.data['config/entity_registry/list'].push({ entity_id: id, device_id: 'camera-device', platform: 'onvif' })
   }
 }
+
+test('live views reapply account grants on cache hits and invalidate revoked video and vision without an HA change', async t => {
+  const reasons = []
+  const home = mockHome(t, {
+    projectionVersion: user => user.grants,
+    project: (snapshot, raw, user) => scopeDevices(snapshot, {
+      restricted: true,
+      allows: (source, id, module) => !user.grants.has(id + '.' + module),
+    }),
+    onInvalidate: (user, reason) => reasons.push(reason),
+  })
+  addCameraProfiles(home)
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ groups: [['camera.first', 'camera.third']] }))
+  const user = session()
+  user.grants = new Set(['sensor.number.visible'])
+  home.service.watch(user, new EventEmitter())
+  const first = await home.service.read(user)
+  assert.doesNotMatch(JSON.stringify(first), /sensor\.number|scene\.home/)
+  user.grants = new Set([...user.grants, 'camera-device.vision', 'light.test.control'])
+  const second = await home.service.read(user)
+  const camera = second.devices.find(device => device.id === 'camera-device')
+  assert.ok(camera.entities.every(entity => entity.compatibleVideo && !entity.visionCamera))
+  assert.deepEqual(home.diff().at(-1).upserts.find(device => device.id === 'light.test').entities[0].controls, [])
+  assert.deepEqual(reasons, ['visibility'])
+  user.grants = new Set([...user.grants, 'camera-device.preview'])
+  const last = await home.service.read(user)
+  assert.equal(last.devices.some(device => device.id === 'camera-device'), false)
+  assert.deepEqual(home.diff().at(-1).removed, ['camera-device'])
+  assert.deepEqual(reasons, ['visibility', 'visibility'])
+  assert.equal(home.service.status().fullReads, 1)
+  home.sockets[0].notify(event(state('sensor.number', 'private', '000002')))
+  await turn()
+  await home.tick(30)
+  assert.equal(home.diff().length, 2)
+  assert.doesNotMatch(JSON.stringify(home.diff()), /sensor\.number|private/)
+})
 
 test('camera groups follow the member and remote allowlist across refreshes, events and permission changes', async t => {
   const restrict = createRemotePolicy({ HOUSEHOLD_REMOTE_MEDIA: 'camera.first,camera.third' }).restrict

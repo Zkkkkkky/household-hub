@@ -2,19 +2,20 @@ import { once } from 'node:events'
 import { requireSession } from '../auth/sessions.mjs'
 import { send } from '../network/http.mjs'
 import { HomeAssistantError } from '../network/ha-client.mjs'
-import { createCameraPtz } from './tplink-ptz.mjs'
-import { createSingleCamera } from './haimababi-camera.mjs'
+import { createCameraPtz } from './camera-ptz.mjs'
+import { createSingleCamera } from './single-camera.mjs'
 
 export function createKudoudingCamera(options) {
     const { provider, timeout = 15_000 } = options
     const preview = createSingleCamera(options, 'kudouding', '酷豆丁')
-    const motion = options.ptz !== false && provider.ptz ? createCameraPtz(provider, preview.authorization, 'continuous') : null
+    const control = session => preview.authorization(session, 'control')
+    const motion = options.ptz !== false && provider.ptz ? createCameraPtz(provider, control, 'continuous') : null
     const originals = new Set()
     const denied = '请检查酷豆丁云台开关、登录及家庭看板权限。'
 
     async function controlPtz(session, action, request) {
         requireSession(session)
-        if (!motion || !preview.authorization(session)) throw new HomeAssistantError(denied, 403)
+        if (!motion || !control(session)) throw new HomeAssistantError(denied, 403)
         return motion.execute(session, action, request)
     }
 
@@ -25,7 +26,7 @@ export function createKudoudingCamera(options) {
             requireSession(session)
             const headers = request.headers
             const site = headers['sec-fetch-site']
-            if (!motion || !preview.authorization(session) || url.search ||
+            if (!motion || !control(session) || url.search ||
                 headers['x-dashboard-session'] !== session.sessionStamp ||
                 (site && site !== 'same-origin') ||
                 (headers.origin ? headers.origin !== session.site.origin : site !== 'same-origin')) {

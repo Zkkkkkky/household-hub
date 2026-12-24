@@ -5,7 +5,7 @@ const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-dig
 
 // Reminders are private to the login that enabled them. Keep the latest
 // summary out of the shared patrol list, chat history and browser storage.
-export function createChildActivity({ byId, session, busy, ask, manage, jsonRequest, onExpired, onUnavailable }) {
+export function createChildActivity({ byId, session, busy, ask, manage, jsonRequest, onExpired, onUnavailable, onVisionDenied }) {
     const device = byId('child-activity')
     const view = byId('child-ask')
     const toggle = byId('child-toggle')
@@ -23,7 +23,7 @@ export function createChildActivity({ byId, session, busy, ask, manage, jsonRequ
     function current() {
         const login = session()
         const status = login?.childActivity
-        return login?.authenticated && login.sessionStamp && !login.remote && login.tplinkCamera === true &&
+        return login?.authenticated && login.sessionStamp && !login.remote && login.tplinkCamera === true && login.tplinkVision === true &&
             status?.sessionStamp === login.sessionStamp && ['manual', 'ask-auto'].includes(status.mode) ? login : null
     }
 
@@ -76,6 +76,7 @@ export function createChildActivity({ byId, session, busy, ask, manage, jsonRequ
         const login = current()
         if (!login || login.sessionStamp !== status?.sessionStamp) return
         if (status.tplinkCamera === false) return onUnavailable()
+        if (status.tplinkVision === false) return onVisionDenied()
         if (!['manual', 'ask-auto'].includes(status.mode)) return
         revision++
         login.childActivity = status
@@ -107,7 +108,8 @@ export function createChildActivity({ byId, session, busy, ask, manage, jsonRequ
         } catch (error) {
             if (request !== revision || login !== current()) return
             if (error.status === 401) return onExpired()
-            if (error.status === 403 || error.status === 404) return onUnavailable()
+            if (error.status === 403) return onVisionDenied()
+            if (error.status === 404) return onUnavailable()
             if (write) feedback('未能确认提醒状态，请刷新后核对。')
         } finally {
             if (write && saving === login) {

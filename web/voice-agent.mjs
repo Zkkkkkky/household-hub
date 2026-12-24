@@ -1,9 +1,10 @@
 import { normalizeContext, toToolDeclaration } from '@earendil-works/pi-ai'
 import { buildModel, createHouseholdTools, createStreamFn, dailyToolGuide, historyToAgentMessages, resolveAgentConfig, waterGuide, withTurnAuthority } from './agent.mjs'
 import { isSensitiveMemory } from './memory-extractor.mjs'
-import { controlMessage, controlTools, executeVoiceControl } from './omni-control.mjs'
+import { commandText, controlMessage, controlTools, executeVoiceControl } from './omni-control.mjs'
 
-const allowedTools = new Set(['list_home_overview', 'read_home_device', 'get_weather', 'get_current_time', 'calculate', ...controlTools])
+const allowedTools = new Set(['list_home_overview', 'read_home_device', 'read_lan_status', 'read_ps5_center', 'read_transfer_status',
+    'request_ps5_standby', 'get_weather', 'get_current_time', 'calculate', ...controlTools])
 const recallName = 'recall_household_memory'
 const rememberName = 'remember_household_fact'
 const privateReads = new Set(['list_home_overview', 'read_home_device'])
@@ -119,18 +120,18 @@ async function memoryOutput(memory, name, args, transcript) {
 
 // The authorized bridge can supply text and voice history. The narrower call
 // tools and the current utterance remain the only basis for device actions.
-export function createVoiceAgent({ env = process.env, stream } = {}) {
-    let config
-    try { config = resolveAgentConfig(env) } catch { /* Invalid text configuration disables dialing only. */ }
+export function createVoiceAgent({ env = process.env, stream, config } = {}) {
+    try { config ??= resolveAgentConfig(env) } catch { /* Invalid text configuration disables dialing only. */ }
     if (!config) return { configured: false }
     const model = buildModel(config)
     stream ??= createStreamFn(config)
 
-    async function answer({ text, history, style, memory, getDevices, controls, toolPolicy, turnTools,
-        signal, check, send, onText, onCamera }) {
+    async function answer({ text, history, style, memory, getDevices, readLanStatus, transferStatus, controls, toolPolicy, turnTools,
+        signal, check, send, onText, onCamera, onPrivateLookup }) {
         const shared = turnTools?.shared
+        const state = {}
         const tools = shared ? [] : createHouseholdTools({
-            getDevices, currentMessage: () => text, recordTool() {},
+            getDevices, readLanStatus, transferStatus, currentMessage: () => text, recordTool() {}, state, voice: true,
         }).filter(tool => allowedTools.has(tool.name))
         if (shared) {
             history = []
@@ -149,6 +150,7 @@ export function createVoiceAgent({ env = process.env, stream } = {}) {
         }
         const permitted = tools.filter(tool => !toolPolicy || toolPolicy.has(tool.name))
         const allowed = (name, restricted) => (!toolPolicy || toolPolicy.has(name)) &&
+            (!state.privateLookup || state.privateLookup.allowed.has(name)) &&
             (!restricted || cameraTools.has(name) || privateReads.has(name))
         // Never let a guessed entity ID bypass room/name matching.
         const control = permitted.find(tool => tool.name === 'control_home_device')
@@ -208,7 +210,11 @@ export function createVoiceAgent({ env = process.env, stream } = {}) {
                 let result = { status: 'not_requested' }
                 if (canControl && !memoryPrefix.test(text.replace(/\s+/gu, ''))) {
                     check()
-                    result = await executeVoiceControl({
+                    if (call.name === 'wake_ps5' && !commandText(text)) return { status: 'not_requested' }
+                    if (call.name === 'wake_ps5') {
+                        const response = await tool.execute(call.id, args, signal)
+                        result = JSON.parse(response.content[0].text)
+                    } else result = await executeVoiceControl({
                         call, args, transcript: text, controls, signal,
                         async getDevices(options) {
                             const snapshot = await getDevices(options)
@@ -218,13 +224,14 @@ export function createVoiceAgent({ env = process.env, stream } = {}) {
                     })
                 }
                 check()
-                const message = controlMessage(result)
+                const message = call.name === 'wake_ps5' && result.message ? result.message : controlMessage(result)
                 send({ type: 'control_result', status: result.status, message })
                 return { ...result, message }
             }
             send({ type: 'lookup', tool: call.name })
             check()
             const result = await tool.execute(call.id, args, signal)
+            if (state.privateLookup) onPrivateLookup?.()
             const output = result.content[0].text
             return output.length <= 24000 ? JSON.parse(output) : { status: 'too_many_devices' }
         }
@@ -246,6 +253,7 @@ export function createVoiceAgent({ env = process.env, stream } = {}) {
             let partial = ''
             for await (const event of events) {
                 check()
+                state.privateLookup?.verify(signal)
                 if (event.type === 'error') throw new Error('Text model failed')
                 if (event.type === 'text_delta' && event.delta) {
                     partial += event.delta
@@ -260,6 +268,7 @@ export function createVoiceAgent({ env = process.env, stream } = {}) {
             if (!calls.length) {
                 const answer = reply.content.filter(p => p.type === 'text').map(p => p.text).join('').trim()
                 if (reply.stopReason !== 'stop' || !answer || answer.length > 4000) throw new Error('Invalid reply')
+                state.privateLookup?.verify(signal)
                 return answer
             }
             const cameraBatch = calls.some(call => cameraTools.has(call.name))

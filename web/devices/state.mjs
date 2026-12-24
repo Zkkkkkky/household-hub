@@ -36,6 +36,17 @@ function changes(before, after) {
   return upserts.length || previous.size || patch.scenes || patch.scripts ? patch : null
 }
 
+function lostVisibility(before, after) {
+  const current = new Map(after.devices.map(device => [device.id, device]))
+  return before.devices.some(device => {
+    const next = current.get(device.id)
+    if (!next || (device.robotVideo && device.robotVideo.vacuumId !== next.robotVideo?.vacuumId)) return true
+    const entities = new Map(next.entities.map(entity => [entity.id, entity]))
+    return device.entities.some(entity => !entities.has(entity.id) ||
+      (entity.visionCamera && !entities.get(entity.id).visionCamera))
+  })
+}
+
 // For member-facing GETs only. Controls, approvals, tools and media opening
 // each require a separate fresh check using the requesting member's grant.
 export function createDeviceState({
@@ -76,22 +87,18 @@ export function createDeviceState({
 
   function publish(view, { announce = false, localOnly = false } = {}) {
     if (!valid(view) || Date.now() >= view.expiresAt) throw refused()
-    view.projectionVersion = projectionVersion?.()
+    const version = projectionVersion?.(view.session)
     const next = visibleSnapshot(view, view.raw)
     if (localOnly) next.updatedAt = view.snapshot.updatedAt
     applyCameraGroups(next, view.cameraGroups)
     const patch = view.snapshot && changes(view.snapshot, next)
-    if (patch && onInvalidate) {
-      const allowed = new Set(next.devices.flatMap(device => device.entities.map(entity => entity.id)))
-      if (view.snapshot.devices.some(device => device.entities.some(entity => !allowed.has(entity.id)))) {
-        onInvalidate(view.session, 'visibility')
-      }
-    }
+    if (patch && onInvalidate && lostVisibility(view.snapshot, next)) onInvalidate(view.session, 'visibility')
     const previousRevision = view.revision
     if (patch || !view.snapshot) view.revision++
     // A permission probe with no visible change must not advance the UI's
     // device revision or manufacture a state-change event for a hidden entity.
     view.snapshot = { ...next, ...info(view) }
+    view.projectionVersion = version
     if (patch && mode === 'events') {
       counters.changes++
       notify(view, 'devices_changed', {
@@ -388,9 +395,9 @@ export function createDeviceState({
     if (!force && !view.pending && !view.dirty && view.snapshot && view.expiresAt > Date.now() &&
         (view.channel || view.reuseUntil > Date.now())) {
       counters.cacheHits++
-      // Reapply local display names to this member's still-valid registry.
+      // Reapply account grants and local names to this member's still-valid registry.
       // This does not extend its permission deadline or require an HA fetch.
-      if (view.projectionVersion !== projectionVersion?.()) publish(view, { localOnly: true })
+      if (view.projectionVersion !== projectionVersion?.(session)) publish(view, { localOnly: true })
       return view.snapshot
     }
     const result = await waitFor(synchronize(view), signal)

@@ -75,8 +75,8 @@ test('the remote gateway can serve the account form and only the intended accoun
         } else assert.ok(paths?.includes(path))
     }
     for (const method of ['GET', 'POST', 'PUT', 'DELETE']) {
-        assert.equal(policy.allows(method, '/api/account', new Map()), ['GET', 'POST'].includes(method))
-        assert.equal(policy.allows(method, '/api/app/login', new Map()), false)
+        assert.equal(policy.allows(method, '/api/account'), ['GET', 'POST'].includes(method))
+        assert.equal(policy.allows(method, '/api/app/login'), false)
     }
     assert.doesNotMatch(gateway, /\/api\/app\/login\b/)
 })

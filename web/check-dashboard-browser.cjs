@@ -387,7 +387,7 @@ async function runCameraDeck(browser, origin, width, android = false) {
     page.setDefaultTimeout(5000)
     page.on('pageerror', e => errors.push(e.message))
     let layout = 'tabs', ptz = true, probes = 0, haimababi = false, dualEnabled = true, homeEnabled = true
-    let renamed = false, tplinkAutoplay, kudouding = false, kudoudingPtz = false, nurseryProbes = 0
+    let renamed = false, tplinkAutoplay, kudouding = false, kudoudingPtz = false, nurseryProbes = 0, remote = false
     const onvif = (primary, alias) => ({
         cameraSourceGroups:[[primary,alias]],
         entities:[primary,alias].map((id,index) => ({
@@ -411,7 +411,8 @@ async function runCameraDeck(browser, origin, width, android = false) {
             if (!response.ok()) return route.fulfill({response})
             const base = await response.json()
             return route.fulfill({json:{...base,tplinkCamera:dualEnabled,tplinkAutoplay,haimababiCamera:haimababi,tplinkPtz:ptz,cameraLayout:layout,
-                kudoudingCamera:kudouding,kudoudingPtz,
+                remote,kudoudingCamera:kudouding,kudoudingPtz,
+                tplinkVision:!remote && dualEnabled, kudoudingVision:!remote && kudouding, haimababiVision:!remote && haimababi,
                 ...(renamed && {tplinkCameraName:'沙发边',haimababiCameraName:'摇篮',kudoudingCameraName:'游戏区'}),
                 agentCamera:ptz || kudoudingPtz?'ptz':'read',visionConfigured:true,visionMinutes:0}})
         }
@@ -783,6 +784,41 @@ async function runCameraDeck(browser, origin, width, android = false) {
         await page.locator('#home-camera-view').waitFor({state:'hidden'})
         await check(null,[])
         assert.equal(sim.calls[haPath],haCalls)
+
+        // A remote account can be granted just the single feed, both devices
+        // or neither. Render actual MJPEG canvas frames, including on WebView.
+        remote = kudouding = true
+        sim.haDown = ptz = kudoudingPtz = dualEnabled = renamed = false
+        const priorProbes = nurseryProbes, priorOriginals = sim.originalRequests.length
+        await page.reload()
+        await page.locator('#home-camera-toggle').waitFor()
+        await check(null,[])
+        assert.match(await page.textContent('#home-camera-title'),/酷豆丁.*远程预览/)
+        assert.deepEqual(await quality.locator('option').allTextContents(),['流畅'])
+        await page.click('#home-camera-toggle')
+        await check(null,['home-camera'])
+        assert.ok(await page.isHidden('#home-camera-ask'))
+        await setHidden(true)
+        await check(null,[])
+        await setHidden(false)
+        await check(null,['home-camera'])
+        dualEnabled = true
+        await page.click('#refresh')
+        await page.click('#tab-all')
+        await check('all',all)
+        assert.ok(await page.isHidden('#tplink-camera-ask'))
+        await page.click('#tab-home')
+        await check('home',['home-camera'])
+        await setHidden(true)
+        await check('home',[])
+        const lastRequest = sim.calls[sources[2][1]]
+        kudouding = false
+        await setHidden(false)
+        await page.locator('#home-camera-view').waitFor({state:'hidden'})
+        await check(null,dual)
+        assert.equal(sim.calls[sources[2][1]],lastRequest)
+        assert.equal(nurseryProbes,priorProbes)
+        assert.equal(sim.originalRequests.length,priorOriginals)
         console.log('OK mock camera deck',width,android ? 'Android shell' : 'web')
     } finally {
         await context.close()
@@ -1680,8 +1716,13 @@ async function runAccounts(browser, origin, width) {
         const settings = async () => { await click('chat-settings-open'); await click('chat-account-open') }
         const name = '小青'
         const pass = 'offline-test-password'
+        // SSE can become ready before the dynamically imported suggestions
+        // module finishes its first protected request. Rotate the fixture's
+        // account only after both have loaded. Keep all stamp checks strict.
+        const dashboardReady = tab => tab.waitForFunction(stamp =>
+            window.accountStream === stamp && document.querySelector('#proactive-preview')?.textContent, sim.stamp)
         const panelLock = async () => {
-            await page.waitForFunction(stamp => window.accountStream === stamp,sim.stamp)
+            await dashboardReady(page)
             current = null
             if (appSession) sim.auth = appSession = false
             rotate()
@@ -1812,6 +1853,7 @@ async function runAccounts(browser, origin, width) {
         const other = await context.newPage()
         other.setDefaultTimeout(4500)
         await other.goto(origin+'/#account')
+        await dashboardReady(other)
         await other.click('#account-lock')
         await visible('account-name')
         assert.doesNotMatch(await page.locator('body').textContent(),/原有的个人对话/)
@@ -1938,7 +1980,7 @@ async function runAccounts(browser, origin, width) {
             // session must show the revoked connection before any private read.
             await submit(name,pass)
             await page.getByText('仅限直登成员的对话').waitFor()
-            await page.waitForFunction(stamp => window.accountStream === stamp,sim.stamp)
+            await dashboardReady(page)
             current = null
             sim.auth = appSession = false
             appLogin = 'setup'

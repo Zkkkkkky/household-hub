@@ -1,12 +1,16 @@
 import test from 'node:test'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { generateKeyPairSync } from 'node:crypto'
+import { parseEnv, promisify } from 'node:util'
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { createAssistantAccounts } from './auth/assistant-accounts.mjs'
+import { createRemoteComputers } from './auth/remote-computers.mjs'
+import { createTrustedPhones } from './auth/trusted-phones.mjs'
+import { transferSettings } from './transfers/settings.mjs'
 
 test('Windows panel checks both services and only dispatches confirmed, non-overlapping actions', {
   skip: process.platform !== 'win32',
@@ -25,7 +29,7 @@ test('Windows panel checks both services and only dispatches confirmed, non-over
     'DASHSCOPE_API_KEY=test-v02', 'DASHSCOPE_WORKSPACE_ID=demo-workspace',
     'HOUSEHOLD_OMNI_VOICE=Sunny', 'HOUSEHOLD_WEATHER_CITY=杭州',
     'HOUSEHOLD_RUNTIME_MODE=hybrid', 'HOUSEHOLD_DEVICE_SYNC=events',
-    'HOUSEHOLD_PAGE_PORT=12345', 'HOUSEHOLD_REMOTE_ORIGIN=https://home.example.com',
+    'HOUSEHOLD_PAGE_PORT=12345', 'HOUSEHOLD_REMOTE_ORIGIN=https://home.example.com:8443',
     'HOUSEHOLD_REMOTE_SECRET=' + '13'.repeat(32),
     'HOUSEHOLD_CAMERA_IDLE_SECONDS=30', 'HOUSEHOLD_TRUSTED_DEVICE_DAYS=30',
     'HOUSEHOLD_HOME_PRESENCE=0',
@@ -38,6 +42,19 @@ test('Windows panel checks both services and only dispatches confirmed, non-over
   const cli = await readFile(new URL('windows-settings.mjs', import.meta.url), 'utf8')
   const adapter = [
     "import os from 'node:os'",
+    "import { existsSync as fixtureExists, readFileSync as fixtureRead } from 'node:fs'",
+    // Never forward a fixture key over the network. Exercise the real desktop
+    // CLI, provider selection and balance parsing with only a synthetic reply.
+    "const balanceMode = fixtureExists('balance-mode') && fixtureRead('balance-mode', 'utf8')",
+    "if (balanceMode === 'empty') Object.assign(process.env, { HOUSEHOLD_AGENT_API_KEY: '', DASHSCOPE_API_KEY: '' })",
+    'globalThis.fetch = async (url, options) => {',
+    "  if (url !== 'https://api.deepseek.com/user/balance' || options.headers.Authorization !== 'Bearer test-a01') throw new Error()",
+    "  if (balanceMode === 'error') return new Response(null, {status: 401})",
+    '  return Response.json({ is_available: true, balance_infos: [',
+    "    {currency:'CNY', total_balance:'12.34', granted_balance:'2.34', topped_up_balance:'10.00'},",
+    "    {currency:'USD', total_balance:'0.50', granted_balance:'0.50', topped_up_balance:'0.00'},",
+    '  ]})',
+    '}',
     "import { syncBuiltinESMExports } from 'node:module'",
     "os.networkInterfaces = () => ({ LAN: [{ family: 'IPv4', address: '192.168.50.42', cidr: '192.168.50.42/24' }] })",
     'syncBuiltinESMExports()', '',
@@ -50,9 +67,28 @@ test('Windows panel checks both services and only dispatches confirmed, non-over
   try {
     const accounts = createAssistantAccounts(db)
     const first = 'member:' + 'a'.repeat(64)
+    const second = 'member:' + 'b'.repeat(64)
     accounts.rememberMember(first, 'A 家长')
-    accounts.rememberMember('member:' + 'b'.repeat(64), 'B 家人')
-    await accounts.provision(first, { name: '小绿', password: 'Original demo' })
+    accounts.rememberMember(second, 'B 家人')
+    const assistant = await accounts.provision(first, { name: '小绿', password: 'Original demo' })
+    let time = Date.UTC(2026, 10, 8, 3, 14)
+    const computers = createRemoteComputers(db, { now: () => time })
+    const origin = 'https://example.test'
+    const other = computers.issue({ origin, owner: second, credentialId: 'other-key', device: 'Safari · macOS' })
+    time += 3600000
+    computers.rotate(other.token, origin, other)
+    time += 3600000
+    computers.issue({ origin, owner: first, assistant, credentialId: 'test-key', device: 'Chrome · Windows' })
+    const phones = createTrustedPhones(db, { now: () => time })
+    for (const scope of ['home', 'remote']) {
+      const registration = phones.issue({
+        scope, origin: scope === 'home' ? 'https://192.168.50.100:8766' : origin,
+        owner: first, assistant, binding: 'b'.repeat(64), device: '测试手机',
+        publicKey: generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+      })
+      time += 3600000
+      if (scope === 'remote') phones.rotate(registration)
+    }
   } finally { db.close() }
   const storage = join(root, 'runtime', 'config', '.storage')
   await mkdir(storage, { recursive: true })
@@ -69,6 +105,20 @@ test('Windows panel checks both services and only dispatches confirmed, non-over
       "if (process.argv.length !== 2) throw new Error('Unexpected arguments')\n" +
       helper.replace(/from '(\.\/.+?\.mjs)'/g, (_, file) => 'from ' + JSON.stringify(new URL(file, import.meta.url).href)))
   }
+  // Keep the browser grants in this fixture valid regardless of wall-clock
+  // time. Exercise the real list and revoke operations, including read errors.
+  await mkdir(join(root, 'web', 'auth'), { recursive: true })
+  await writeFile(join(root, 'web', 'auth', 'remote-computers.mjs'), `
+    import { existsSync } from 'node:fs'
+    import { createRemoteComputers as create } from ${JSON.stringify(new URL('./auth/remote-computers.mjs', import.meta.url).href)}
+    export function createRemoteComputers(db) {
+      if (existsSync('unavailable-computers')) throw new Error('private-error')
+      return create(db, { now: () => Date.UTC(2026, 10, 9) })
+    }
+  `)
+  await writeFile(join(root, 'web', 'auth', 'trusted-phones.mjs'), `
+    export { createTrustedPhones } from ${JSON.stringify(new URL('./auth/trusted-phones.mjs', import.meta.url).href)}
+  `)
   // Use the production settings protocol with a synthetic local store and no
   // network access. Neither the test account nor this process can send a text.
   await writeFile(join(root, 'web', 'philips-settings.mjs'), `
@@ -106,6 +156,73 @@ test('Windows panel checks both services and only dispatches confirmed, non-over
   // Run the camera protocol with a synthetic provider. Status checks must
   // never open the source, and a failed replacement keeps the old pairing.
   await mkdir(join(root, 'web', 'devices', 'providers'), { recursive: true })
+  // Exercise the masked local pairing form against a private mock. It never
+  // contacts a console and stores only the test revision and access flags.
+  await writeFile(join(root, 'web', 'ps5-settings.mjs'), `
+    import assert from 'node:assert/strict'
+    import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+    assert.equal(process.argv.length, 2)
+    const file = 'test-ps5.json'
+    let state = existsSync(file) ? JSON.parse(readFileSync(file)) : { paired: false, remote: false, revision: '0' }
+    let data = ''
+    process.stdin.setEncoding('utf8')
+    for await (const chunk of process.stdin) data += chunk
+    const req = JSON.parse(data)
+    if (req.op === 'pair') {
+      assert.deepEqual(req, { op: 'pair', revision: state.revision, host: '192.168.50.75',
+        accountId: '12345678901234567', pin: req.pin, remote: state.revision !== '0',
+        ...(state.revision !== '0' && { standby: true }) })
+      if (req.pin !== '00124567') { console.log(JSON.stringify({ error: '配对码已失效' })); process.exit(0) }
+      state = { paired: true, remote: req.remote, standby: req.standby, revision: String(+state.revision + 1) }
+    } else if (req.op === 'upgrade') {
+      assert.deepEqual(req, { op: 'upgrade', revision: state.revision, accountId: '12345678901234567', pin: '00124567' })
+      state = { ...state, standby: true, revision: String(+state.revision + 1) }
+    } else if (req.op === 'disableStandby') {
+      assert.deepEqual(req, { op: 'disableStandby', revision: state.revision })
+      state = { ...state, standby: false, revision: String(+state.revision + 1) }
+    } else if (req.op === 'remove') {
+      assert.deepEqual(req, { op: 'remove', revision: state.revision })
+      state = { paired: false, remote: false, revision: String(+state.revision + 1) }
+    } else assert.deepEqual(req, { op: 'status' })
+    writeFileSync(file, JSON.stringify(state))
+    console.log(JSON.stringify({ ...state, message: '测试状态' }))
+  `)
+  await writeFile(join(root, 'web', 'psn-settings.mjs'), `
+    import assert from 'node:assert/strict'
+    import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+    assert.equal(process.argv.length, 2)
+    const file = 'test-psn.json'
+    const state = existsSync(file) ? JSON.parse(readFileSync(file)) : { connected: false, revision: '0' }
+    let data = ''
+    for await (const chunk of process.stdin) data += chunk
+    const req = JSON.parse(data)
+    if (req.op === 'connect') {
+      assert.deepEqual(req, { op: 'connect', revision: state.revision, npsso: req.npsso })
+      if (req.npsso === 'synthetic-expired'.padEnd(64, '_')) { console.log(JSON.stringify({ error: '授权已失效' })); process.exit(0) }
+      assert.equal(req.npsso, ('synthetic-token-' + state.revision).padEnd(64, '_'))
+      state.connected = true
+    } else if (req.op === 'remove') {
+      assert.deepEqual(req, { op: 'remove', revision: state.revision })
+      state.connected = false
+    } else assert.deepEqual(req, { op: 'status' })
+    if (req.op !== 'status') state.revision = String(+state.revision + 1)
+    writeFileSync(file, JSON.stringify(state))
+    console.log(JSON.stringify({ ...state, message: '测试授权状态' }))
+  `)
+  await writeFile(join(root, 'web', 'devices', 'lan-probes.mjs'), `
+    import assert from 'node:assert/strict'
+    export async function probeLanDevices(config) {
+      assert.equal(process.argv.length, 2)
+      assert.deepEqual(config, { ps5: true, uuSsid: '测试加速盒', gateways: ['192.168.50.1', '192.168.50.2'],
+        gameMonitor: true, gamePsn: true })
+      return [
+        { kind: 'ps5', index: 0, status: '待机中' },
+        { kind: 'uu', index: 0, status: '热点可见', detail: '无法确认加速状态。' },
+        { kind: 'gateway', index: 0, status: '局域网可达', detail: '时延均值 1 毫秒。' },
+        { kind: 'gateway', index: 1, status: '无响应' },
+      ]
+    }
+  `)
   for (const camera of ['Haimababi', 'Kudouding']) {
     const slug = camera.toLowerCase()
     const file = slug + '-settings.mjs'
@@ -137,7 +254,7 @@ function Get-HouseholdStatus {
     param($Root, $Port)
     if ($Port -ne 12345) { throw 'Bad port' }
     $values = [IO.File]::ReadAllText((Join-Path $Root 'status')).Split(',')
-    [pscustomobject]@{Dashboard=$values[0]; Assistant=$values[1]}
+    [pscustomobject]@{Dashboard=$values[0]; Assistant=$values[1]; Transfers=$values[2]; AndroidBrowserLogin=$values[3]}
 }
 `)
   // Build the real WPF visual tree off-screen. Replace the modal confirmation
@@ -166,8 +283,36 @@ function Get-HouseholdStatus {
             throw "Wrong controls for $status / $summary / $($ui.Summary.Text)"
         }
     }
+    function Wait-PanelPs5Action {
+        if (!$editor.Ps5Job -or $editor.Ps5Panel.IsEnabled -or !$editor.Ps5Timer.IsEnabled) { throw 'Missing PS5 busy state' }
+        if ($editor.Ps5Account.Password -or $editor.Ps5Pin.Password) { throw 'PS5 credentials left after submission' }
+        if (!$editor.Ps5Job.Process.WaitForExit(5000)) { throw 'PS5 action timed out' }
+        Complete-PanelPs5Action
+        if (!$editor.Ps5Panel.IsEnabled -or $editor.Ps5Timer.IsEnabled) { throw 'Stuck checking PS5' }
+    }
+    function Wait-PanelPsnAction {
+        if (!$editor.PsnJob -or $editor.PsnPanel.IsEnabled -or !$editor.PsnTimer.IsEnabled) { throw 'Missing PSN busy state' }
+        if ($editor.PsnToken.Password) { throw 'PSN token left after submission' }
+        if (!$editor.PsnJob.Process.WaitForExit(5000)) { throw 'PSN action timed out' }
+        Complete-PanelPsnAction
+        if (!$editor.PsnPanel.IsEnabled -or $editor.PsnTimer.IsEnabled) { throw 'Stuck checking PSN' }
+    }
+    function Wait-PanelBalances {
+        if (!$editor.BalanceJob -or $editor.BalanceRefresh.IsEnabled -or !$editor.BalanceTimer.IsEnabled) { throw 'Balance check did not start' }
+        if (!$editor.BalanceJob.Process.WaitForExit(5000) -or !$editor.BalanceJob.Response.Wait(5000)) { throw 'Balance check timed out' }
+        Complete-PanelBalances
+        if (!$editor.BalanceRefresh.IsEnabled -or $editor.BalanceTimer.IsEnabled) { throw 'Stuck checking balance' }
+    }
     function Press-PanelButton($button) {
         $button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($editor.Ps5Job) { Wait-PanelPs5Action }
+        if ($editor.PsnJob) { Wait-PanelPsnAction }
+        if ($editor.LanJob) {
+            if ($editor.LanPanel.IsEnabled -or !$editor.LanTimer.IsEnabled) { throw 'Missing LAN check busy state' }
+            if (!$editor.LanJob.Process.WaitForExit(5000)) { throw 'LAN check timed out' }
+            Complete-PanelLanCheck
+            if (!$editor.LanPanel.IsEnabled -or $editor.LanTimer.IsEnabled) { throw 'Stuck checking LAN' }
+        }
         if ($editor.WaterJob) {
             if ($editor.WaterPanel.IsEnabled -or !$editor.WaterTimer.IsEnabled) { throw 'Missing water busy state' }
             if (!$editor.WaterJob.Process.WaitForExit(5000)) { throw 'Water command timed out' }
@@ -215,7 +360,11 @@ function Get-HouseholdStatus {
         }
         if ($editor.AccountPage.Visibility -eq 'Visible') {
             $actions = if ($editor.AccountMode -eq 'list') {
-                'AccountAppStatus','AccountAuthorize','AccountDisconnect','AccountList','AccountRefresh','AccountNew','AccountReset','AccountDelete'
+                'AccountAppStatus','AccountAuthorize','AccountDisconnect','AccountList','AccountRefresh','AccountNew','AccountReset','AccountDelete','AccountAccess','AccountPhones','AccountComputers'
+            } elseif ($editor.AccountMode -in 'computers','phones') {
+                'TrustPanel','TrustCount','TrustRefresh','TrustList','TrustHint','TrustEmpty','TrustRevoke'
+            } elseif ($editor.AccountMode -eq 'access') {
+                'GrantScope','GrantOwner','GrantMember','GrantSearch','GrantList','GrantDefault','GrantVisible','GrantPreview','GrantControl','GrantVision','AccountSubmit'
             }
                 else { 'AccountPassword','AccountConfirm','AccountSubmit' }
             foreach ($id in @('AccountBack') + $actions) { Check-PanelBounds "$name / $id" $editor[$id] $content $frame }
@@ -232,6 +381,8 @@ function Get-HouseholdStatus {
         }
         if (!$env:HOUSEHOLD_PANEL_PREVIEW -or !$previewName) { return }
         if ($editor.AgentVisible.Text -or $editor.VoiceVisible.Text -or $editor.AgentKey.Password -or $editor.VoiceKey.Password -or
+            $editor.SearchKey.Password -or $editor.DaemonKey.Password -or
+            $editor.Ps5Account.Password -or $editor.Ps5Pin.Password -or $editor.Ps5Host.Text -or $editor.PsnToken.Password -or
             $editor.Cameras.Haimababi.Url.Password -or $editor.Cameras.Kudouding.Url.Password -or
             $editor.WaterPhone.Password -or $editor.WaterCode.Password -or
             $editor.AccountPassword.Password -or $editor.AccountConfirm.Password) {
@@ -249,7 +400,7 @@ function Get-HouseholdStatus {
         $opaque = [Windows.Media.Imaging.FormatConvertedBitmap]::new($preview,[Windows.Media.PixelFormats]::Bgr24,$null,0)
         $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
         $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($opaque))
-        $file = [IO.File]::Create($env:HOUSEHOLD_PANEL_PREVIEW + $previewName + '.png')
+        $file = [IO.File]::Create((Join-Path $env:HOUSEHOLD_PANEL_PREVIEW ($previewName + '.png')))
         try { $encoder.Save($file) } finally { $file.Dispose() }
     }
     function Save-PanelPreview($name) {
@@ -274,6 +425,86 @@ function Get-HouseholdStatus {
         throw 'Account navigation should not depend on model settings'
     }
     Check-PanelLayout 'direct account navigation' 710 420 'account-compact'
+    if ($editor.AccountList.SelectedItem -or !$editor.AccountPhones.IsEnabled) { throw 'Phone list depends on selected account' }
+    Press-PanelButton $editor.AccountPhones
+    if ($ui.PageTitle.Text -ne '可信手机' -or $editor.TrustList.Items.Count -ne 2 -or
+        $editor.AccountSubmit.Visibility -ne 'Collapsed' -or $editor.TrustRevoke.IsEnabled -or
+        $editor.TrustHint.Text -notlike '*分别授权*长期有效*' -or $editor.AccountMessage.Text -notlike '*立即断开*') {
+        throw "Incorrect trusted phone directory: $($editor.AccountMessage.Text)"
+    }
+    $remotePhone = $editor.TrustList.Items[0]
+    $homePhone = $editor.TrustList.Items[1]
+    if ($remotePhone.title -notlike '*小绿*测试手机*' -or $remotePhone.shortId -cne $remotePhone.id.Substring(0,8) -or
+        $remotePhone.period -notlike '*公网*长期有效*添加*2026-11-*' -or $remotePhone.usage -notlike '*最近使用*2026-11-*' -or
+        $homePhone.period -notlike '*家庭 HTTPS*' -or $homePhone.id -eq $remotePhone.id) { throw 'Missing phone metadata' }
+    $editor.TrustList.SelectedIndex = 0
+    if (!$editor.TrustRevoke.IsEnabled) { throw 'Cannot revoke a selected phone' }
+    Check-PanelLayout 'trusted phones compact' 710 420 'phones-compact'
+    Check-PanelLayout 'trusted phones' 804 565 'phones'
+    $state.Confirm = 'No'
+    Press-PanelButton $editor.TrustRevoke
+    Press-PanelButton $editor.TrustRefresh
+    if ($editor.TrustList.Items.Count -ne 2 -or $editor.TrustRevoke.IsEnabled) { throw 'Cancelled phone revocation changed trust' }
+    $editor.TrustList.SelectedIndex = 0
+    $state.Confirm = 'Yes'
+    Press-PanelButton $editor.TrustRevoke
+    if ($editor.TrustList.Items.Count -ne 1 -or $editor.TrustList.Items[0].id -ne $homePhone.id -or
+        $editor.AccountMessage.Text -notlike '*已撤销*立即断开*' -or $editor.TrustRevoke.IsEnabled) { throw 'Wrong phone trust revoked' }
+    Press-PanelButton $editor.AccountBack
+    if ($editor.TrustList.Items.Count -or $editor.AccountMode -ne 'list' -or $ui.Draft.Visibility -eq 'Visible') {
+        throw 'Phone trust remained after leaving its directory'
+    }
+    if ($editor.AccountList.SelectedItem -or !$editor.AccountComputers.IsEnabled) { throw 'Computer list depends on selected account' }
+    Press-PanelButton $editor.AccountComputers
+    if ($ui.PageTitle.Text -ne '公网可信电脑' -or $editor.TrustList.Items.Count -ne 2 -or
+        $editor.AccountSubmit.Visibility -ne 'Collapsed' -or $editor.TrustRevoke.IsEnabled -or
+        $editor.TrustHint.Text -notlike '*默认不记住*30 天*退出登录*锁定*' -or
+        $editor.AccountMessage.Text -notlike '*立即断开*') {
+        throw "Incorrect trusted computer directory: $($editor.AccountMessage.Text)"
+    }
+    $firstComputer = $editor.TrustList.Items[0]
+    $secondComputer = $editor.TrustList.Items[1]
+    if ($firstComputer.title -notlike '*小绿*Chrome*Windows*' -or $firstComputer.usage -notlike '*尚未恢复*' -or
+        $secondComputer.title -notlike '*家庭成员*Safari*macOS*' -or $secondComputer.usage -notlike '*上次恢复*2026-11-*' -or
+        $secondComputer.period -notlike '*开始*2026-11-*到期*2026-12-*') { throw 'Missing login metadata' }
+    $editor.TrustList.SelectedIndex = 0
+    if (!$editor.TrustRevoke.IsEnabled) { throw 'Cannot revoke a selected computer' }
+    Check-PanelLayout 'trusted computers compact' 710 420 'computers-compact'
+    Check-PanelLayout 'trusted computers' 804 565 'computers'
+    $state.Confirm = 'No'
+    Press-PanelButton $editor.TrustRevoke
+    Press-PanelButton $editor.TrustRefresh
+    if ($editor.TrustList.Items.Count -ne 2 -or $editor.TrustRevoke.IsEnabled) { throw 'Cancelled revocation changed a record' }
+    $editor.TrustList.SelectedIndex = 1
+    $state.Confirm = 'Yes'
+    Press-PanelButton $editor.TrustRevoke
+    if ($editor.TrustList.Items.Count -ne 1 -or $editor.TrustList.Items[0].id -ne $firstComputer.id -or
+        $editor.AccountMessage.Text -notlike '*已撤销*' -or $editor.TrustRevoke.IsEnabled) { throw 'Revoked the wrong record' }
+    $editor.TrustList.SelectedIndex = 0
+    $fault = Join-Path $Root 'unavailable-computers'
+    [IO.File]::WriteAllText($fault, 'unavailable')
+    Press-PanelButton $editor.TrustRefresh
+    if ($editor.TrustRevoke.IsEnabled -or $editor.TrustList.Items.Count -or $editor.AccountMessage.Text -like '*private-error*' -or
+        $editor.TrustEmpty.Text -notlike '*刷新*') { throw 'Failed refresh left stale computer actions or exposed a raw error' }
+    Remove-Item -LiteralPath $fault
+    Press-PanelButton $editor.TrustRefresh
+    $editor.TrustList.SelectedIndex = 0
+    Press-PanelButton $editor.TrustRevoke
+    if ($editor.TrustEmpty.Visibility -ne 'Visible' -or $editor.TrustList.Items.Count -or
+        $editor.TrustEmpty.Text -ne '暂无可信电脑。') { throw 'Missing empty trusted computer list' }
+    Press-PanelButton $editor.AccountBack
+    if ($editor.AccountMode -ne 'list' -or $editor.AccountList.Items.Count -ne 1 -or $ui.Draft.Visibility -eq 'Visible') {
+        throw 'Computer management altered an account or the configuration draft'
+    }
+    Press-PanelButton $editor.AccountPhones
+    if ($editor.TrustList.Items.Count -ne 1 -or $editor.TrustList.Items[0].id -ne $homePhone.id) {
+        throw 'Computer revocation changed trusted phones'
+    }
+    $editor.TrustList.SelectedIndex = 0
+    Press-PanelButton $editor.TrustRevoke
+    if ($editor.TrustEmpty.Visibility -ne 'Visible' -or $editor.TrustList.Items.Count -or
+        $editor.TrustEmpty.Text -ne '暂无可信手机。') { throw 'Missing empty trusted phone list' }
+    Press-PanelButton $editor.AccountBack
     Press-PanelButton $editor.AccountNew
     $editor.AccountName.Text = '模拟'
     $editor.AccountPassword.Password = $editor.AccountConfirm.Password = 'Cancelled demo'
@@ -325,6 +556,57 @@ function Get-HouseholdStatus {
         throw 'Secret exposed'
     }
     Save-PanelPreview 'model'
+    if ($editor.Balances.IsExpanded -or $editor.BalanceJob -or $editor.BalanceList.Items.Count) { throw 'Balance check started without opt-in' }
+    $balanceMode = Join-Path $Root 'balance-mode'
+    [IO.File]::WriteAllText($balanceMode, 'rows')
+    $editor.Balances.IsExpanded = $true
+    Wait-PanelBalances
+    if ($editor.BalanceList.Items.Count -ne 2 -or $editor.BalanceStatus.Text -or $ui.Draft.Visibility -eq 'Visible') {
+        throw "Missing balances or dirty settings: $($editor.BalanceStatus.Text)"
+    }
+    Check-PanelLayout 'balances' 804 565 'balances'
+    Check-PanelLayout 'compact balances' 710 460 'balances-compact'
+    Check-PanelBounds 'Balance refresh' $editor.BalanceRefresh $window.Content ([Windows.Rect]::new(0,0,710,393))
+    $firstRow = $editor.BalanceList.ItemContainerGenerator.ContainerFromIndex(0)
+    $rowTemplate = $editor.BalanceList.ItemTemplate
+    $billing = $rowTemplate.FindName('Billing', $firstRow)
+    Check-PanelBounds 'Balance link' $billing $window.Content ([Windows.Rect]::new(0,0,710,393))
+    if ($rowTemplate.FindName('BalanceValue', $firstRow).Text -notlike '*CNY 12.34*USD 0.50*' -or
+        $rowTemplate.FindName('KeyName', $firstRow).Text -notlike '*DeepSeek*••••' -or
+        $rowTemplate.FindName('EditBalance', $firstRow).Visibility -ne 'Collapsed' -or
+        $rowTemplate.FindName('CreditGrants', $firstRow).Visibility -ne 'Collapsed' -or
+        $editor.BalanceList.Items[1].amount -notlike '*不支持*' -or $editor.BalanceList.Items[1].title -notlike '*百炼*') {
+        throw 'Missing amount, mask or service name'
+    }
+    Press-PanelButton $billing
+    if ($state.LastCommand.Trim() -ne 'https://platform.deepseek.com/usage') { throw 'Wrong billing link' }
+    $state.LastCommand = ''
+    $savedRevision = $editor.Document.revision
+    $editor.Document.revision = 'expired'
+    Press-PanelButton $editor.BalanceRefresh
+    Wait-PanelBalances
+    if ($editor.BalanceList.Items.Count -or $editor.BalanceStatus.Text -notlike '*配置已被修改*') { throw 'Stale balances after refresh' }
+    $editor.Document.revision = $savedRevision
+    [IO.File]::WriteAllText($balanceMode, 'error')
+    Press-PanelButton $editor.BalanceRefresh
+    Wait-PanelBalances
+    if ($editor.BalanceList.Items[0].amount -ne '查询失败' -or $editor.BalanceList.Items[1].title -notlike '*百炼*') {
+        throw 'Missing partial balance query error'
+    }
+    [IO.File]::WriteAllText($balanceMode, 'empty')
+    Press-PanelButton $editor.BalanceRefresh
+    Wait-PanelBalances
+    if ($editor.BalanceList.Items.Count -or $editor.BalanceStatus.Text -notlike '*暂无*') { throw 'Missing balance empty state' }
+    [IO.File]::WriteAllText($balanceMode, 'rows')
+    $editor.Balances.IsExpanded = $false
+    $null = $editor.Model.ApplyTemplate()
+    $inputModel = $editor.Model.Template.FindName('PART_EditableTextBox', $editor.Model)
+    if (!$editor.Model.IsEditable -or !$inputModel -or $inputModel.Visibility -ne 'Visible' -or
+        $editor.Model.Items -notcontains 'deepseek-flash') { throw 'Missing editable model selector' }
+    $inputModel.Text = 'team/model@v2'
+    if ($editor.Model.Text -ne 'team/model@v2' -or $ui.Draft.Visibility -ne 'Visible') { throw 'Custom ID did not update the draft' }
+    $editor.Model.SelectedItem = 'deepseek-flash'
+    if ($editor.Model.Text -ne 'deepseek-flash' -or $ui.Draft.Visibility -eq 'Visible') { throw 'Restoring a model left a draft' }
     $editor.Advanced.IsExpanded = $true
     Save-PanelPreview 'advanced'
     if ($editor.FormViewport.ScrollableHeight -le 0) { throw 'Expected a scrollable advanced section' }
@@ -373,6 +655,85 @@ function Get-HouseholdStatus {
         $editor.AccountReset.IsEnabled -or $editor.AccountDelete.IsEnabled -or
         $editor.AccountList.Items[0].label -notlike 'A 家长*') { throw 'Account center must list accounts locally and mask settings' }
     Save-PanelPreview 'accounts'
+    $pairing = Join-Path $Root 'runtime/tplink-camera.dpapi'
+    [IO.File]::WriteAllText($pairing, 'dummy-pairing')
+    $nurseryPairing = Join-Path $Root 'runtime/kudouding.dpapi'
+    [IO.File]::WriteAllText($nurseryPairing, 'dummy-nursery')
+    if ($editor.AccountAccess.IsEnabled) { throw 'Device permissions require a selected account' }
+    $editor.AccountList.SelectedIndex = 0
+    Press-PanelButton $editor.AccountAccess
+    if ($editor.AccountMode -ne 'access' -or $editor.GrantOwner.Text -ne '小绿' -or
+        $editor.GrantScope.SelectedValue -ne 'remote' -or $editor.GrantList.Items.Count -ne 10 -or
+        $editor.AccountMessage.Text -notlike '*酷豆丁*') {
+        throw "Missing device authorization directory: $($editor.AccountMessage.Text)"
+    }
+    $editor.GrantSearch.Text = 'TP-LINK'
+    if ($editor.GrantList.Items.Count -ne 1 -or $editor.GrantVisible.IsChecked -or $editor.GrantPreview.IsChecked -or
+        !$editor.GrantPreview.IsEnabled -or $editor.GrantControl.IsEnabled -or $editor.GrantVision.IsEnabled -or
+        $editor.GrantDefault.IsEnabled -or $editor.AccountSubmit.IsEnabled) { throw 'Wrong remote camera grant defaults' }
+    $editor.GrantPreview.IsChecked = $true
+    Press-PanelButton $editor.GrantPreview
+    if (!$editor.GrantVisible.IsChecked -or !$editor.AccountSubmit.IsEnabled -or $editor.GrantScope.IsEnabled -or
+        $editor.GrantList.SelectedItem.status -ne '未保存') { throw 'Missing preview draft' }
+    Check-PanelLayout 'remote preview authorization' 710 420 'account-access-compact'
+    Press-PanelButton $editor.AccountSubmit
+    if (!$editor.GrantPreview.IsChecked -or !$editor.GrantDefault.IsEnabled -or $editor.AccountSubmit.IsEnabled -or
+        $editor.GrantControl.IsEnabled -or $editor.GrantVision.IsEnabled -or $editor.AccountMessage.Text -notlike '*已保存*') {
+        throw "Remote camera authorization failed: $($editor.AccountMessage.Text)"
+    }
+    $editor.GrantSearch.Text = '酷豆丁'
+    if ($editor.GrantList.Items.Count -ne 1 -or $editor.GrantVisible.IsChecked -or $editor.GrantPreview.IsChecked -or
+        !$editor.GrantPreview.IsEnabled -or $editor.GrantControl.IsEnabled -or $editor.GrantVision.IsEnabled) {
+        throw 'Kudouding inherited dual camera access or has non-preview permissions'
+    }
+    $editor.GrantPreview.IsChecked = $true
+    Press-PanelButton $editor.GrantPreview
+    Press-PanelButton $editor.AccountSubmit
+    if (!$editor.GrantVisible.IsChecked -or !$editor.GrantPreview.IsChecked -or !$editor.GrantDefault.IsEnabled -or
+        $editor.GrantControl.IsEnabled -or $editor.GrantVision.IsEnabled -or $editor.AccountSubmit.IsEnabled) {
+        throw 'Failed to save remote Kudouding preview'
+    }
+    $editor.GrantScope.SelectedValue = 'home'
+    $editor.GrantSearch.Text = '双摄'
+    if (!$editor.GrantControl.IsChecked -or !$editor.GrantVisible.IsChecked -or !$editor.GrantPreview.IsChecked -or
+        $editor.GrantVision.IsEnabled -or $editor.GrantDefault.IsEnabled) { throw 'Home scope inherited remote permissions' }
+    $editor.GrantVisible.IsChecked = $false
+    Press-PanelButton $editor.GrantVisible
+    if ($editor.GrantPreview.IsChecked -or $editor.GrantControl.IsChecked -or $editor.GrantControl.IsEnabled) {
+        throw 'Hiding a camera kept control or preview enabled'
+    }
+    $editor.GrantSearch.Text = '台灯'
+    $editor.GrantVisible.IsChecked = $false
+    Press-PanelButton $editor.GrantVisible
+    if ($editor.GrantChanges.Count -ne 2) { throw 'Search discarded permission edits' }
+    Press-PanelButton $editor.AccountSubmit
+    if ($editor.GrantVisible.IsChecked -or $editor.AccountSubmit.IsEnabled -or !$editor.GrantDefault.IsEnabled) {
+        throw "Empty grants lost on save: $($editor.AccountMessage.Text)"
+    }
+    $editor.GrantScope.SelectedValue = 'remote'
+    $editor.GrantSearch.Text = '酷豆丁'
+    if (!$editor.GrantPreview.IsChecked) { throw 'Remote Kudouding permission not persisted' }
+    $editor.GrantPreview.IsChecked = $false
+    Press-PanelButton $editor.GrantPreview
+    Press-PanelButton $editor.AccountSubmit
+    if ($editor.GrantVisible.IsChecked -or $editor.GrantPreview.IsChecked -or $editor.AccountSubmit.IsEnabled) {
+        throw 'Kudouding preview not revoked'
+    }
+    $editor.GrantSearch.Text = '双摄'
+    if (!$editor.GrantPreview.IsChecked) { throw 'Remote permission not persisted' }
+    Press-PanelButton $editor.GrantDefault
+    if ($editor.GrantVisible.IsChecked -or $editor.GrantPreview.IsChecked -or !$editor.AccountSubmit.IsEnabled) {
+        throw 'Restoring remote defaults did not hide dual camera'
+    }
+    Press-PanelButton $editor.AccountSubmit
+    if ($editor.GrantDefault.IsEnabled -or $editor.GrantPreview.IsChecked) { throw 'Default grant not restored' }
+    $editor.GrantSearch.Clear()
+    Save-PanelPreview 'account-access'
+    Press-PanelButton $editor.AccountBack
+    if ($editor.GrantList.Items.Count -or $editor.GrantOwner.Text -or $editor.ContextChars.Text -ne '24500' -or
+        $editor.AccountMode -ne 'list' -or $state.LastCommand) { throw 'Permissions interfered with settings or account navigation' }
+    Remove-Item -LiteralPath $pairing
+    Remove-Item -LiteralPath $nurseryPairing
     if (!$editor.AccountAuthorize.IsEnabled -or $editor.AccountDisconnect.Visibility -ne 'Collapsed' -or
         $editor.AccountAppStatus.Text -notlike '*未授权*') { throw 'Bad initial default connection' }
     Open-PanelAppAuthorization (('t' * 43) + '&unsafe=1')
@@ -604,12 +965,142 @@ function Get-HouseholdStatus {
     foreach ($id in 'PhoneLan','PhoneRemote','LanIp','LanTlsDir','AndroidCert','AndroidStatus') {
         Check-PanelBounds "Phone / $id" $view.FindName($id) $window.Content ([Windows.Rect]::new(0,0,804,498))
     }
-    if ($editor.PhoneLan.Text -notlike '*未启用' -or $editor.PhoneRemote.Text -notlike '*https://home.example.com' -or
+    if ($editor.PhoneLan.Text -notlike '*未启用' -or $editor.PhoneRemote.Text -notlike '*https://home.example.com:8443' -or
         $editor.LanIp.Text -or $editor.LanTlsDir.Text -or $editor.AndroidCert.Text -or
         $editor.AndroidStatus.Text -ne '未配置') { throw 'Unexpected phone settings' }
+    if ($editor.AndroidBrowserLogin.SelectedValue -ne '0' -or
+        $editor.AndroidBrowserStatus.Text -notlike '*运行状态待确认*已保存为关闭*' -or
+        $view.FindName('AndroidBrowserHint').Text -notlike '*重启看板*覆盖安装 1.2.1*返回本机 App*') {
+        throw 'Missing Android browser login defaults or guidance'
+    }
+    $editor.AndroidBrowserLogin.SelectedValue = '1'
+    if ($editor.AndroidBrowserStatus.Text -notlike '*需填写 APK 指纹*' -or $ui.Draft.Visibility -ne 'Visible') {
+        throw 'Missing prerequisite in Android browser login draft'
+    }
+    foreach ($size in @(@(710,460,393,'-compact'),@(804,565,498,''))) {
+        Check-PanelLayout 'Browser login reflow' $size[0] $size[1] $null
+        $offset = $view.FindName('AndroidBrowserRow').TransformToAncestor($editor.FormViewport).Transform([Windows.Point]::new(0,0)).Y
+        $editor.FormViewport.ScrollToVerticalOffset($editor.FormViewport.VerticalOffset + $offset - 6)
+        Check-PanelLayout 'Browser login settings' $size[0] $size[1] ('AndroidBrowserLogin' + $size[3])
+        foreach ($id in 'AndroidBrowserLogin','AndroidBrowserStatus','AndroidBrowserHint') {
+            Check-PanelBounds "Browser login / $id" $view.FindName($id) $window.Content ([Windows.Rect]::new(0,0,$size[0],$size[2]))
+        }
+    }
+    $editor.AndroidBrowserLogin.SelectedValue = '0'
+    if ($ui.Draft.Visibility -eq 'Visible') { throw 'Reverting browser login left a draft' }
     $editor.LanIp.Text = '192.168.50.42'
     if ($ui.Draft.Visibility -ne 'Visible') { throw 'Missing phone draft' }
     $editor.LanIp.Clear()
+    if ($editor.TransferEnabled.SelectedValue -ne '1' -or $editor.TransferMaxFileMB.Text -ne '100' -or
+        $editor.TransferQuotaMB.Text -ne '1024' -or $editor.TransferRetentionHours.Text -ne '72' -or
+        $editor.TransferPage.IsEnabled -or $editor.TransferStatus.Text -notlike '*运行状态待确认*') { throw 'Wrong transfer defaults' }
+    Check-PanelState 'ready,ready,0' '运行中' $true $false $true
+    if ($editor.TransferPage.IsEnabled -or $editor.TransferStatus.Text -notlike '*当前已关闭*重启后开启*') {
+        throw 'Confused live and saved transfer switches'
+    }
+    Check-PanelState 'ready,ready,1,0' '运行中' $true $false $true
+    if ($editor.AndroidBrowserStatus.Text -notlike '*当前已关闭*已保存为关闭*') { throw 'Missing disabled browser login status' }
+    if (!$editor.TransferPage.IsEnabled -or $editor.TransferStatus.Text -notlike '*当前已开启*需配置家庭 HTTPS*') {
+        throw 'Missing transfer status'
+    }
+    foreach ($size in @(@(710,460,393,'-compact'),@(804,565,498,''))) {
+        Check-PanelLayout 'Transfer reflow' $size[0] $size[1] $null
+        $offset = $view.FindName('TransferPanel').TransformToAncestor($editor.FormViewport).Transform([Windows.Point]::new(0,0)).Y
+        $editor.FormViewport.ScrollToVerticalOffset($editor.FormViewport.VerticalOffset + $offset - 2)
+        Check-PanelLayout 'Transfer settings' $size[0] $size[1] ('TransferPanel' + $size[3])
+        foreach ($id in 'TransferPage','TransferStatus','TransferEnabled','TransferMaxFileMB','TransferQuotaMB','TransferRetentionHours') {
+            Check-PanelBounds "Transfer / $id" $editor[$id] $window.Content ([Windows.Rect]::new(0,0,$size[0],$size[2]))
+        }
+    }
+    Press-PanelButton $editor.TransferPage
+    if ($state.LastCommand.Trim() -ne 'http://127.0.0.1:12345/#transfers' -or $ui.Draft.Visibility -eq 'Visible') {
+        throw 'Transfer shortcut must open the local dashboard without editing settings'
+    }
+    $state.LastCommand = ''
+    if ($editor.TaskAgent.SelectedValue -ne '1' -or $editor.TaskPush.SelectedValue -ne '1' -or
+        $editor.TaskLimit.Text -ne '12' -or $editor.TaskTimeout.Text -ne '90' -or $editor.TaskSearch.SelectedValue -ne '0' -or
+        $editor.TaskStatus.Text -notlike '*对话模型已配置*设备巡检需配置令牌*联网搜索已关闭*手机通知需家庭 HTTPS*' -or
+        $editor.SearchKey -isnot [Windows.Controls.PasswordBox] -or $editor.DaemonKey -isnot [Windows.Controls.PasswordBox]) {
+        throw 'Wrong task defaults'
+    }
+    foreach ($size in @(@(710,460,393,'-compact'),@(804,565,498,''))) {
+        Check-PanelLayout 'Task reflow' $size[0] $size[1] $null
+        foreach ($section in 'TaskPanel','TaskSources') {
+            $offset = $view.FindName($section).TransformToAncestor($editor.FormViewport).Transform([Windows.Point]::new(0,0)).Y
+            $editor.FormViewport.ScrollToVerticalOffset($editor.FormViewport.VerticalOffset + $offset - 2)
+            Check-PanelLayout 'Task settings' $size[0] $size[1] ($section + $size[3])
+            $fields = if ($section -eq 'TaskPanel') { 'TaskPage','TaskStatus','TaskAgent','TaskPush','TaskPushHint','TaskLimit','TaskTimeout' }
+                else { 'DaemonKey','DaemonClear','DaemonMask','TaskSearch','SearchKey','SearchClear','SearchMask' }
+            foreach ($id in $fields) {
+                Check-PanelBounds "Tasks / $id" $view.FindName($id) $window.Content ([Windows.Rect]::new(0,0,$size[0],$size[2]))
+            }
+        }
+    }
+    Press-PanelButton $view.FindName('TaskPage')
+    if ($state.LastCommand.Trim() -ne 'http://127.0.0.1:12345/#tasks' -or $ui.Draft.Visibility -eq 'Visible') {
+        throw 'Task shortcut must open the local dashboard without editing settings'
+    }
+    $state.LastCommand = ''
+    foreach ($name in 'TaskAgent','TaskPush','TaskSearch','TransferEnabled') {
+        $old = $editor[$name].SelectedValue
+        $editor[$name].SelectedValue = if ($old -eq '1') { '0' } else { '1' }
+        if ($ui.Draft.Visibility -ne 'Visible') { throw "Missing draft for $name" }
+        if ($name -eq 'TaskPush' -and $editor.TaskPushHint.Text -notlike '*撤销全家*') { throw 'No push revocation warning' }
+        $editor[$name].SelectedValue = $old
+        if ($ui.Draft.Visibility -eq 'Visible') { throw "Stuck draft for $name" }
+    }
+    $editor.SearchKey.Password = 'test-new'
+    if ($ui.Draft.Visibility -ne 'Visible' -or $editor.SearchHint.Visibility -ne 'Collapsed') { throw 'Missing task key draft' }
+    $editor.SearchKey.Clear()
+    if ($ui.Draft.Visibility -eq 'Visible') { throw 'Stuck task key draft' }
+    if ($editor.LanPs5.SelectedValue -ne '0' -or $editor.LanUuSsid.Text -or $editor.LanGateways.Text -or
+        $editor.LanStatus.Visibility -eq 'Visible') { throw 'Unexpected LAN defaults' }
+    if ($editor.GameMonitor.SelectedValue -ne '0' -or $editor.GamePsn.SelectedValue -ne '0' -or
+        $editor.GameStatus.Text -notlike '*局域网发现*' -or $editor.PsnAccess.IsExpanded -or
+        (Test-Path -LiteralPath (Join-Path $Root 'test-psn.json'))) { throw 'Unexpected game defaults' }
+    foreach ($id in 'GameMonitor','GamePsn') {
+        $editor[$id].SelectedValue = '1'
+        if ($ui.Draft.Visibility -ne 'Visible') { throw "Missing game draft for $id" }
+        $editor[$id].SelectedValue = '0'
+        if ($ui.Draft.Visibility -eq 'Visible') { throw "Stuck game draft for $id" }
+    }
+    $editor.LanPs5.SelectedValue = '1'
+    $editor.GameMonitor.SelectedValue = $editor.GamePsn.SelectedValue = '1'
+    Press-PanelButton $editor.GamePage
+    if ($state.LastCommand.Trim() -ne 'http://127.0.0.1:12345/#devices') { throw 'Missing game dashboard link' }
+    if ($ui.Draft.Visibility -ne 'Visible') { throw 'Missing PS5 draft' }
+    if ($editor.Ps5Wake.IsExpanded -or (Test-Path -LiteralPath (Join-Path $Root 'test-ps5.json'))) { throw 'PS5 status should be lazy' }
+    $editor.Ps5Wake.IsExpanded = $true
+    Wait-PanelPs5Action
+    if ($editor.Ps5Form.Visibility -eq 'Visible' -or $editor.Ps5EnableHint.Visibility -ne 'Visible') {
+        throw 'Unsaved discovery should not permit pairing'
+    }
+    $editor.Ps5Wake.IsExpanded = $false
+    $editor.LanUuSsid.Text = '测试加速盒'
+    $editor.LanGateways.Text = '127.0.0.1'
+    Press-PanelButton $editor.LanCheck
+    if ($editor.LanStatus.Text -notlike '*IPv4*') { throw 'Invalid LAN target accepted' }
+    $editor.LanGateways.Text = '192.168.50.1,192.168.50.2'
+    if ($editor.LanStatus.Text) { throw 'Stale LAN status after edit' }
+    $editor.City.Text = '临时'
+    Press-PanelButton $editor.LanCheck
+    if ($editor.LanStatus.Text -notlike '*PS5*待机中*加速盒*无法确认加速状态*电信主网关*1 毫秒*电信子网关 1*无响应*' -or
+        $editor.City.Text -ne '临时' -or $ui.Draft.Visibility -ne 'Visible') { throw 'LAN preview failed or lost draft' }
+    $editor.City.Text = '杭州'
+    foreach ($size in @(@(710,460,393,'lan-compact'),@(804,565,498,'lan'))) {
+        Check-PanelLayout 'LAN reflow' $size[0] $size[1] $null
+        $offset = $editor.LanPanel.TransformToAncestor($editor.FormViewport).Transform([Windows.Point]::new(0,0)).Y
+        $editor.FormViewport.ScrollToVerticalOffset($editor.FormViewport.VerticalOffset + $offset - 2)
+        Check-PanelLayout 'LAN settings' $size[0] $size[1] $size[3]
+        foreach ($id in 'LanPs5','LanUuSsid','LanGateways','LanCheck') {
+            Check-PanelBounds "LAN / $id" $view.FindName($id) $window.Content ([Windows.Rect]::new(0,0,$size[0],$size[2]))
+        }
+    }
+    $editor.LanPs5.SelectedValue = '0'
+    $editor.GameMonitor.SelectedValue = $editor.GamePsn.SelectedValue = '0'
+    $editor.LanGateways.Clear()
+    $editor.LanUuSsid.Clear()
+    if ($editor.LanStatus.Text -or $ui.Draft.Visibility -eq 'Visible') { throw 'LAN check saved a draft or kept stale results' }
     $editor.FormViewport.ScrollToVerticalOffset($cameraOffset - 65)
     foreach ($size in @(@(710,460,393,'camera-compact'),@(804,565,498,'camera'))) {
         Check-PanelLayout 'PTZ reflow' $size[0] $size[1] $null
@@ -738,7 +1229,10 @@ function Get-HouseholdStatus {
     $editor.AgentKey.Password = 'dummy'
     if ($ui.Draft.Visibility -ne 'Visible') { throw 'No draft marker for a key edit' }
     Press-PanelButton $editor.AgentShow
+    $editor.Balances.IsExpanded = $true
+    if ($editor.AgentVisible.Text -or $editor.AgentKey.Password -ne 'dummy' -or !$editor.BalanceJob) { throw 'Balance check changed draft' }
     Press-PanelButton $ui.NavOverview
+    if ($editor.BalanceJob -or $editor.BalanceTimer.IsEnabled -or $editor.Balances.IsExpanded) { throw 'Balance query remained active' }
     if ($editor.AgentVisible.Text) { throw 'Exposed key when returning to overview' }
     Press-PanelButton $ui.NavModel
     Press-PanelButton $editor.Cancel
@@ -762,6 +1256,22 @@ function Get-HouseholdStatus {
     Press-PanelButton $editor.Save
     if ($editor.Feedback.Text -notlike '*看图摘要保留时间*') { throw 'Invalid vision minutes accepted' }
     $editor.VisionMinutes.Text = '0'
+    $editor.TaskLimit.Text = '61'
+    Press-PanelButton $editor.Save
+    if ($editor.Feedback.Text -notlike '*每小时自主执行次数*') { throw 'Out of range agent limit accepted' }
+    $editor.TaskLimit.Text = '7'
+    $editor.TaskTimeout.Text = '120'
+    $editor.TaskSearch.SelectedValue = '1'
+    $editor.SearchKey.Password = 'test-s01'
+    $editor.DaemonKey.Password = 'test-d01'
+    $editor.TaskPush.SelectedValue = '0'
+    $editor.TransferMaxFileMB.Text = '128'
+    $editor.TransferQuotaMB.Text = '64'
+    Press-PanelButton $editor.Save
+    if ($editor.Feedback.Text -notlike '*容量不能小于*') { throw 'Transfer quota below the file limit accepted' }
+    $editor.TransferQuotaMB.Text = '512'
+    $editor.TransferRetentionHours.Text = '24'
+    $editor.TransferEnabled.SelectedValue = '0'
     $editor.LanIp.Text = '127.0.0.1'
     Press-PanelButton $editor.Save
     if ($editor.Feedback.Text -notlike '*IPv4*') { throw 'Loopback accepted as LAN address' }
@@ -770,10 +1280,17 @@ function Get-HouseholdStatus {
     Press-PanelButton $editor.Save
     if ($editor.Feedback.Text -notlike '*HTTPS 证书目录*') { throw 'Missing certificates accepted' }
     $editor.LanTlsDir.Clear()
+    $editor.AndroidBrowserLogin.SelectedValue = '1'
+    Press-PanelButton $editor.Save
+    if ($editor.Feedback.Text -notlike '*系统浏览器验证*APK*') { throw 'Browser login enabled without an APK fingerprint' }
     $editor.AndroidCert.Text = '11:22'
     Press-PanelButton $editor.Save
     if ($editor.Feedback.Text -notlike '*SHA-256*') { throw 'Bad APK fingerprint accepted' }
     $editor.AndroidCert.Text = 'AB' * 32
+    $editor.LanPs5.SelectedValue = '1'
+    $editor.GameMonitor.SelectedValue = $editor.GamePsn.SelectedValue = '1'
+    $editor.LanUuSsid.Text = '测试加速盒'
+    $editor.LanGateways.Text = '192.168.50.1,192.168.50.2'
     $editor.CameraLayout.SelectedValue = 'all'
     $editor.TplinkAutoplay.SelectedValue = '0'
     $editor.TplinkPtz.SelectedValue = '0'
@@ -781,20 +1298,118 @@ function Get-HouseholdStatus {
     $editor.AgentCamera.SelectedValue = 'read'
     $editor.City.Text = '南京'
     Press-PanelButton $ui.NavModel
+    $editor.Provider.SelectedValue = 'custom'
+    if ($editor.Model.Text -or $editor.BaseUrl.Text -or !$editor.Advanced.IsExpanded) { throw 'Missing blank custom profile' }
     $editor.Provider.SelectedValue = 'openai'
-    if ($editor.BaseUrl.Text -notlike 'https://api.openai.com/*') { throw 'Provider defaults not updated' }
+    if ($editor.BaseUrl.Text -notlike 'https://api.openai.com/*' -or $editor.AgentMask.Text -ne '未配置' -or
+        $editor.Model.Text -ne 'gpt-5.4-mini' -or $editor.Model.Items -notcontains 'gpt-6.3-astra' -or
+        $editor.Model.Items -notcontains 'gpt-4.1-mini') { throw 'Provider defaults not updated' }
+    if ($editor.ProfileOptions.Visibility -ne 'Visible' -or $editor.ProfileOnly.IsChecked) { throw 'Missing profile-only option' }
+    Press-PanelButton $editor.AgentShow
+    if ($editor.AgentVisible.Text) { throw 'Another provider key was shown' }
     Press-PanelButton $editor.Save
     if ($editor.Feedback.Text -notlike '*API Key*') { throw 'Key reuse across providers' }
     $editor.AgentKey.Password = 'test-a03'
-    $editor.Model.Text = 'gpt-4.1-mini'
+    $editor.Model.SelectedItem = 'gpt-4.1-mini'
+    $editor.ProfileOnly.IsChecked = $true
     Press-PanelButton $editor.Save
-    if ($ui.Settings.Visibility -ne 'Collapsed' -or $editor.AgentKey.Password -or
+    if ($ui.Settings.Visibility -ne 'Collapsed' -or $ui.ModelName.Text -notlike '*deepseek-flash*') { throw 'Alternate provider replaced default' }
+    Press-PanelButton $ui.NavModel
+    if ($editor.ProfileOptions.Visibility -ne 'Collapsed' -or $editor.ProfileOnly.IsChecked -or
+        $editor.Provider.SelectedValue -ne 'deepseek' -or $editor.City.Text -ne '南京') { throw 'Alternate provider disturbed other settings' }
+    $editor.Balances.IsExpanded = $true
+    Wait-PanelBalances
+    if ($editor.BalanceList.Items.Count -ne 4 -or $editor.BalanceList.Items[1].title -notlike '*OpenAI*' -or
+        $editor.BalanceList.Items[1].scope -notlike '*备用对话*组织共享*' -or $editor.BalanceList.Items[3].title -notlike '*Brave Search*') {
+        throw 'Missing alternate, voice or search balance'
+    }
+    Check-PanelLayout 'alternate balances' 804 565 'balances-alternate'
+    $altRow = $editor.BalanceList.ItemContainerGenerator.ContainerFromIndex(1)
+    $grants = $rowTemplate.FindName('CreditGrants', $altRow)
+    if ($grants.Visibility -ne 'Visible') { throw 'OpenAI grants link missing' }
+    Press-PanelButton $grants
+    if ($state.LastCommand.Trim() -ne 'https://platform.openai.com/settings/organization/billing/credit-grants') { throw 'Wrong grants link' }
+    $state.LastCommand = ''
+    $editor.City.Text = '杭州'
+    Press-PanelButton $rowTemplate.FindName('EditBalance', $altRow)
+    $form = $editor.BalanceRecord
+    if (!$form -or $form.Currency.SelectedValue -ne 'USD' -or $form.Value.Text -or $editor.BalanceRefresh.IsEnabled) {
+        throw 'Missing blank manual record form'
+    }
+    $form.Value.Text = '10.123456789'
+    Press-PanelButton $rowTemplate.FindName('RecordSave', $altRow)
+    if ($editor.BalanceJob -or !$form.Status.Text) { throw 'Invalid manual amount was accepted' }
+    $form.Currency.SelectedValue = 'CNY'
+    $form.Value.Text = '-12.34'
+    if ($form.Status.Text) { throw 'Stale manual balance validation message' }
+    Check-PanelLayout 'balance editor' 710 460 $null
+    $offset = $altRow.TransformToAncestor($editor.FormViewport).Transform([Windows.Point]::new(0,0)).Y
+    $editor.FormViewport.ScrollToVerticalOffset($editor.FormViewport.VerticalOffset + $offset - 2)
+    Check-PanelLayout 'balance editor' 710 460 'balance-editor'
+    foreach ($id in 'CreditGrants','Billing','RecordSave','RecordCancel','RecordValue','RecordCurrency') {
+        Check-PanelBounds $id $rowTemplate.FindName($id, $altRow) $window.Content ([Windows.Rect]::new(0,0,710,393))
+    }
+    Press-PanelButton $rowTemplate.FindName('RecordSave', $altRow)
+    Wait-PanelBalances
+    if ($editor.BalanceRecord -or $editor.BalanceList.Items[1].amount -notlike '*手动记录*CNY -12.34*' -or
+        $editor.BalanceList.Items[1].time -notlike '*记录时间*' -or $editor.City.Text -ne '杭州' -or $ui.Draft.Visibility -ne 'Visible') {
+        throw 'Manual balance did not update or changed unrelated draft'
+    }
+    Press-PanelButton $editor.BalanceRefresh
+    Wait-PanelBalances
+    Check-PanelLayout 'manual balance' 710 460 'balance-manual'
+    $altRow = $editor.BalanceList.ItemContainerGenerator.ContainerFromIndex(1)
+    Press-PanelButton $rowTemplate.FindName('EditBalance', $altRow)
+    if ($editor.BalanceRecord.Value.Text -ne '-12.34' -or $editor.BalanceRecord.Currency.SelectedValue -ne 'CNY') {
+        throw 'Saved manual balance did not survive refresh'
+    }
+    $state.Confirm = 'No'
+    Press-PanelButton $rowTemplate.FindName('RecordClear', $altRow)
+    if ($editor.BalanceJob -or !$editor.BalanceRecord) { throw 'Cancelled clearing a balance still made a change' }
+    $state.Confirm = 'Yes'
+    Press-PanelButton $rowTemplate.FindName('RecordClear', $altRow)
+    Wait-PanelBalances
+    if ($editor.BalanceRecord -or $editor.BalanceList.Items[1].value -or $editor.BalanceList.Items[1].timeVisibility -ne 'Collapsed') {
+        throw 'Cleared balance still visible'
+    }
+    $editor.City.Text = '南京'
+    if ($ui.Draft.Visibility -eq 'Visible') { throw 'Balance editor left dirty settings' }
+    $editor.Provider.SelectedValue = 'openai'
+    if ($editor.ProfileOnly.IsChecked -or $editor.Model.Text -ne 'gpt-4.1-mini' -or $editor.AgentMask.Text -ne '已配置') {
+        throw 'Saved alternate provider unavailable'
+    }
+    Press-PanelButton $editor.Save
+    if ($ui.Settings.Visibility -ne 'Collapsed' -or $editor.AgentKey.Password -or $editor.BalanceList.Items.Count -or
         $ui.ModelName.Text -notlike '*gpt-4.1-mini*') { throw 'Edited config not saved' }
     Press-PanelButton $ui.NavModel
+    $editor.Provider.SelectedValue = 'deepseek'
+    if ($editor.AgentKey.Password -or $editor.AgentMask.Text -ne '已配置' -or $editor.Model.Text -ne 'deepseek-flash') {
+        throw 'DeepSeek was not preserved after switching to OpenAI'
+    }
+    Press-PanelButton $editor.AgentShow
+    if ($editor.AgentVisible.Text -ne 'test-a01') { throw 'Incorrect saved provider key' }
+    $editor.Provider.SelectedValue = 'openai'
+    if ($editor.AgentVisible.Text -or $editor.Model.Text -ne 'gpt-4.1-mini') { throw 'Saved OpenAI profile was not restored' }
     if ($editor.CameraIdle.Text -ne '25' -or $editor.City.Text -ne '南京') { throw 'Missing saved settings' }
+    if ($editor.TransferEnabled.SelectedValue -ne '0' -or $editor.TransferMaxFileMB.Text -ne '128' -or
+        $editor.TransferQuotaMB.Text -ne '512' -or $editor.TransferRetentionHours.Text -ne '24' -or
+        $editor.TransferStatus.Text -notlike '*当前已开启*重启后关闭*') { throw 'Missing saved transfer settings' }
+    if ($editor.TaskLimit.Text -ne '7' -or $editor.TaskTimeout.Text -ne '120' -or $editor.TaskPush.SelectedValue -ne '0' -or
+        $editor.TaskSearch.SelectedValue -ne '1' -or $editor.SearchMask.Text -ne '已配置' -or $editor.DaemonMask.Text -ne '已配置' -or
+        $editor.SearchKey.Password -or $editor.DaemonKey.Password -or
+        $editor.TaskStatus.Text -notlike '*巡检令牌已配置*搜索已配置*手机通知已关闭*') { throw 'Missing task settings' }
+    if ($editor.LanPs5.SelectedValue -ne '1' -or $editor.LanUuSsid.Text -ne '测试加速盒' -or
+        $editor.LanGateways.Text -ne '192.168.50.1,192.168.50.2') { throw 'Missing saved LAN settings' }
+    if ($editor.GameMonitor.SelectedValue -ne '1' -or $editor.GamePsn.SelectedValue -ne '1' -or
+        $editor.GameStatus.Text -notlike '*配对*PSN*重启看板*') { throw 'Missing game settings' }
     if ($editor.VoiceMicInfo.Text -notlike '*仅配置了 HTTP*录音*HTTPS*重启看板*') { throw 'Missing HTTP microphone warning' }
     if ($editor.LanIp.Text -ne '192.168.50.42' -or $editor.PhoneLan.Text -notlike '*http://192.168.50.42:12345' -or
         $editor.AndroidCert.Text -ne ('AB' * 32) -or $editor.AndroidStatus.Text -notlike '*已配置*') { throw 'Missing saved phone settings' }
+    Check-PanelState 'ready,ready,1,0' '运行中' $true $false $true
+    if ($editor.AndroidBrowserLogin.SelectedValue -ne '1' -or
+        $editor.AndroidBrowserStatus.Text -notlike '*当前已关闭*已保存为开启*') { throw 'Confused saved and running browser login' }
+    Check-PanelState 'ready,ready,1,1' '运行中' $true $false $true
+    if ($editor.AndroidBrowserStatus.Text -notlike '*当前已开启*已保存为开启*') { throw 'Missing enabled browser login status' }
     if ($editor.CameraLayout.SelectedValue -ne 'all' -or $editor.TplinkPtz.SelectedValue -ne '0' -or
         $editor.KudoudingPtz.SelectedValue -ne '0') { throw 'Missing camera settings' }
     if ($editor.TplinkAutoplay.SelectedValue -ne '0') { throw 'Missing manual playback preference' }
@@ -808,9 +1423,126 @@ function Get-HouseholdStatus {
     $editor.ContextChars.Text = '12000'
     if ($editor.ActivityMinutes.Text -ne '12') { throw 'Missing saved activity interval' }
     Press-PanelButton $ui.NavGeneral
+    $editor.PsnAccess.IsExpanded = $true
+    Wait-PanelPsnAction
+    if ($editor.PsnToken -isnot [Windows.Controls.PasswordBox] -or $editor.PsnRemove.Visibility -ne 'Collapsed' -or
+        !$editor.PsnConnect.IsEnabled -or $editor.PsnStatus.Text -ne 'PSN 未连接') { throw 'Unexpected PSN defaults' }
+    Press-PanelButton $editor.PsnOpen
+    if ($state.LastCommand.Trim() -ne 'https://ca.account.sony.com/api/v1/ssocookie') { throw 'Unexpected Sony login URL' }
+    foreach ($size in @(@(710,460,393,'-compact'),@(804,565,498,''))) {
+        Check-PanelLayout 'Game reflow' $size[0] $size[1] $null
+        foreach ($section in 'Game','Psn') {
+            $offset = $editor[$section + 'Panel'].TransformToAncestor($editor.FormViewport).Transform([Windows.Point]::new(0,0)).Y
+            $editor.FormViewport.ScrollToVerticalOffset($editor.FormViewport.VerticalOffset + $offset - 2)
+            Check-PanelLayout "$section settings" $size[0] $size[1] ($section + $size[3])
+            $fields = if ($section -eq 'Game') { 'GamePage','GameMonitor','GamePsn','GameStatus' }
+                else { 'PsnToken','PsnConnect','PsnOpen','PsnRefresh' }
+            foreach ($id in $fields) {
+                Check-PanelBounds "$section / $id" $editor[$id] $window.Content ([Windows.Rect]::new(0,0,$size[0],$size[2]))
+            }
+        }
+    }
+    foreach ($bad in 'short','{"npsso":"synthetic-token"}',('!' * 64),('x' * 65)) {
+        $editor.PsnToken.Password = $bad
+        Press-PanelButton $editor.PsnConnect
+        if ($editor.PsnToken.Password -or $editor.PsnMessage.Text -notlike '*64 位*JSON*') { throw 'Malformed NPSSO not rejected locally' }
+    }
+    $editor.PsnToken.Password = 'synthetic-token-0'.PadRight(64, '_')
+    Press-PanelButton $editor.PsnConnect
+    if ($editor.PsnStatus.Text -ne 'PSN 已连接' -or $editor.PsnConnect.Content -ne '更新连接' -or
+        $editor.PsnRemove.Visibility -ne 'Visible' -or $editor.GameStatus.Text -notlike '*PSN 已连接*') { throw 'Failed PSN connect' }
+    $editor.PsnToken.Password = 'synthetic-expired'.PadRight(64, '_')
+    Press-PanelButton $editor.PsnConnect
+    if ($editor.PsnMessage.Text -notlike '*失效*' -or !$editor.PsnConnected) { throw 'PSN error discarded previous access' }
+    $editor.PsnToken.Password = 'synthetic-token-1'.PadRight(64, '_')
+    Press-PanelButton $editor.PsnConnect
+    Press-PanelButton $editor.PsnRefresh
+    if (!$editor.PsnConnected -or $editor.PsnRevision -ne '2') { throw 'PSN update not saved' }
+    $state.Confirm = 'No'
+    Press-PanelButton $editor.PsnRemove
+    if (!$editor.PsnConnected) { throw 'PSN removed without confirmation' }
+    $state.Confirm = 'Yes'
+    Press-PanelButton $editor.PsnRemove
+    if ($editor.PsnConnected -or $editor.PsnRemove.Visibility -ne 'Collapsed' -or
+        $editor.ContextChars.Text -ne '12000') { throw 'PSN removal failed or changed pending settings' }
+    $editor.Ps5Wake.IsExpanded = $true
+    Wait-PanelPs5Action
+    if ($editor.Ps5Account -isnot [Windows.Controls.PasswordBox] -or $editor.Ps5Pin -isnot [Windows.Controls.PasswordBox] -or
+        $editor.Ps5Remote.IsChecked -or $editor.Ps5Standby.IsChecked -or $editor.Ps5Status.Text -ne '未配对' -or $editor.Ps5Form.Visibility -ne 'Visible' -or
+        $editor.Ps5Remove.Visibility -ne 'Collapsed') { throw 'Unexpected PS5 defaults' }
+    foreach ($size in @(@(710,460,393,'ps5-compact'),@(804,565,498,'ps5'))) {
+        Check-PanelLayout 'PS5 reflow' $size[0] $size[1] $null
+        $offset = $editor.Ps5Panel.TransformToAncestor($editor.FormViewport).Transform([Windows.Point]::new(0,0)).Y
+        $editor.FormViewport.ScrollToVerticalOffset($editor.FormViewport.VerticalOffset + $offset - 2)
+        Check-PanelLayout 'PS5 settings' $size[0] $size[1] $size[3]
+        foreach ($id in 'Ps5Host','Ps5Account','Ps5Pin','Ps5Remote','Ps5Standby','Ps5Pair','Ps5Refresh') {
+            Check-PanelBounds "PS5 / $id" $view.FindName($id) $window.Content ([Windows.Rect]::new(0,0,$size[0],$size[2]))
+        }
+    }
+    foreach ($code in '1234','99999999','00124567') {
+        $editor.Ps5Host.Text = '192.168.50.75'
+        $editor.Ps5Account.Password = '12345678901234567'
+        $editor.Ps5Pin.Password = $code
+        Press-PanelButton $editor.Ps5Pair
+        if ($editor.Ps5Account.Password -or $editor.Ps5Pin.Password -or $editor.Ps5Host.Text) { throw 'PS5 inputs not cleared' }
+        if ($code -eq '1234' -and $editor.Ps5Message.Text -notlike '*8 位*') { throw 'Short pairing code accepted' }
+        if ($code -eq '99999999' -and $editor.Ps5Message.Text -notlike '*失效*') { throw 'Expired pairing code accepted' }
+    }
+    if ($editor.Ps5Form.Visibility -ne 'Collapsed' -or $editor.Ps5Status.Text -notlike '*已配对*仅家庭*' -or
+        $editor.Ps5Remove.Visibility -ne 'Visible') { throw 'PS5 local pairing failed' }
+    if ($editor.Ps5Upgrade.Visibility -ne 'Visible' -or $editor.Ps5Disable.Visibility -eq 'Visible') { throw 'Missing upgrade action' }
+    Press-PanelButton $editor.Ps5Upgrade
+    if ($editor.Ps5HostField.Visibility -ne 'Collapsed' -or $editor.Ps5Permissions.Visibility -ne 'Collapsed' -or
+        $editor.Ps5Pair.Content -ne '授权待机') { throw 'Standby upgrade must target only the paired host' }
+    $editor.Ps5Account.Password = '12345678901234567'
+    $editor.Ps5Pin.Password = '00124567'
+    Press-PanelButton $editor.Ps5Pair
+    if ($editor.Ps5Disable.Visibility -ne 'Visible' -or $editor.Ps5StandbyStatus.Text -notlike '*每次需确认*') { throw 'No standby access' }
+    $state.Confirm = 'No'
+    Press-PanelButton $editor.Ps5Disable
+    if (!$editor.Ps5HasStandby) { throw 'Standby removed without confirmation' }
+    Press-PanelButton $editor.Ps5Remove
+    if (!$editor.Ps5Paired) { throw 'Cancelled removal revoked PS5 pairing' }
+    $state.Confirm = 'Yes'
+    $editor.LanPs5.SelectedValue = '0'
+    Press-PanelButton $editor.Ps5Disable
+    if (!$editor.Ps5Paired -or $editor.Ps5HasStandby) { throw 'Standby revoke removed pairing or left standby enabled' }
+    Press-PanelButton $editor.Ps5Remove
+    if ($editor.Ps5Paired -or $editor.Ps5Form.Visibility -eq 'Visible') { throw 'PS5 revoke should work with discovery off' }
+    $editor.LanPs5.SelectedValue = '1'
+    $editor.Ps5Host.Text = '192.168.50.75'
+    $editor.Ps5Account.Password = '12345678901234567'
+    $editor.Ps5Pin.Password = '00124567'
+    $editor.Ps5Remote.IsChecked = $true
+    $editor.Ps5Standby.IsChecked = $true
+    Press-PanelButton $editor.Ps5Pair
+    Press-PanelButton $editor.Ps5Refresh
+    if ($editor.Ps5Status.Text -notlike '*已配对*公网*' -or !$editor.Ps5HasStandby) { throw 'Missing explicit standby or remote wake permission' }
+    Press-PanelButton $editor.Ps5Disable
+    if ($editor.Ps5Status.Text -notlike '*公网*' -or $editor.Ps5HasStandby) { throw 'Standby changes affected remote wake access' }
+    Press-PanelButton $editor.Ps5Remove
+    if ($editor.Ps5Status.Text -ne '未配对' -or $editor.Ps5Remote.IsChecked -or $editor.ContextChars.Text -ne '12000') {
+        throw 'PS5 removal retained permissions or lost unrelated draft'
+    }
+    $editor.Ps5Account.Password = 'demo-pending'
+    $editor.Ps5Pin.Password = '00124567'
+    $editor.PsnToken.Password = 'synthetic-pending'
+    Press-PanelButton $ui.NavModel
+    if ($editor.PsnToken.Password -or $editor.PsnAccess.IsExpanded) { throw 'PSN token retained on navigation' }
+    if ($editor.Ps5Account.Password -or $editor.Ps5Pin.Password -or $editor.Ps5Wake.IsExpanded) { throw 'PS5 credentials retained on navigation' }
+    Press-PanelButton $ui.NavGeneral
     $editor.ActivityMode.SelectedValue = 'manual'
+    $editor.TaskAgent.SelectedValue = '0'
+    $editor.TaskSearch.SelectedValue = '0'
+    $editor.TaskPush.SelectedValue = '1'
+    $editor.TransferEnabled.SelectedValue = '1'
+    $editor.TransferRetentionHours.Text = '48'
+    $editor.SearchClear.IsChecked = $true
+    $editor.DaemonClear.IsChecked = $true
+    $editor.LanGateways.Text = '192.168.50.1'
     $editor.LanIp.Clear()
     $editor.AndroidCert.Clear()
+    $editor.AndroidBrowserLogin.SelectedValue = '0'
     if ($editor.AgentCamera.SelectedValue -ne 'read') { throw 'Child activity changed camera permission' }
     if ($editor.VisionMinutes.Text -ne '0') { throw 'Child activity changed vision minutes' }
     $editor.VisionMinutes.Text = '30'
@@ -830,6 +1562,33 @@ function Get-HouseholdStatus {
     $state.Child.HasExited = $true
     $state.Child | Add-Member NoteProperty ExitCode 0
     Check-PanelState 'ready,ready' '运行中' $true $false $true
+    [IO.File]::WriteAllText($pairing, 'new-dummy-pairing')
+    Press-PanelButton $ui.NavAccounts
+    $editor.AccountList.SelectedIndex = 0
+    Press-PanelButton $editor.AccountAccess
+    $editor.GrantScope.SelectedValue = 'home'
+    $editor.GrantSearch.Text = '双摄'
+    if ($editor.GrantTarget.Text -notlike '*TP-LINK*' -or $editor.AccountMessage.Text -notlike '*场景*家庭报告*') {
+        throw 'Missing target or account restrictions'
+    }
+    foreach ($id in 'GrantVisible','GrantControl','GrantPreview','GrantVision') {
+        if (!$editor[$id].IsChecked -or !$editor[$id].IsEnabled) { throw "Disabled home permission: $id" }
+    }
+    Check-PanelLayout 'all authorized modules' 710 420 'account-access-home'
+    $editor.GrantVision.IsChecked = $false
+    Press-PanelButton $editor.GrantVision
+    if (!$editor.GrantPreview.IsChecked -or !$editor.GrantControl.IsChecked -or $editor.GrantVision.IsChecked) {
+        throw 'Vision restriction changed the live preview or PTZ'
+    }
+    $editor.GrantPreview.IsChecked = $false
+    Press-PanelButton $editor.GrantPreview
+    if ($editor.GrantVisible.IsChecked -or $editor.GrantVision.IsEnabled -or $editor.GrantControl.IsEnabled) {
+        throw 'Removing direct video left dependent permissions'
+    }
+    Press-PanelButton $ui.NavOverview
+    if ($editor.GrantList.Items.Count -or $editor.GrantChanges.Count -or $editor.GrantOwner.Text) {
+        throw 'Grant drafts survived navigation'
+    }
     Press-PanelButton $ui.OpenPage
     if ($state.LastCommand.Trim() -ne 'http://127.0.0.1:12345/') { throw 'Bad dashboard URL' }
     $state.LastCommand = ''
@@ -864,6 +1623,24 @@ function Get-HouseholdStatus {
   assert.match(stdout, /Panel OK/)
   assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_AGENT_MODEL=gpt-4\.1-mini/)
   assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_CHILD_ACTIVITY_MODE=manual/)
+  assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_LAN_PS5=1/)
+  assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_GAME_MONITOR=1/)
+  assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_GAME_PSN=1/)
+  const afterApply = await readFile(config, 'utf8')
+  assert.deepEqual(transferSettings(parseEnv(afterApply)), {
+    enabled: true, maxFileMB: 128, quotaMB: 512, retentionHours: 48,
+  })
+  assert.match(afterApply, /HOUSEHOLD_TASK_HOURLY_LIMIT=7/)
+  assert.match(afterApply, /HOUSEHOLD_TASK_TIMEOUT_SECONDS=120/)
+  assert.match(afterApply, /HOUSEHOLD_TASK_AGENT_ENABLED=0/)
+  assert.match(afterApply, /HOUSEHOLD_TASK_WEB_SEARCH_ENABLED=0/)
+  assert.match(afterApply, /HOUSEHOLD_TASK_PUSH_ENABLED=1/)
+  assert.match(afterApply, /^HOUSEHOLD_ANDROID_BROWSER_LOGIN=0\r?$/m)
+  assert.doesNotMatch(afterApply, /HOUSEHOLD_TASK_SEARCH_KEY|HOUSEHOLD_HA_DAEMON_TOKEN|test-s01|test-d01/)
+  assert.doesNotMatch(await readFile(config, 'utf8'), /synthetic-|npsso|standby/i)
+  assert.doesNotMatch(await readFile(config, 'utf8'), /00124567|12345678901234567|192\.168\.50\.75|demo-pending/)
+  assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_LAN_UU_SSID=测试加速盒/)
+  assert.match(await readFile(config, 'utf8'), /^HOUSEHOLD_LAN_GATEWAYS=192\.168\.50\.1\r?$/m)
   assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_CHILD_ACTIVITY_MINUTES=12/)
   assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_CHAT_CONTEXT_CHARS=12000/)
   assert.match(await readFile(config, 'utf8'), /HOUSEHOLD_CAMERA_LAYOUT=tabs/)

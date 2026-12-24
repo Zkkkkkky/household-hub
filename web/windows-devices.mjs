@@ -5,16 +5,38 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { readDashboardEnv } from './dashboard-env.mjs'
+import { cameraOptions } from './camera-options.mjs'
+import { lanDirectory, readLanSettings } from './lan-settings.mjs'
+import { remoteSettings } from './network/remote-settings.mjs'
 import { HomeAssistantError, normalizeDevices } from './home-assistant.mjs'
 import { transaction } from './memory-manager.mjs'
 import { createDeviceNames, deviceNameKey } from './devices/names.mjs'
+import { supportsRemotePreview } from './devices/camera-access.mjs'
 import { waterStore } from './devices/philips-cloud.mjs'
+import { createPs5Wake } from './devices/ps5-wake.mjs'
 import { createTplinkProvider } from './devices/providers/tplink.mjs'
 import { createHaimababiProvider } from './devices/providers/haimababi.mjs'
 import { createKudoudingProvider } from './devices/providers/kudouding.mjs'
-import { kudoudingBinding } from './devices/kudouding-binding.mjs'
+import { kudoudingBinding, withoutBackupVideo } from './devices/kudouding-binding.mjs'
 
-function homeDevices(runtime, directDeviceId) {
+// The offline registry has no live states. Only offer restrictions for domains
+// the dashboard supports. Runtime checks still decide each individual action.
+const controllable = new Set(['switch', 'light', 'humidifier', 'climate', 'water_heater', 'fan', 'cover', 'media_player', 'vacuum'])
+
+function homeModules(device, policy, camera) {
+    const entities = device.entities.filter(e => !policy || e.domain !== 'camera' || policy.canView(e.id))
+    if (!entities.length) return []
+    const capabilities = ['visible']
+    if (!device.controlBlocked && entities.some(e => controllable.has(e.domain) && (!policy || policy.canControl(e.id)))) {
+        capabilities.push('control')
+    }
+    if (entities.some(e => e.domain === 'camera') ||
+        (device.robotVideo && (!policy || policy.canView(device.robotVideo.vacuumId)))) capabilities.push('preview')
+    if (camera.agentCamera !== 'off' && entities.some(e => e.visionCamera)) capabilities.push('vision')
+    return capabilities
+}
+
+function homeDevices(runtime, binding, scope, describe) {
     function registry(type, field) {
         const path = join(runtime, 'config', '.storage', 'core.' + type + '_registry')
         if (type === 'area' && !existsSync(path)) return []
@@ -29,23 +51,56 @@ function homeDevices(runtime, directDeviceId) {
     const areas = registry('area', 'areas').map(item => ({ area_id: item.id ?? item.area_id, name: item.name }))
     // Reuse the dashboard's device/room fallbacks and its exclusion of
     // auxiliary video devices, service entries and credential entities.
-    return normalizeDevices([[], devices, entities, areas]).devices
-        .filter(device => device.entities.length && !device.philipsWater && device.id !== directDeviceId)
+    const snapshot = normalizeDevices([[], devices, entities, areas])
+    const visible = scope === 'home' ? withoutBackupVideo(snapshot, binding) : snapshot
+    return visible.devices
+        .filter(device => device.entities.length && !device.philipsWater && (scope || device.id !== binding?.deviceId))
         .map(device => ({
             id: deviceNameKey('ha', device.id), originalName: device.name,
             room: device.room, source: 'Home Assistant',
+            ...(scope && device.entities.every(e => e.domain === 'camera') && { previewOnly: true }),
+            ...describe(device),
         }))
 }
 
-export async function panelInventory(runtime, { hybrid, water } = {}) {
+export async function panelInventory(runtime, { hybrid, water, env, scope } = {}) {
     const devices = []
     const warnings = []
+    if (scope) env ??= readDashboardEnv(join(runtime, 'dashboard.env')).values
+    const remote = scope === 'remote'
+    const camera = cameraOptions(env ?? {})
+    let policy
+    if (remote) {
+        try {
+            const { localSites, remoteSite } = await import('./network/sites.mjs')
+            const { createRemotePolicy } = await import('./remote-policy.mjs')
+            const settings = remoteSettings(env, join(runtime, 'gateway', 'remote.env'))
+            if (remoteSite(settings, localSites(env))) policy = createRemotePolicy(settings)
+            else warnings.push('尚未配置公网 HTTPS 入口。')
+        } catch { warnings.push('请检查公网入口和设备授权配置。') }
+    }
+    function modules(available, optIn = false) {
+        if (!scope) return {}
+        const capabilities = remote && !policy ? [] : available
+        return { capabilities, defaults: optIn ? [] : capabilities }
+    }
     const kudouding = hybrid && createKudoudingProvider({ storage: join(runtime, 'kudouding.dpapi') }).version()
     const binding = kudoudingBinding(runtime, kudouding)
     try {
-        devices.push(...homeDevices(runtime, binding?.deviceId))
+        devices.push(...homeDevices(runtime, binding, scope, device => modules(homeModules(device, policy, camera))))
     } catch {
         warnings.push('未能读取本机 Home Assistant 设备清单，请检查接入状态后刷新。')
+    }
+    try {
+        const settings = readLanSettings(env ?? readDashboardEnv(join(runtime, 'dashboard.env')).values)
+        const paired = scope && settings.ps5 && await createPs5Wake({ storage: join(runtime, 'ps5-wake.dpapi') }).refresh()
+        for (const { name, room, identity, kind } of lanDirectory(settings)) {
+            const ps5 = kind === 'ps5' ? paired : null
+            devices.push({ id: deviceNameKey('lan', identity), originalName: name, room, source: '局域网检测',
+                ...modules(remote && !ps5?.remote ? [] : ps5 ? ['visible', 'control'] : ['visible']) })
+        }
+    } catch {
+        warnings.push('未能读取局域网设备，请检查「基础设置」中的游戏与网络配置。')
     }
     if (hybrid) {
         const dual = createTplinkProvider({ storage: join(runtime, 'tplink-camera.dpapi') }).version()
@@ -54,15 +109,22 @@ export async function panelInventory(runtime, { hybrid, water } = {}) {
             ['tplink', 'TP-LINK 双摄', dual], ['haimababi', '海马爸比智慧 SC-AI28', baby],
             ['kudouding', '酷豆丁摄像头', kudouding],
         ]) {
-            if (version) devices.push({ id: deviceNameKey(source, version), originalName,
-                room: '未分配房间', source: '摄像头直连' })
+            if (!version) continue
+            const remotePreview = remote && supportsRemotePreview(source)
+            const ptz = source === 'tplink' ? camera.ptz : source === 'kudouding' && camera.kudoudingPtz
+            const capabilities = remote ? (remotePreview ? ['visible', 'preview'] : []) :
+                ['visible', ...(ptz ? ['control'] : []), 'preview', ...(camera.agentCamera !== 'off' ? ['vision'] : [])]
+            devices.push({ id: deviceNameKey(source, version), originalName, ...(scope && { directCamera: true }),
+                room: '未分配房间', source: '摄像头直连',
+                ...modules(capabilities, remotePreview) })
         }
     }
     try {
         const grant = water?.version() && await water.load()
         const chosen = grant && grant.devices.find(item => item.fingerprint === grant.fingerprint)
         if (chosen) devices.push({ id: deviceNameKey('philips', chosen.fingerprint),
-            originalName: '飞利浦净水器', room: chosen.name, source: '飞利浦直连' })
+            originalName: '飞利浦净水器', room: chosen.name, source: '飞利浦直连',
+            ...modules(remote ? [] : grant.enabled === false ? ['visible'] : ['visible', 'control']) })
     } catch {
         warnings.push('未能读取净水器授权，请核对本机运行账户。')
     }
@@ -134,6 +196,7 @@ if (import.meta.main) {
         const path = configured ? resolve(root, configured) : join(runtime, 'butler.sqlite')
         const inventory = await panelInventory(runtime, {
             hybrid: (process.env.HOUSEHOLD_RUNTIME_MODE ?? values.HOUSEHOLD_RUNTIME_MODE) === 'hybrid',
+            env: { ...values, ...process.env },
             water: waterStore(dirname(path)),
         })
         mkdirSync(dirname(path), { recursive: true })

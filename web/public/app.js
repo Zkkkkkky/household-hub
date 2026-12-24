@@ -202,6 +202,8 @@ const capabilityPanel = byId('capabilities')
 let capabilities
 const memoryPanel = byId('memory')
 let memoryCenter
+const transferPanel = byId('transfers')
+let transfers
 let proactive
 let historyRevision = 0
 let archiveRevision
@@ -234,14 +236,18 @@ const state = {
 let remoteAccess
 // A running dashboard can still serve new files before its route table is
 // restarted. Only request the remote assets when the backend offers them.
-async function loadRemoteAccess() {
-    const { createRemoteAccess } = await import('./remote.js')
+function loadRemoteStyles() {
     const stylesheet = document.createElement('link')
     stylesheet.rel = 'stylesheet'
     stylesheet.href = '/remote.css'
     document.head.append(stylesheet)
+}
+async function loadRemoteAccess() {
+    const { createRemoteAccess } = await import('./remote.js')
+    loadRemoteStyles()
     remoteAccess = createRemoteAccess({
         byId, jsonRequest, signOut: disconnect,
+        forgetPhone: () => state.phone?.forget(),
         sessionStamp: () => !state.signingOut && state.session?.sessionStamp,
         onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
     })
@@ -277,6 +283,9 @@ let patrolEvents = []
 let pluginRecords = []
 let pendingActions = []
 let scheduleRecords = []
+let taskView
+let scheduleRevision = 0
+let pendingResultId
 let skillRecords = []
 let toastTimer = null
 let followThread = true
@@ -319,6 +328,9 @@ const deviceIcons = {
     sensor: 'M2 12h5l3-8 4 16 3-8h5',
     binary_sensor: 'M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8m-4-4h.01',
     device_tracker: 'M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-4 8 0m-4 4h.01',
+    ps5: 'M7 6h10q3 0 4 6l1 5a2 2 0 0 1-3 2l-4-4H9l-4 4a2 2 0 0 1-3-2l1-5q1-6 4-6ZM5.5 10.5h4m-2-2v4m7-1h.1m2.5-2h.1',
+    uu: 'M9 3 4 12h6l-1 9 11-12h-7l2-6Z',
+    gateway: 'M3 13h18v7H3Zm2 0V4m14 9V4M6 16.5h.1m3 0h.1m3 0h.1M9 7q3-3 6 0m-4 3q1-1 2 0',
     home: 'M3 10 12 3l9 7v10h-6v-6H9v6H3Z',
 }
 
@@ -474,8 +486,8 @@ function renderCameraChat() {
     byId('vision-ptz-info').hidden = !ptzNames.length
     byId('vision-ptz-info').textContent = ptzNames.length ? '你可以让管家小幅点动 ' + ptzNames.join('或') + '，不会自动巡航。' : ''
     const sources = []
-    for (const [id, available] of [['home', homeCamera.canInspect], ['tplink', directAvailable('tplink')],
-        ['haimababi', directAvailable('haimababi')]]) {
+    for (const [id, available] of [['home', homeCamera.direct ? directVision('kudouding') : homeCamera.canInspect],
+        ['tplink', directVision('tplink')], ['haimababi', directVision('haimababi')]]) {
         const button = byId(id + '-camera-ask')
         button.hidden = !read || !available
         button.disabled = state.sending || voice.busy
@@ -503,6 +515,7 @@ function renderSession() {
     signIn.hidden = authenticated || !state.session || state.session.remote
     signOut.hidden = !authenticated
     signOut.disabled = state.signingOut
+    byId('transfer-link').hidden = !transferStamp()
     byId('chat-sign-out').hidden = !authenticated
     byId('chat-settings-open').hidden = !authenticated
     byId('agent').classList.toggle('connected', authenticated)
@@ -525,16 +538,24 @@ function renderSession() {
             agentStatus = '模型未配置'
             notice = state.session.remote ? '远程文字对话暂不可用。' : '请先在 Windows 管家配置中设置对话模型。'
         } else {
-            agentStatus = state.session.agentModel || 'Agent 已就绪'
+            agentStatus = state.modelPicker?.activeLabel() || state.session.agentModel || 'Agent 已就绪'
         }
     } else if (state.sessionError) {
         agentStatus = '服务不可用'
     }
-    byId('agent-status').textContent = (account?.name ? account.name + ' · ' : '') +
-        agentStatus + (configured && thinkingMode.checked ? ' · 思考' : '')
+    state.modelPicker?.render()
+    const quickSwitch = !byId('model-open').hidden
+    const thinking = configured && thinkingMode.checked ? '思考' : ''
+    const identity = quickSwitch ? [account?.name, thinking].filter(Boolean).join(' · ') : ''
+    byId('agent-account').hidden = !identity
+    byId('agent-account').textContent = identity
+    byId('agent-status').textContent = quickSwitch ? (state.session.agentModel || agentStatus) :
+        [account?.name, agentStatus, thinking].filter(Boolean).join(' · ')
+    byId('agent-status').title = agentStatus
+    byId('model-open').title = quickSwitch ? '切换模型 · ' + agentStatus : ''
     showNotice(agentNotice, notice)
 
-    const canChooseMode = authenticated && configured && !state.signingOut
+    const canChooseMode = authenticated && configured && !state.signingOut && !state.modelPicker?.saving
     thinkingMode.disabled = !canChooseMode
     renderComposer(canChooseMode)
     byId('system-open').hidden = !authenticated || !systemPanel || state.session.remote || state.session.appSession
@@ -582,7 +603,18 @@ function entityReading(entity, label = labelOf(entity), reported = null) {
     return [label, formattedState(entity), reported, entity]
 }
 
+// These measurements come from the household host. Signal strength refers
+// to the Wi-Fi it can see, and a gateway reply only verifies the local link.
+function lanReadings({ kind, status, latencyMs, signalPct }) {
+    const label = kind === 'uu' ? 'Wi-Fi 热点' : kind === 'gateway' ? '响应状态' : '主机状态'
+    const readings = [[label, status]]
+    if (Number.isFinite(latencyMs)) readings.push(['局域网延迟', formattedValue(latencyMs, 'ms')])
+    if (Number.isFinite(signalPct)) readings.push(['电脑接收信号', formattedValue(signalPct, '%')])
+    return readings
+}
+
 function quickReadings(device, primary) {
+    if (device.lanStatus) return lanReadings(device.lanStatus)
     if (!primary) return [['实体状态', '暂无状态']]
     const readings = []
     if (primary.domain !== 'sensor' && primary.domain !== 'binary_sensor') {
@@ -611,19 +643,19 @@ function quickReadings(device, primary) {
 }
 
 function createCard(device) {
+    const lan = device.lanStatus
     const primary = primaryEntity(device)
     const button = element('button', 'device-card')
+    if (lan) button.classList.add('lan-card')
     const hasLiveView = homeCamera.deviceId === device.id
     button.type = 'button'
-    if (hasLiveView) {
-        button.addEventListener('click', () => {
-            if (homeCamera.section.hidden) selectCameraTab('home')
-            homeCamera.title.focus()
-        })
-    } else {
-        button.setAttribute('aria-haspopup', 'dialog')
-        button.addEventListener('click', () => openDetails(device))
-    }
+    if (!hasLiveView) button.setAttribute('aria-haspopup', 'dialog')
+    button.addEventListener('click', () => {
+        // A direct grant can replace the top preview without a new HA snapshot.
+        if (homeCamera.deviceId !== device.id) return openDetails(device)
+        if (homeCamera.section.hidden) selectCameraTab('home')
+        homeCamera.title.focus()
+    })
     const name = element('span', 'card-name', device.name)
     name.id = `card-name-${device.id}`
     const label = element('span', 'card-title')
@@ -632,7 +664,7 @@ function createCard(device) {
     if (metadata) label.append(element('span', 'card-subtitle', metadata))
     const glyph = element('span', 'device-glyph', device.philipsWater ? '水' : deviceTypes.get(primary?.domain)?.label || '家')
     glyph.setAttribute('aria-hidden', 'true')
-    glyph.dataset.kind = device.philipsWater ? 'water' : primary?.domain ?? ''
+    glyph.dataset.kind = device.philipsWater ? 'water' : lan?.kind ?? primary?.domain ?? ''
     glyph.append(lineIcon(deviceIcons[glyph.dataset.kind] || deviceIcons.home))
     const header = element('span', 'card-header')
     const arrow = element('span', 'card-arrow')
@@ -652,7 +684,10 @@ function createCard(device) {
         else if (['on', 'cool', 'heat', 'dry', 'cleaning', 'playing'].includes(entity?.state)) reading.classList.add('active')
         reading.append(element('span', 'reading-label', name), element('span', null, value))
         if (reported) reading.append(element('span', 'reading-time', reported))
-        if (waterSensors.length) {
+        if (lan && !metrics.childElementCount) {
+            reading.classList.add('card-state', lan.reachable === true ? 'active' : 'unavailable')
+            metrics.append(reading)
+        } else if (waterSensors.length) {
             metrics.append(reading)
         } else if (entity && entity === primary && !['sensor', 'binary_sensor'].includes(entity.domain)) {
             reading.classList.add('card-state')
@@ -662,11 +697,13 @@ function createCard(device) {
         }
     }
     if (measurements.childElementCount) metrics.append(measurements)
-    const detail = device.philipsDirect ? '管家直连 · ' + device.waterStatus : hasLiveView ? '查看实时画面' : hasDeviceMeasurements
+    const detail = lan ? '上次检测 ' + (formatTime(lan.checkedAt) || '时间未知') :
+        device.philipsDirect ? '管家直连 · ' + device.waterStatus : hasLiveView ? '查看实时画面' : hasDeviceMeasurements
         ? '时间为设备最后上报' : `${device.entities.length} 个实体`
     const footer = element('span', 'device-detail-meta', detail)
-    if (hasDeviceMeasurements || hasLiveView) footer.classList.add('card-note')
-    if (!hasLiveView && device.entities.some((entity) => entity.controls?.length)) {
+    if (hasGameCenter(device)) footer.append(element('span', 'ps5-entry', '游戏中心'))
+    if (hasDeviceMeasurements || hasLiveView || lan) footer.classList.add('card-note')
+    if (!lan && !hasLiveView && device.entities.some((entity) => entity.controls?.length)) {
         footer.append(element('span', 'control-badge', '可控制'))
     }
     footer.id = `card-detail-${device.id}`
@@ -722,7 +759,8 @@ function renderDevices(previous) {
     byId('device-overview').hidden = !hasSnapshot
     byId('device-count').textContent = hasSnapshot ? all.length : '—'
     byId('room-count').textContent = hasSnapshot ? rooms.size : '—'
-    byId('available-count').textContent = hasSnapshot ? all.filter((device) => device.entities.some(isAvailable)).length : '—'
+    byId('available-count').textContent = hasSnapshot ? all.filter((device) =>
+        device.lanStatus ? device.lanStatus.reachable === true : device.entities.some(isAvailable)).length : '—'
     const updated = formatTime(state.snapshot?.syncedAt ?? state.snapshot?.updatedAt)
     const source = state.snapshot?.haUnavailable ? 'HA 暂不可用 · 仅显示直连设备' :
         liveDevices() ? '实时更新' : state.snapshot?.sourceStatus === 'disconnected' ? '等待重连' :
@@ -817,7 +855,7 @@ function setCameraState(view, status, button, message = '') {
 function updateKudoudingPtz() {
     const playing = homeCamera.direct && homeCamera.feed && !homeCamera.section.hidden &&
         homeCamera.section.dataset.state === 'playing'
-    homeCamera.renderPtz(playing && directAvailable('kudouding') && state.session.kudoudingPtz === true
+    homeCamera.renderPtz(playing && directAvailable('kudouding') && !state.session.remote && state.session.kudoudingPtz === true
         ? state.session.sessionStamp : null)
 }
 
@@ -830,7 +868,8 @@ function updateLenses() {
     live.hidden = !playing
     live.textContent = playing + '/2 直播中'
     toggle.textContent = running ? '停止双摄' : failed ? '重试双摄' : '播放双摄'
-    renderPtz(playing && directAvailable('tplink') && state.session.tplinkPtz ? state.session.sessionStamp : null)
+    renderPtz(playing && directAvailable('tplink') && !state.session.remote && state.session.tplinkPtz === true
+        ? state.session.sessionStamp : null)
 }
 
 function stopDualCamera() {
@@ -877,19 +916,23 @@ function autoplayDualCamera() {
 }
 
 function directAvailable(name) {
-    return state.session?.authenticated && !state.signingOut && !state.session.remote &&
+    return state.session?.authenticated && !state.signingOut && (!state.session.remote || name === 'tplink' || name === 'kudouding') &&
         state.session[name + 'Camera'] === true && Boolean(state.session.sessionStamp)
 }
 
+function directVision(name) {
+    return directAvailable(name) && !state.session.remote && state.session[name + 'Vision'] === true
+}
+
 function cameraName(id, fallback) {
-    if (id === 'home') return homeCamera.title.textContent
+    if (id === 'home') return homeCamera.direct ? cameraName('kudouding', '酷豆丁摄像头') : homeCamera.title.textContent
     const custom = directAvailable(id) && state.session[id + 'CameraName']
     if (typeof custom === 'string' && custom.trim()) return custom.trim()
     return fallback || (id === 'haimababi' ? '海马爸比智慧 SC-AI28' : 'TP-LINK 双摄')
 }
 
 function renderCameraDeck(devices) {
-    // The local camera is authorized by the session even when HA is unavailable.
+    // Direct previews are authorized by the session even when HA is unavailable.
     if (devices || homeCamera.direct || directAvailable('kudouding')) renderHomeSource(devices ?? [])
     renderCameraChat()
     tplinkCamera.activity?.render()
@@ -900,7 +943,7 @@ function renderCameraDeck(devices) {
     if (homeCamera.direct && homeCamera.feed && !cameraDeck.choice && state.session.cameraLayout !== 'all') cameraDeck.choice = 'home'
     const choice = cameraDeck.choice || (state.session?.cameraLayout === 'all' ? 'all' : available[0])
     cameraDeck.tabs.hidden = available.length < 2
-    tplinkCamera.title.textContent = cameraName('tplink') + ' · 直连'
+    tplinkCamera.title.textContent = cameraName('tplink') + (state.session?.remote ? ' · 远程预览' : ' · 直连')
     haimababiCamera.title.textContent = cameraName('haimababi', '海马爸比智慧')
     for (const [name, button] of Object.entries(cameraDeck.choices)) {
         if (name !== 'all') {
@@ -933,6 +976,12 @@ function removeTplinkCamera() {
     if (!state.session) return
     state.session.tplinkCamera = false
     delete state.session.tplinkCameraName
+    removeTplinkVision()
+}
+
+function removeTplinkVision() {
+    if (!state.session) return
+    state.session.tplinkVision = false
     delete state.session.childActivity
     renderCameraDeck()
 }
@@ -1077,6 +1126,9 @@ async function playCompatibleCamera(view, source) {
         if (view.feed !== feed) return
         if (response.status !== 200) {
             if (direct) {
+                if (response.status === 401 && state.session?.remote) {
+                    return clearConnection('登录状态已变化，请重新连接。')
+                }
                 if (response.status === 403 || response.status === 404) {
                     if (view.channel) return removeTplinkCamera()
                     const key = view.direct ? 'kudoudingCamera' : 'haimababiCamera'
@@ -1134,7 +1186,7 @@ async function playCamera(view) {
     const selection = view.profiles.value
     if (view === homeCamera && view.direct) {
         if (!directAvailable('kudouding') || document.hidden || view.section.hidden ||
-            !['smooth', 'original'].includes(selection)) return
+            (selection !== 'smooth' && (state.session.remote || selection !== 'original'))) return
         robotVideo.stop()
         stopCamera(view)
         if (selection === 'smooth') return playCompatibleCamera(view, '/api/direct/kudouding/live.mjpeg')
@@ -1283,12 +1335,17 @@ function setCameraProfiles(view, profiles) {
 
 function renderHomeSource(devices) {
     if (directAvailable('kudouding')) {
-        homeCamera.title.textContent = cameraName('kudouding', '酷豆丁摄像头')
-        if (homeCamera.direct) return
+        const remote = state.session.remote
+        // A remote viewer chooses Play first. Only a previously running direct
+        // preview can resume after returning and rechecking the session.
+        if (!homeCamera.direct && remote) homeCameraAutoplay = false
         homeCamera.direct = true
+        homeCamera.title.textContent = cameraName('home') + (remote ? ' · 远程预览' : '')
         homeCamera.deviceId = null
-        homeCamera.canInspect = true
-        setCameraProfiles(homeCamera, [{ id: 'smooth', label: '流畅' }, { id: 'original', label: '原画' }])
+        homeCamera.canInspect = !remote
+        const profiles = [{ id: 'smooth', label: '流畅' }]
+        if (!remote) profiles.push({ id: 'original', label: '原画' })
+        setCameraProfiles(homeCamera, profiles)
         return
     }
     // Revocation must not silently resume a different camera or an old HA alias.
@@ -1304,8 +1361,10 @@ function renderHomeSource(devices) {
 }
 
 function autoplayHomeCamera(verified = false) {
-    if ((resuming && !verified) || resumeCheck.open || state.session?.remote || !homeCameraAutoplay || document.hidden || state.signingOut || detailDialog.open || homeCamera.section.hidden || homeCamera.feed || detailCamera.feed || robotVideo.active ||
-        !homeCamera.profiles.value || workspace.dataset.page !== 'devices') return
+    if (state.session?.remote ? !homeCamera.direct || !deviceBoardVisible() : workspace.dataset.page !== 'devices') return
+    if ((resuming && !verified) || resumeCheck.open || !homeCameraAutoplay || document.hidden || state.signingOut ||
+        detailDialog.open || homeCamera.section.hidden || homeCamera.feed || detailCamera.feed || robotVideo.active ||
+        !homeCamera.profiles.value) return
     homeCameraAutoplay = false
     void playCamera(homeCamera)
 }
@@ -1558,14 +1617,138 @@ function remotePanel(keys) {
     return panel
 }
 
+function hasGameCenter(device) {
+    return device?.lanStatus?.kind === 'ps5' && device.lanStatus.gameCenter === true &&
+        state.session?.authenticated && !state.session.remote && state.session.sessionStamp && !state.signingOut
+}
+
+let gameCenter
+function closeGameCenter() {
+    gameCenter?.instance?.close()
+    gameCenter?.host.replaceChildren()
+    gameCenter = null
+}
+
+function gameCenterView(device) {
+    const { sessionStamp } = state.session
+    if (gameCenter?.device.id === device.id && gameCenter.sessionStamp === sessionStamp) {
+        if (gameCenter.device !== device) {
+            gameCenter.device = device
+            gameCenter.instance?.update()
+        }
+        return gameCenter.host
+    }
+    closeGameCenter()
+    const host = element('section', 'ps5-center')
+    host.setAttribute('aria-label', 'PS5 游戏中心')
+    host.append(element('p', 'ps5-note', '正在读取游戏中心…'))
+    const view = gameCenter = { host, device, sessionStamp }
+    function current() {
+        if (gameCenter !== view || !detailDialog.open || state.detailId !== device.id ||
+            sessionStamp !== state.session?.sessionStamp) return
+        const latest = state.snapshot?.devices.find(item => item.id === device.id)
+        if (hasGameCenter(latest)) return latest
+    }
+    void import('./ps5-center.js').then(({ createPs5Center }) => {
+        if (!current()) return
+        view.instance = createPs5Center({
+            host, current, element, request, jsonRequest, operationId, sessionStamp, formatTime,
+            refresh: refreshAfterControl, expired: () => clearConnection('授权已失效，请重新连接。'),
+        })
+        view.instance.update()
+    }).catch(() => {
+        if (!current()) return
+        host.replaceChildren(element('p', 'ps5-note', '游戏中心暂时无法加载，请刷新后重试。'))
+        view.instance?.close()
+        gameCenter = null
+    })
+    return host
+}
+
+function canWakePs5(device) {
+    return device?.lanStatus?.kind === 'ps5' && device.lanStatus.canWake === true &&
+        state.session?.authenticated && state.session.sessionStamp && (!state.session.remote || state.session.lanStatus === true) && !state.signingOut
+}
+
+async function wakePs5(deviceId) {
+    const current = () => state.snapshot?.devices.find(device => device.id === deviceId)
+    const device = current()
+    if (!detailDialog.open || state.detailId !== deviceId || !canWakePs5(device) ||
+        controlFeedback.get(deviceId)?.blocked) return
+    const { sessionStamp } = state.session
+    const pending = { blocked: true, pending: true, message: '正在等待 PS5 开机，最多约 12 秒…' }
+    controlFeedback.set(deviceId, pending)
+    renderDetails(device)
+    let result
+    try {
+        result = await jsonRequest('/api/devices/control', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId, action: 'wake', sessionStamp, operationId: operationId() }),
+            signal: AbortSignal.timeout(20000),
+        })
+    } catch (error) {
+        result = { status: error.status === 403 ? 'permission_denied' : 'unconfirmed',
+            message: error.message, expired: error.status === 401 }
+    }
+    // Closing the dialog or changing members clears this exact pending entry.
+    const latest = current()
+    if (!detailDialog.open || state.detailId !== deviceId || sessionStamp !== state.session?.sessionStamp ||
+        controlFeedback.get(deviceId) !== pending || !canWakePs5(latest)) return
+    if (result?.expired) return clearConnection('授权已失效，请重新连接。')
+    const confirmed = ['updated', 'already'].includes(result?.status)
+    controlFeedback.set(deviceId, {
+        blocked: confirmed || ['permission_denied', 'unpaired'].includes(result?.status),
+        uncertain: !confirmed,
+        message: result?.message || '暂时无法确认 PS5 是否开机，请刷新查看。',
+    })
+    renderDetails(latest)
+    refreshAfterControl()
+}
+
+function renderPs5Wake(row, device) {
+    const allowed = canWakePs5(device)
+    const feedback = controlFeedback.get(device.id)
+    if (!allowed && feedback?.pending) {
+        controlFeedback.delete(device.id)
+        return
+    }
+    if (allowed && (!feedback?.blocked || feedback.pending)) {
+        const button = element('button', 'button button-primary ps5-wake', '唤醒 PS5')
+        button.type = 'button'
+        button.disabled = Boolean(feedback?.pending)
+        button.addEventListener('click', () => void wakePs5(device.id))
+        row.append(button)
+    }
+    if (feedback) {
+        const status = element('p', feedback.uncertain ? 'control-status unconfirmed' : 'control-status', feedback.message)
+        status.setAttribute('role', 'status')
+        row.append(status)
+    }
+}
+
 function renderDetails(device) {
-    byId('detail-title').textContent = device.name
+    const lan = device.lanStatus
+    const center = hasGameCenter(device)
+    if (!center && gameCenter) closeGameCenter()
+    byId('detail-title').textContent = center ? device.name + ' 游戏中心' : device.name
     byId('detail-room').textContent = roomOf(device)
-    showNotice(byId('detail-model'), deviceMetadata(device))
-    showNotice(byId('detail-note'), device.controlNote)
+    showNotice(byId('detail-model'), lan ? '管家检测 · ' + (formatTime(lan.checkedAt, calendar) || '时间未知') : deviceMetadata(device))
+    showNotice(byId('detail-note'), lan?.detail ?? device.controlNote)
     showNotice(byId('detail-error'), state.deviceError)
     renderCameraView(detailCamera, device.id === homeCamera.deviceId ? null : device)
     robotVideo.render(device.robotVideo)
+    if (lan) {
+        const rows = lanReadings(lan).map(([label, value], index) => {
+            const row = element('article', 'entity')
+            row.append(element('h3', null, label), element('p', lan.reachable === true ? 'entity-reading' : 'entity-reading unavailable', value))
+            if (lan.kind === 'ps5' && index === 0) renderPs5Wake(row, device)
+            return row
+        })
+        if (center) rows.push(gameCenterView(device))
+        detailEntities.replaceChildren(...rows)
+        return
+    }
     if (!device.entities.length) {
         detailEntities.replaceChildren(element('p', null, 'Home Assistant 暂未返回这台设备的实体。'))
         return
@@ -1631,11 +1814,17 @@ function openDetails(device) {
     detailDialog.scrollTop = 0
 }
 
-function clearConnection(error = '', reload = state.session?.appSession ||
-    (androidShell && state.session?.authenticated && !state.session.remote)) {
+function clearConnection(error = '', reload) {
+    // Several streams can expire together. Only the first one owns cleanup.
+    if (reload === undefined && state.session?.remote && !state.session.authenticated) return
+    const phone = Boolean(state.phone && state.session?.trustedPhoneId)
+    const expired = reload === undefined && !state.signingOut && (phone || (!androidShell && remoteAccess?.trustedComputer(state.session)))
+        ? state.session.sessionStamp : null
     // A delegated App login ends both the private and device session.
     // Re-read the server's setup state before offering another login.
-    if (reload) byId('dashboard').hidden = true
+    reload ??= state.session?.appSession || (androidShell && state.session?.authenticated && !state.session.remote)
+    if (reload || expired) byId('dashboard').hidden = true
+    state.phone?.reset()
     account?.reset()
     account = pendingStamp = undefined
     picker?.reset()
@@ -1651,7 +1840,8 @@ function clearConnection(error = '', reload = state.session?.appSession ||
     speech?.dispose()
     autoSpeak.checked = false
     state.generation += 1
-    state.session = { authenticated: false, remote: state.session?.remote, agentConfigured: state.session?.agentConfigured }
+    state.session = { authenticated: false, remote: state.session?.remote,
+        androidBrowserLogin: state.session?.androidBrowserLogin, agentConfigured: state.session?.agentConfigured }
     state.sessionError = error
     state.snapshot = null
     state.deviceError = ''
@@ -1667,9 +1857,18 @@ function clearConnection(error = '', reload = state.session?.appSession ||
     pluginRecords = []
     pendingActions = []
     scheduleRecords = []
+    taskView = undefined
+    scheduleRevision++
+    pendingResultId = undefined
+    byId('task-form').reset()
+    byId('task-feedback').textContent = ''
+    byId('task-create').open = false
+    reminderToastTitle.textContent = reminderToastBody.textContent = ''
     skillRecords = []
     capabilities?.reset(error)
     memoryCenter?.reset(error)
+    transfers?.reset()
+    if (!transferPanel.hidden) void showTransfers()
     proactive?.reset()
     persona.reset()
     chatSettings.close()
@@ -1696,19 +1895,37 @@ function clearConnection(error = '', reload = state.session?.appSession ||
     renderSession()
     renderDevices()
     if (reload) location.reload()
+    else if (expired) void checkExpiredLogin(expired, phone)
+}
+
+// A 401 can come from a single device. Drop private data immediately, but
+// only restart login when the server confirms expiry or a tab changed users.
+async function checkExpiredLogin(stamp, phone) {
+    const generation = state.generation
+    try {
+        const check = state.sessionCheck
+        const current = await (check?.stamp === stamp ? check.request :
+            jsonRequest('/api/session', { cache: 'no-store', signal: AbortSignal.timeout(15000) }))
+        if (generation !== state.generation || state.signingOut || !current?.remote) return
+        if ((current.authenticated === false && (phone ? current.phoneLogin : current.remoteResume) === true) ||
+            (current.authenticated === true && current.sessionStamp && current.sessionStamp !== stamp)) location.reload()
+    } catch { /* Keep the passkey login available. */ }
 }
 
 function resetDeviceView(message, reason) {
-    // HA re-syncs can fail repeatedly while the independent water service is healthy.
+    // HA re-syncs may fail while direct devices still answer. Never keep a
+    // network reading across a denial, even if the water grant still applies.
     if (reason === 'offline' || reason === 'denied') {
-        const appliance = state.snapshot?.devices.find(device => device.philipsDirect)
-        if (appliance) {
+        const local = reason === 'offline' && state.session?.lanStatus
+        const direct = state.snapshot?.devices.filter(device => device.philipsDirect || (local && device.lanStatus))
+        if (direct?.length) {
+            if (reason === 'denied' && state.session?.lanStatus) deviceGeneration++
             stopHaCameras()
             robotVideo.render(null)
-            renderDeviceSnapshot({ devices: [appliance], haUnavailable: true, sourceStatus: 'direct', scenes: [], scripts: [] })
+            renderDeviceSnapshot({ devices: direct, haUnavailable: true, sourceStatus: 'direct', scenes: [], scripts: [] })
             return
         }
-        if (state.refreshing && state.session?.philipsDirect && !state.snapshot) return
+        if (state.refreshing && (state.session?.philipsDirect || local) && !state.snapshot) return
     }
     deviceGeneration++
     state.snapshot = null
@@ -1738,8 +1955,19 @@ function renderDeviceSnapshot(snapshot) {
             const device = snapshot.devices.find(item => item.id === state.detailId)
             const previous = before?.devices.find(item => item.id === state.detailId)
             const removed = previous?.entities.some(old => !device?.entities.some(item => item.id === old.id))
-            if (!device || removed) detailDialog.close()
-            else if (device.philipsDirect && previous !== device) {
+            // A failed probe may remove optional readings without revoking the device.
+            if (!device || (removed && !(previous?.lanStatus && device.lanStatus))) detailDialog.close()
+            else if (device.lanStatus && previous !== device) {
+                // A later return to standby starts a new wake cycle.
+                if (canWakePs5(device) && !canWakePs5(previous)) controlFeedback.delete(device.id)
+                const active = document.activeElement
+                const focused = detailEntities.contains(active)
+                renderDetails(device)
+                if (focused) {
+                    if (detailEntities.contains(active)) active.focus({ preventScroll: true })
+                    else if (active.matches('.ps5-wake')) detailEntities.querySelector('.ps5-wake')?.focus({ preventScroll: true })
+                }
+            } else if (device.philipsDirect && previous !== device) {
                 // HA updates leave the same water object in place. A fresh water
                 // sample must also update the dialog while its button has focus.
                 const active = document.activeElement
@@ -1799,7 +2027,15 @@ async function loadDevices(force = false) {
             await verifySession()
             return
         }
-        renderDeviceSnapshot(snapshot)
+        // A new HA event can arrive during the independent network probe.
+        // Keep that event while applying only the freshly authorized LAN rows.
+        const latest = state.snapshot
+        if (latest?.epoch && latest.epoch === snapshot.epoch && latest.revision > snapshot.revision &&
+            state.session.lanStatus) {
+            renderDeviceSnapshot({ ...latest, devices: [
+                ...latest.devices.filter(device => !device.lanStatus), ...snapshot.devices.filter(device => device.lanStatus),
+            ] })
+        } else renderDeviceSnapshot(snapshot)
         if (initialReading) {
             initialReading = false
             const elapsed = performance.now()
@@ -1914,6 +2150,7 @@ function completeMessage(item, { answer, tools, cameraLabel, humidityReport, mem
             get_weather: '天气查询',
             get_current_time: '日期与时间',
             calculate: '四则运算',
+            read_transfer_status: '查看文件中转站状态',
             remember_household_fact: '记录家庭偏好',
             recall_household_memory: '读取家庭记忆',
             inspect_butler_runtime: '运行时自检',
@@ -1924,6 +2161,7 @@ function completeMessage(item, { answer, tools, cameraLabel, humidityReport, mem
             load_skill: '加载技能',
             create_schedule: '创建定时任务',
             list_schedules: '查看定时任务',
+            read_task_results: '读取个人任务结果',
             update_schedule: '更新定时任务',
             delete_schedule: '删除定时任务',
             propose_plugin: '生成插件草稿',
@@ -1940,7 +2178,8 @@ function closeEventStream() {
 }
 
 function updateDocumentBadge() {
-    const alerts = patrolEvents.filter((item) => !item.acknowledged).length
+    const alerts = patrolEvents.filter((item) => !item.acknowledged).length +
+        (taskView?.results?.filter(item => !item.seen).length || 0)
     const drafts = pluginRecords.filter((item) => item.status === 'draft').length
     const unread = alerts + pendingActions.filter((item) => item.status === 'pending').length
     document.title = unread > 0 ? `(${unread}) 家庭管家` : '家庭管家'
@@ -2144,28 +2383,161 @@ function renderPendingActions() {
     pendingList.replaceChildren(...open.map(pendingCard))
 }
 
-async function runScheduleAction(id, action) {
-    const data = await jsonRequest('/api/schedules/action', {
+function acceptSchedules(data) {
+    if (!getSessionStamp() || data?.sessionStamp !== getSessionStamp() || !Array.isArray(data.schedules)) return
+    scheduleRecords = data.schedules
+    taskView = data.tasks
+    renderSchedules()
+    const result = pendingResultId && taskView?.results.find(item => item.id === pendingResultId)
+    if (result) {
+        pendingResultId = undefined
+        showReminderToast(result.title, result.summary.slice(0, 140))
+    }
+}
+
+async function refreshSchedules(resultId) {
+    if (!getSessionStamp() || state.session.remote) return
+    const revision = ++scheduleRevision
+    if (resultId) pendingResultId = resultId
+    const data = await jsonRequest('/api/schedules').catch(() => null)
+    if (revision !== scheduleRevision || !data || data.sessionStamp !== getSessionStamp()) return
+    acceptSchedules(data)
+}
+
+async function postTask(path, input) {
+    const stamp = getSessionStamp()
+    if (!stamp || state.session.remote) return
+    const data = await jsonRequest(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, action }),
+        body: JSON.stringify({ ...input, sessionStamp: stamp }),
     })
-    scheduleRecords = Array.isArray(data?.schedules) ? data.schedules : []
-    renderSchedules()
+    if (data?.sessionStamp !== stamp || stamp !== getSessionStamp()) return
+    if (data.schedules) {
+        scheduleRevision++
+        acceptSchedules(data)
+    }
+    else if (data.tasks) {
+        taskView = data.tasks
+        renderSchedules()
+        void refreshSchedules()
+    }
+    return data
+}
+
+function taskFields() {
+    const once = byId('task-repeat').value === 'once'
+    byId('task-date-label').hidden = !once
+    byId('task-date').required = once
+    const agent = byId('task-kind').value === 'agent'
+    byId('task-search-label').hidden = !agent || !taskView?.webSearch
+    const options = ['天气与计算', taskView?.deviceRead && '只读设备查询', taskView?.webSearch && '可选网页检索'].filter(Boolean)
+    byId('task-limits').textContent = agent ? '可用' + options.join('、') +
+        '。每次会调用模型，全家每小时最多 ' + taskView?.hourlyLimit + ' 次。请勿填写敏感信息。' :
+        '到点展示原文，不调用模型。也可以在对话里直接说明时间和目标。'
+}
+
+function renderTaskInbox() {
+    const results = taskView?.results || []
+    const unread = results.filter(item => !item.seen).length
+    byId('task-inbox').hidden = !results.length
+    byId('task-result-count').textContent = '我的任务结果' + (unread ? '（' + unread + ' 条未读）' : ' · 最近 7 天')
+    byId('task-read').hidden = !unread
+    byId('task-results').replaceChildren(...results.map(item => {
+        const card = element('article', 'resident-item')
+        if (!item.seen) card.dataset.unread = 'true'
+        const status = { ok: '已完成', partial: '部分完成', error: '未完成', skipped: '已跳过' }[item.status] || '请核对'
+        card.append(element('p', 'resident-item-title', item.title),
+            element('p', 'resident-item-meta', [formatTime(item.createdAt, calendar), status,
+                item.tools?.length && '调用了 ' + item.tools.length + ' 种工具'].filter(Boolean).join(' · ')),
+            element('p', 'resident-item-body', item.summary))
+        return card
+    }))
+    updateDocumentBadge()
+    byId('task-options').hidden = !taskView
+    if (!taskView) return
+    const native = androidShell && navigator.userAgent.includes('HouseholdTaskPush/1')
+    const canPush = taskView.pushEnabled && taskView.phoneSite && native
+    byId('task-push-link').hidden = !canPush
+    byId('task-unlink').hidden = !taskView.devices
+    const enabled = taskView.agentEnabled && taskView.modelConfigured
+    byId('task-kind').querySelector('option[value="agent"]').disabled = !enabled
+    if (!enabled) byId('task-kind').value = 'reminder'
+    const phone = !taskView.pushEnabled ? '手机通知已在电脑端关闭。' : [
+        taskView.devices ? '已绑定 ' + taskView.devices + ' 台手机。' : '还没有绑定手机。',
+        taskView.lastSeen && '最近连接于 ' + formatTime(taskView.lastSeen, calendar) + '。',
+        canPush ? '手机锁屏时隐藏正文。' : '通过新版 Android App 的家庭 HTTPS 入口开启通知。',
+    ].filter(Boolean).join('')
+    byId('task-status').textContent = (enabled ? '' : '请先在电脑端开启自主任务并配置对话模型。') + phone
+    taskFields()
+}
+
+function openTasks() {
+    if (state.session?.remote || !getSessionStamp()) return
+    byId('agent-tools').hidden = false
+    toolsToggle.setAttribute('aria-expanded', 'true')
+    byId('task-inbox').open = true
+    scheduleBox.open = true
+}
+
+for (const id of ['task-kind', 'task-repeat']) byId(id).addEventListener('change', taskFields)
+byId('task-form').addEventListener('submit', async event => {
+    event.preventDefault()
+    const message = byId('task-goal').value.trim()
+    if (!message) return byId('task-goal').focus()
+    const stamp = getSessionStamp()
+    const btn = event.currentTarget.querySelector('button')
+    const kind = byId('task-kind').value
+    const repeat = byId('task-repeat').value
+    const time = byId('task-time').value
+    const [hour, minute] = time.split(':').map(Number)
+    const once = repeat === 'once'
+    const expression = once ? byId('task-date').value + 'T' + time + ':00+08:00' :
+        [minute, hour, '*', '*', repeat === 'weekday' ? '1-5' : '*'].join(' ')
+    btn.disabled = true
+    try {
+        const data = await postTask('/api/schedules', { title: message.slice(0, 32), message, taskType: kind,
+            scheduleKind: once ? 'once' : 'cron', scheduleExpr: expression,
+            webSearch: kind === 'agent' && taskView.webSearch && byId('task-search').checked })
+        if (!data) return
+        byId('task-goal').value = ''
+        byId('task-search').checked = false
+        byId('task-create').open = false
+        byId('task-feedback').textContent = '已创建，下次执行时间为 ' + formatTime(data.schedule.nextRunAt, calendar)
+    } catch (error) {
+        if (getSessionStamp() === stamp) byId('task-feedback').textContent = error.message
+    } finally { btn.disabled = false }
+})
+byId('task-read').addEventListener('click', () => {
+    if (taskView?.results.length) void postTask('/api/task-push', { action: 'read', through: taskView.results[0].id })
+        .catch(error => showNotice(agentNotice, error.message))
+})
+byId('task-unlink').addEventListener('click', () => {
+    if (window.confirm('解绑此账号的全部手机？之后需要在手机上重新开启通知。')) {
+        void postTask('/api/task-push', { action: 'revoke_all' }).catch(error => showNotice(agentNotice, error.message))
+    }
+})
+
+function runScheduleAction(id, action) {
+    return postTask('/api/schedules/action', { id, action })
 }
 
 function renderSchedules() {
-    scheduleBox.hidden = scheduleRecords.length === 0
-    if (scheduleBox.hidden) return
+    renderTaskInbox()
+    scheduleBox.hidden = !taskView && scheduleRecords.length === 0
+    if (scheduleBox.hidden) return scheduleList.replaceChildren()
     const activeCount = scheduleRecords.filter((item) => item.enabled).length
     scheduleSummary.textContent = `定时任务（${activeCount}/${scheduleRecords.length} 启用中）`
     scheduleList.replaceChildren(...scheduleRecords.map((item) => {
         const card = element('article', 'resident-item')
-        const typeLabel = { reminder: '主动提醒', patrol: '定时巡检', action_confirm: '定时确认' }[item.taskType] || item.taskType
+        const typeLabel = { agent: '自主任务', reminder: item.personal ? '个人提醒' : '家庭提醒',
+            patrol: '家庭巡检', action_confirm: '定时确认' }[item.taskType] || item.taskType
+        const finished = !item.enabled && !item.nextRunAt && item.scheduleKind === 'once'
+        const stateText = item.lastStatus === 'running' ? '执行中' : finished ? '已结束' : item.enabled ? '启用中' : '已暂停'
         const head = element('div', 'resident-item-head')
         head.append(
             element('p', 'resident-item-title', item.title),
-            element('span', 'resident-item-meta', `${typeLabel} · ${item.enabled ? '启用中' : '已暂停'}`),
+            element('span', 'resident-item-meta', `${typeLabel} · ${stateText}`),
         )
         const nextText = item.nextRunAt ? `下次：${formatTime(item.nextRunAt, calendar) || item.nextRunAt}` : '无后续计划'
         const exprText = item.scheduleKind === 'cron' ? `Cron: ${item.scheduleExpr} (${item.timezone})` : `一次性`
@@ -2190,13 +2562,16 @@ function renderSchedules() {
             card.append(head, element('p', 'resident-item-body', item.lastError), actions)
             return card
         }
-        addBtn(item.enabled ? '暂停' : '启用', item.enabled ? 'disable' : 'enable')
-        addBtn('立即执行', 'run_now')
+        if (!finished || item.lastStatus === 'running') addBtn(item.enabled || item.lastStatus === 'running' ? '暂停' : '启用',
+            item.enabled || item.lastStatus === 'running' ? 'disable' : 'enable')
+        if (item.lastStatus !== 'running') addBtn('立即执行', 'run_now')
         addBtn('删除', 'delete')
         card.append(
             head,
             element('p', 'resident-item-meta', `${exprText} · ${nextText}`),
             ...(bodyText ? [element('p', 'resident-item-body', bodyText)] : []),
+            ...(item.payload?.webSearch ? [element('p', 'resident-item-meta', '已允许公开网页检索')] : []),
+            ...(item.lastError ? [element('p', 'resident-item-body', item.lastError)] : []),
             actions,
         )
         return card
@@ -2220,6 +2595,39 @@ async function refreshProactive() {
         }
     }
     await proactive.load()
+}
+
+function transferStamp() {
+    return state.session?.authenticated && !state.session.remote && state.session.transfers === true && getSessionStamp()
+}
+
+async function showTransfers() {
+    if (transferPanel.hidden || state.session?.remote) return
+    const notice = byId('transfer-unavailable')
+    const stamp = transferStamp()
+    const legacyApp = androidShell && !navigator.userAgent.includes('HouseholdTransfer/1')
+    if (!stamp || legacyApp) {
+        notice.hidden = false
+        notice.textContent = !state.session?.authenticated ? state.sessionError || '请先连接家庭管家并登录管家账号。'
+            : !stamp ? '请通过本机或家庭 HTTPS 看板登录管家账号，并确认「管家配置」已开启文件中转站。'
+            : '请更新家庭管家 App，或在浏览器里打开家庭 HTTPS 看板传输文件。'
+        return
+    }
+    try {
+        if (!transfers) {
+            const { createTransfers } = await import('./transfers.js')
+            if (stamp !== transferStamp() || transferPanel.hidden) return
+            transfers ??= createTransfers({
+                byId, element, lineIcon, jsonRequest, sessionStamp: transferStamp, androidShell, onExpired: switchAccount,
+            })
+        }
+        notice.hidden = true
+        await transfers.load()
+    } catch {
+        if (stamp !== transferStamp()) return
+        notice.hidden = false
+        notice.textContent = '无法加载文件中转站，请刷新页面。'
+    }
 }
 
 async function showMemory() {
@@ -2424,6 +2832,7 @@ earlierButton.addEventListener('click', loadEarlierHistory)
 async function loadResidentState() {
     if (!state.session?.authenticated) return
     const generation = state.generation
+    const revision = ++scheduleRevision
     void refreshHistory()
     const local = path => state.session.remote ? null : jsonRequest(path).catch(() => null)
     try {
@@ -2447,10 +2856,8 @@ async function loadResidentState() {
             pendingActions = pendingData.pending
             renderPendingActions()
         }
-        if (Array.isArray(scheduleData?.schedules)) {
-            scheduleRecords = scheduleData.schedules
-            renderSchedules()
-        }
+        if (revision === scheduleRevision) acceptSchedules(scheduleData)
+        if (location.hash === '#tasks') openTasks()
         if (Array.isArray(skillData?.skills)) {
             skillRecords = skillData.skills
             renderSkills()
@@ -2504,6 +2911,13 @@ async function loadResidentState() {
                 if (!deviceView) eventSource.addEventListener('error', verifySession)
                 return
             }
+            stream.addEventListener('model-changed', event => {
+                if (stream !== eventSource || generation !== state.generation || !getSessionStamp()) return
+                try {
+                    const update = JSON.parse(event.data)
+                    if (update?.sessionStamp === getSessionStamp() && state.modelPicker?.sync(update)) renderModelChange()
+                } catch { /* Reconcile on the next session refresh. */ }
+            })
             if (tplinkCamera.activity) {
                 stream.addEventListener('child_activity', event => {
                     if (stream !== eventSource || generation !== state.generation) return
@@ -2515,13 +2929,21 @@ async function loadResidentState() {
             }
             eventSource.addEventListener('patrol', (event) => handleAlertEvent(event, false))
             eventSource.addEventListener('reminder', (event) => handleAlertEvent(event, true))
-            eventSource.addEventListener('schedule_updated', async () => {
-                const latest = await jsonRequest('/api/schedules').catch(() => null)
-                if (Array.isArray(latest?.schedules)) {
-                    scheduleRecords = latest.schedules
-                    renderSchedules()
-                }
+            stream.addEventListener('task_changed', event => {
+                if (stream !== eventSource || generation !== state.generation) return
+                try {
+                    const change = JSON.parse(event.data)
+                    if (change.sessionStamp === getSessionStamp()) void refreshSchedules(change.resultId)
+                } catch { /* Reconcile on the next session refresh. */ }
             })
+            stream.addEventListener('transfer_changed', event => {
+                if (stream !== eventSource || generation !== state.generation || document.hidden || transferPanel.hidden) return
+                try {
+                    if (JSON.parse(event.data)?.sessionStamp === transferStamp()) void transfers?.load()
+                } catch { /* Fall back to the periodic refresh. */ }
+            })
+            stream.addEventListener('schedule_updated', () => void refreshSchedules())
+            stream.addEventListener('ready', () => { if (stream === eventSource) void refreshSchedules() })
             eventSource.addEventListener('plugins', async () => {
                 if (state.session?.authenticated) void capabilities?.load()
                 const latest = await jsonRequest('/api/plugins').catch(() => null)
@@ -2614,11 +3036,7 @@ async function sendMessage(transcript) {
             }
         }
         if (!state.session.remote && Array.isArray(reply.tools) && reply.tools.some((t) => ['create_schedule', 'update_schedule', 'delete_schedule'].includes(t))) {
-            const latest = await jsonRequest('/api/schedules').catch(() => null)
-            if (Array.isArray(latest?.schedules)) {
-                scheduleRecords = latest.schedules
-                renderSchedules()
-            }
+            await refreshSchedules()
         }
         if (Array.isArray(reply.tools) && reply.tools.some((t) => ['control_home_device', 'run_home_scene_or_script', 'set_home_target_humidity', 'set_water_dispenser_preset'].includes(t))) {
             await refreshPendingActions()
@@ -2657,35 +3075,70 @@ function switchAccount() {
 // A different tab can replace the shared login cookie while this page is still open.
 async function verifySession() {
     const stamp = pendingStamp || state.session?.sessionStamp
+    if (!stamp || state.signingOut) return
+    // Simultaneous focus, stream and cross-tab notifications share one check.
+    if (state.sessionCheck?.stamp === stamp) return state.sessionCheck.result
+    const check = { stamp, request: jsonRequest('/api/session') }
+    state.sessionCheck = check
+    try {
+        check.result = applySessionCheck(check)
+        return await check.result
+    } finally {
+        if (state.sessionCheck === check) state.sessionCheck = null
+    }
+}
+
+async function applySessionCheck({ stamp, request }) {
     const previous = state.session?.persona
     const activity = state.session?.childActivity
-    if (!stamp || state.signingOut) return
+    const modelRevision = state.modelPicker?.revision
     try {
-        const current = await jsonRequest('/api/session')
-        if (stamp !== (pendingStamp || state.session?.sessionStamp)) return
+        const current = await request
+        if (state.signingOut || stamp !== (pendingStamp || state.session?.sessionStamp)) return
         if (pendingStamp) {
             if (stamp !== current?.sessionStamp) switchAccount()
             return
         }
         if (stamp === current?.sessionStamp) {
+            if (state.session.transfers !== current.transfers) {
+                state.session.transfers = current.transfers
+                transfers?.reset()
+                void showTransfers()
+            }
+            if (state.session.lanStatus && !current.lanStatus) {
+                deviceGeneration++
+                const snapshot = state.snapshot
+                if (snapshot) renderDeviceSnapshot({ ...snapshot, devices: snapshot.devices.filter(device => !device.lanStatus) })
+            }
+            state.session.lanStatus = current.lanStatus
             state.session.trusted = current.trusted
+            state.session.trustedComputerUntil = current.trustedComputerUntil
+            state.session.trustedComputerId = current.trustedComputerId
+            state.phone?.sync(current)
             state.session.tplinkPtz = current.tplinkPtz
             state.session.tplinkAutoplay = current.tplinkAutoplay
             state.session.kudoudingCamera = current.kudoudingCamera
             state.session.kudoudingPtz = current.kudoudingPtz
+            state.session.kudoudingVision = current.kudoudingVision
             state.session.kudoudingCameraName = current.kudoudingCamera ? current.kudoudingCameraName : undefined
             state.session.haimababiCamera = current.haimababiCamera
+            state.session.haimababiVision = current.haimababiVision
             state.session.haimababiCameraName = current.haimababiCamera ? current.haimababiCameraName : undefined
             state.session.cameraLayout = current.cameraLayout
             state.session.agentCamera = current.agentCamera
-            state.session.agentConfigured = current.agentConfigured
-            state.session.agentModel = current.agentModel
+            if (state.modelPicker) {
+                if (state.modelPicker.sync(current, modelRevision)) void loadOmni()
+            } else {
+                state.session.agentConfigured = current.agentConfigured
+                state.session.agentModel = current.agentModel
+            }
             state.session.visionConfigured = current.visionConfigured
             state.session.visionMinutes = current.visionMinutes
-            if (!current.tplinkCamera || state.session.childActivity === activity) {
+            if (!current.tplinkCamera || !current.tplinkVision || state.session.childActivity === activity) {
                 state.session.tplinkCamera = current.tplinkCamera
+                state.session.tplinkVision = current.tplinkVision
                 state.session.tplinkCameraName = current.tplinkCamera ? current.tplinkCameraName : undefined
-                state.session.childActivity = current.childActivity
+                state.session.childActivity = current.tplinkVision ? current.childActivity : undefined
             }
             renderSession()
             if (previous === state.session.persona) {
@@ -2709,18 +3162,41 @@ function appLoginMode(session) {
 }
 
 async function start() {
+    // A browser approval has its own screen, even when this browser already
+    // has a session. Never open the dashboard or switch its member here.
+    if (location.hash.startsWith('#app-login=')) {
+        const fragment = location.hash
+        history.replaceState(null, '', location.pathname)
+        byId('dashboard').hidden = true
+        loadRemoteStyles()
+        const { showBrowserApproval } = await import('./remote.js')
+        showBrowserApproval({ byId, jsonRequest, fragment })
+        return
+    }
     const params = new URLSearchParams(location.search)
     if (params.get('auth') === 'failed') state.sessionError = '连接失败，请重试。'
     if (params.get('auth') === 'denied') state.sessionError = '未完成授权，可以重新连接。'
     if (params.has('auth')) history.replaceState(null, '', location.pathname + location.hash)
     try {
-        const session = await jsonRequest('/api/session')
+        let session = await jsonRequest('/api/session')
         if (!session) throw new Error('服务返回的连接状态无法识别。')
+        if (androidShell && session.phoneLogin === true && !location.hash.startsWith('#pair=')) {
+            try {
+                const { createPhoneLogin } = await import('./phone.js')
+                state.phone = createPhoneLogin({ byId, jsonRequest, getSessionStamp, signOut: disconnect })
+                if (state.phone) session = await state.phone.resume(session)
+            } catch { /* Older WebViews retain the normal login flow. */ }
+        }
+        if (session.remote && !session.authenticated && session.remoteResume === true && !androidShell &&
+            !location.hash.startsWith('#pair=')) {
+            await loadRemoteAccess()
+            session = await remoteAccess.resume(session)
+        }
         const appLogin = appLoginMode(session)
         if (appLogin) {
             const { createAccount } = await import('./account.js')
             account = createAccount({
-                byId, jsonRequest, session, onSwitch: switchAccount,
+                byId, jsonRequest, session, onSwitch: switchAccount, phone: state.phone,
                 profile: { locked: true, available: true, secure: appLogin === 'ready', appLogin },
             })
             account.open()
@@ -2737,7 +3213,7 @@ async function start() {
             }).catch(() => null)
             const verified = profile && profile.sessionStamp === pendingStamp && typeof profile.locked === 'boolean'
             account = createAccount({
-                byId, jsonRequest, session, onSwitch: switchAccount,
+                byId, jsonRequest, session, onSwitch: switchAccount, phone: state.phone,
                 profile: verified ? profile : { locked: true, available: false },
                 onPreferenceError: message => showNotice(byId('account-preference-error'), message),
             })
@@ -2748,11 +3224,15 @@ async function start() {
                 return
             }
             pendingStamp = undefined
+            if (profile.agentChoices) {
+                session.agentChoices = profile.agentChoices
+                session.agentDefault = profile.agentDefault
+            }
             thinkingMode.checked = account.preferences.thinking === true
             autoSpeak.checked = account.preferences.autoSpeak === true
         }
         state.session = session
-        if (state.session.remote || state.session.remoteSetup) await loadRemoteAccess()
+        if (!remoteAccess && (state.session.remote || state.session.remoteSetup)) await loadRemoteAccess()
         accountEvents?.postMessage('check')
     } catch (error) {
         pendingStamp = undefined
@@ -2760,6 +3240,20 @@ async function start() {
         account = undefined
         state.session = null
         state.sessionError = error.message
+    }
+    if (state.session?.authenticated && !state.session.remote && state.session.agentChoices?.length) {
+        const session = state.session
+        try {
+            const { createModelPicker } = await import('./model-picker.js')
+            if (session === state.session) state.modelPicker = createModelPicker({
+                byId, element, jsonRequest, getSession: () => !state.signingOut && state.session,
+                busy: () => state.sending || voice.busy || callDialog.open || omni?.active,
+                onChange: renderModelChange, onExpired: switchAccount,
+            })
+        } catch {
+            byId('model-picker').hidden = true
+            byId('model-load-error').hidden = false
+        }
     }
     if (state.session?.trusted && !state.session.remote) {
         try {
@@ -2774,7 +3268,7 @@ async function start() {
     if (state.session?.dashboardVersion === 3) {
         const modules = await Promise.allSettled([import('./device-view.js'), !state.session.remote && import('./system.js'),
             state.session.catalog && !state.session.remote && import('./catalog.js'),
-            directAvailable('tplink') && state.session.childActivity && import('./child-activity.js')])
+            !state.session.remote && import('./child-activity.js')])
         deviceView = modules[0].value
         const createSystem = modules[1].value?.createSystem
         const createCatalog = modules[2].value?.createCatalog
@@ -2798,6 +3292,7 @@ async function start() {
                 })
             },
             onUnavailable: removeTplinkCamera,
+            onVisionDenied: removeTplinkVision,
             onExpired: () => clearConnection('登录状态已变化，请重新连接。'),
         })
         if (createCatalog) catalog = createCatalog({ byId, jsonRequest, session: () => !state.signingOut && state.session })
@@ -2810,6 +3305,7 @@ async function start() {
     renderSession()
     if (byId('dashboard').hidden) return
     if (location.hash === '#account') openAccount()
+    state.phone?.offer(state.session, account?.name)
     if (params.get('auth') === 'remote') remoteAccess?.open()
     if (params.get('auth') === 'remote-failed') remoteAccess?.open('授权未完成，请使用当前家庭成员的账号重试。')
     autoplayDualCamera()
@@ -2818,6 +3314,7 @@ async function start() {
     persona.render(state.session?.persona)
     void showCapabilities()
     void showMemory()
+    void showTransfers()
     void refreshProactive()
     if (!document.hidden) void catalog?.load()
     const loading = Promise.all([!workbench.hidden && loadDevices(), loadResidentState()])
@@ -2844,11 +3341,21 @@ async function start() {
             voice.notice('语音回复加载失败，仍可使用文字对话。')
         }
     }
+    await loadOmni()
+    await loading
+}
+
+function renderModelChange() {
+    renderSession()
+    if (!state.modelPicker?.saving) void loadOmni()
+}
+
+async function loadOmni() {
     if (state.session?.authenticated && state.session.omniConfigured && !omni) {
         const stamp = getSessionStamp()
         try {
             const { createOmni } = await import('./omni.js')
-            if (stamp && stamp === getSessionStamp() && !omni) {
+            if (stamp && stamp === getSessionStamp() && state.session.omniConfigured && !omni) {
                 omni = createOmni({
                     byId, picker, jsonRequest, beforeStart: stopSpeech, onExpired: voiceExpired,
                     onChange: updateCall, onTranscript: showCallTranscript, onEnableMemory: setVoiceMemory,
@@ -2864,20 +3371,22 @@ async function start() {
             voice.notice('实时通话加载失败，仍可使用文字对话。')
         }
     }
-    await loading
 }
 
 async function disconnect() {
     if (state.signingOut) return
     stopChatAudio()
     state.signingOut = true
+    transfers?.reset()
     robotVideo.stop()
     stopAllCameras()
     renderSession()
     try {
         await jsonRequest('/api/logout', { method: 'POST' })
+        await state.phone?.forget()
         clearConnection()
     } catch (error) {
+        if (error.status === 401 || error.status === 502) await state.phone?.forget()
         if (error.status === 401) clearConnection()
         else if (error.status === 502) clearConnection('无法确认 Home Assistant 是否已撤销授权，请重新连接。')
         else {
@@ -2886,19 +3395,22 @@ async function disconnect() {
         }
     } finally {
         state.signingOut = false
+        if (state.session?.authenticated) void showTransfers()
         if (!state.session?.authenticated) accountEvents?.postMessage('check')
         renderSession()
     }
 }
 
 function markNavigation() {
-    const route = location.hash.slice(1)
-    const routes = state.session?.remote ? ['agent'] : ['agent', 'capabilities', 'memory']
+    const tasks = location.hash === '#tasks' && !state.session?.remote
+    const route = tasks ? 'agent' : location.hash.slice(1)
+    if (tasks) openTasks()
+    const routes = state.session?.remote ? ['agent'] : ['agent', 'capabilities', 'memory', 'transfers']
     const page = routes.includes(route) ? route : 'devices'
-    const standalone = page === 'capabilities' || page === 'memory'
+    const standalone = page !== 'devices' && page !== 'agent'
     const previous = workspace.dataset.page
     if (previous && previous !== page) pagePositions.set(previous, window.scrollY)
-    const leavingStandalone = previous === 'capabilities' || previous === 'memory'
+    const leavingStandalone = previous && previous !== 'devices' && previous !== 'agent'
     const singlePanel = singlePanelLayout.matches
     if (singlePanel && snapshotTime.parentElement !== byId('device-overview')) {
         byId('device-overview').prepend(snapshotTime)
@@ -2906,10 +3418,11 @@ function markNavigation() {
         roomFilters.before(snapshotTime)
     }
     workspace.dataset.page = page
-    signIn.href = route === 'account' ? '/auth/login?view=account' : standalone ? '/auth/login?view=' + page : '/auth/login'
+    signIn.href = tasks ? '/auth/login?view=tasks' : route === 'account' ? '/auth/login?view=account' : standalone ? '/auth/login?view=' + page : '/auth/login'
     workbench.hidden = standalone
     capabilityPanel.hidden = page !== 'capabilities'
     memoryPanel.hidden = page !== 'memory'
+    transferPanel.hidden = page !== 'transfers'
     if (standalone || (singlePanel && page !== 'agent')) {
         proactive?.close()
         stopChatAudio()
@@ -2917,6 +3430,7 @@ function markNavigation() {
         void refreshProactive()
     }
     byId('workspace-title').textContent = page === 'memory' ? '记忆中心' : page === 'capabilities' ? '管家能力'
+        : page === 'transfers' ? '文件中转站'
         : singlePanel && page === 'agent' ? '管家对话' : '全屋设备'
     for (const link of document.querySelectorAll('.nav-link')) {
         if (link.getAttribute('href') === `#${page}`) link.setAttribute('aria-current', singlePanel || standalone ? 'page' : 'location')
@@ -2926,7 +3440,9 @@ function markNavigation() {
         chatSettings.close()
         if (singlePanel || standalone || leavingStandalone) window.scrollTo(0, pagePositions.get(page) || 0)
         if (previous === 'memory') memoryCenter?.reset()
+        if (previous === 'transfers') transfers?.closeDialog()
         if (page === 'agent' && state.session?.authenticated) void refreshHistory()
+        if (page === 'transfers' && (state.session || state.sessionError)) void showTransfers()
         if (page === 'memory' && (state.session || state.sessionError)) void showMemory()
         if (page === 'capabilities' && (state.session || state.sessionError)) void showCapabilities()
         if (leavingStandalone && !standalone) void loadDevices()
@@ -2983,7 +3499,7 @@ roomFilters.addEventListener('click', (event) => {
 })
 refreshButton.addEventListener('click', () => {
     // Direct camera permissions can change without a new HA snapshot.
-    if (!state.session?.remote) void verifySession()
+    void verifySession()
     void catalog?.load()
     void loadDevices(true)
 })
@@ -2991,6 +3507,7 @@ detailRefresh.addEventListener('click', () => state.snapshot?.devices.some(d => 
     ? loadWater(true) : loadDevices(true))
 signOut.addEventListener('click', disconnect)
 detailDialog.addEventListener('close', () => {
+    closeGameCenter()
     stopCamera(detailCamera)
     controlDrafts.clear()
     controlFeedback.clear()
@@ -3085,6 +3602,7 @@ async function resumePage() {
         }
         if (document.hidden) return
         resumeCheck.close()
+        if (!transferPanel.hidden) void transfers?.load()
         autoplayDualCamera()
         if (homeCamera.direct) autoplayHomeCamera(true)
         void refreshHistory()
@@ -3099,7 +3617,11 @@ async function resumePage() {
     } finally { resuming = false }
 }
 accountEvents?.addEventListener('message', verifySession)
-window.addEventListener('online', resumePage)
+window.addEventListener('online', () => {
+    if (state.phone?.retryOnConnect() && !state.session?.authenticated && !pendingStamp &&
+        !byId('account-name').value && !byId('account-password').value) return location.reload()
+    void resumePage()
+})
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) coverPage()
     else void resumePage()
@@ -3127,7 +3649,10 @@ autoSpeak.addEventListener('change', () => {
     account?.save({ autoSpeak: autoSpeak.checked })
 })
 stopSpeechButton.addEventListener('click', stopSpeech)
-byId('chat-settings-open').addEventListener('click', () => chatSettings.showModal())
+byId('chat-settings-open').addEventListener('click', () => {
+    state.modelPicker?.render()
+    chatSettings.showModal()
+})
 byId('chat-settings-close').addEventListener('click', () => chatSettings.close())
 byId('chat-sign-out').addEventListener('click', () => {
     chatSettings.close()
@@ -3140,6 +3665,8 @@ thinkingMode.addEventListener('change', () => {
 toolsToggle.addEventListener('click', () => {
     const tools = byId('agent-tools')
     tools.hidden = !tools.hidden
+    if (!tools.hidden) void refreshSchedules()
+    else if (location.hash === '#tasks') history.replaceState(null, '', '#agent')
     toolsToggle.setAttribute('aria-expanded', String(!tools.hidden))
 })
 reminderToastClose.addEventListener('click', () => {
@@ -3166,7 +3693,7 @@ function openAccount() {
     account.open()
 }
 window.addEventListener('hashchange', () => {
-    if (location.hash.startsWith('#pair=')) location.reload()
+    if (location.hash.startsWith('#pair=') || location.hash.startsWith('#app-login=')) location.reload()
     else if (location.hash === '#account') openAccount()
     else markNavigation()
 })
@@ -3182,7 +3709,12 @@ window.setInterval(() => {
         if (state.session?.authenticated && !state.signingOut) void capabilities?.load()
     } else if (!memoryPanel.hidden) {
         if (state.session?.authenticated && !state.signingOut && !memoryPanel.contains(document.activeElement)) void memoryCenter?.load()
-    } else if (!liveDevices()) void loadDevices()
+    } else if (state.session?.transfers && !transferPanel.hidden) {
+        void transfers?.load()
+    } else if (!liveDevices() || state.session?.lanStatus || state.snapshot.devices.some(device => device.lanStatus)) {
+        // The HA event stream does not carry the local network measurements.
+        void loadDevices()
+    }
 }, 30_000)
 markNavigation()
 void start()

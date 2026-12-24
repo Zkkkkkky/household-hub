@@ -21,7 +21,7 @@ export function voiceUpgrade(request, site, { origin, allowRemoteVoice, sessionF
   }
   const session = sessionFor(cookies(request, site).get(sessionCookie), site, true)
   if (!session) return reject('401 Unauthorized')
-  if (!configured) return reject('503 Service Unavailable')
+  if (!(typeof configured === 'function' ? configured(session) : configured)) return reject('503 Service Unavailable')
   if (session.omni) return reject('409 Conflict')
   const grant = session.voiceGrant
   if (!grant || !Number.isFinite(grant.expiresAt) || grant.expiresAt <= Date.now() ||

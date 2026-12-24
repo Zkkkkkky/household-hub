@@ -27,6 +27,7 @@ function result(action, data, method) {
     return { supported: true, method, axes: ['pan', 'tilt'] }
 }
 
+// One motion controller per physical head, shared by the dashboard and agent.
 export function createCameraPtz(provider, authorization, method = 'relative') {
     const jobs = new Set()
     let nextMove = 0

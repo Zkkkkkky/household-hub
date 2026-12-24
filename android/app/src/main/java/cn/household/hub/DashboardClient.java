@@ -24,11 +24,23 @@ final class DashboardClient extends WebViewClient {
 
     @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
         String target = request.getUrl().toString();
-        if (site.allows(target)) return false;
+        if (site.allows(target)) {
+            if (request.isForMainFrame()) activity.browserLogin.cancel(view);
+            return false;
+        }
         if (activity.active(view) && request.isForMainFrame() && request.hasGesture()) {
-            if (("household://connection".equals(target) || "household://connection/".equals(target))
+            if ("household://browser-login".equals(target) && !request.isRedirect()
+                    && "GET".equals(request.getMethod())) {
+                activity.browserLogin.start(view, site);
+            } else if (("household://connection".equals(target) || "household://connection/".equals(target))
                     && site.isDashboard(view.getUrl())) {
                 activity.showSettings();
+            } else if (("household://task-push".equals(target) || "household://task-push/".equals(target))
+                    && !site.remote && site.secure && site.isHome(view.getUrl())) {
+                activity.showTaskPush(view, site);
+            } else if (target.startsWith("household://transfer/") && !request.isRedirect()
+                    && "GET".equals(request.getMethod())) {
+                activity.transfers.save(view, site, target);
             } else {
                 Toast.makeText(activity, "仅打开已选入口。如需公网配对，请在「外出」粘贴配对链接。", Toast.LENGTH_LONG).show();
             }
@@ -37,6 +49,27 @@ final class DashboardClient extends WebViewClient {
     }
 
     @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+        if (site.remote && "POST".equals(request.getMethod()) && site.isDashboard(request.getUrl().toString())) {
+            String path = request.getUrl().getPath();
+            if ("/api/logout".equals(path) || "/api/remote/login/verify".equals(path)) {
+                view.post(() -> activity.browserLogin.cancel(view));
+            }
+        }
+        // Remove previously delivered results before an account hand-off. Preference saves
+        // also POST to /api/account and do not carry the switch header.
+        if (site.secure && !site.remote && "POST".equals(request.getMethod())
+                && site.isDashboard(request.getUrl().toString())) {
+            String path = request.getUrl().getPath();
+            if ("/api/app/login".equals(path)) {
+                activity.transfers.cancel();
+                TaskPush.pauseForLogin(activity.getApplicationContext());
+            } else if ("/api/logout".equals(path) ||
+                    ("/api/account".equals(path) && request.getRequestHeaders().entrySet().stream().anyMatch(
+                        header -> "X-Household-Account-Switch".equalsIgnoreCase(header.getKey()) && "1".equals(header.getValue())))) {
+                activity.transfers.cancel();
+                TaskPush.disable(activity.getApplicationContext());
+            }
+        }
         if (site.allows(request.getUrl().toString())) return null;
         // Generated media and inline graphics never initiate a network request.
         String scheme = request.getUrl().getScheme();
@@ -46,15 +79,24 @@ final class DashboardClient extends WebViewClient {
     }
 
     @Override public void onPageStarted(WebView view, String url, Bitmap icon) {
+        if (activity.active(view)) activity.phone.invalidate();
+        activity.browserLogin.cancel(view);
+        activity.transfers.cancel();
         if (!site.allows(url)) {
             view.stopLoading();
             activity.fail(view, "已拦截外部地址", "请使用本机保存的管家入口和对应的登录页面。");
         }
     }
 
+    @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+        // Also invalidate same-document navigations that skip onPageStarted.
+        activity.browserLogin.cancel(view);
+    }
+
     @Override public void onPageFinished(WebView view, String url) {
         if (!activity.active(view) || !site.isDashboard(url)) return;
         CookieManager.getInstance().flush();
+        activity.checkTaskLogin(view, site);
         // Discard navigations from the previous member even when the
         // dashboard reloads on #account or an OAuth callback.
         view.clearHistory();

@@ -8,10 +8,14 @@ import { cameraChatAccess, createCameraPtz } from './public/camera-ptz.js'
 
 // Exercise the dashboard's actual handlers without running its login or polling code.
 const source = readFileSync(new URL('./public/app.js', import.meta.url), 'utf8')
-const player = source.slice(source.indexOf('function setCameraState('), source.indexOf('function autoplayHomeCamera('))
+const player = source.slice(source.indexOf('function setCameraState('), source.indexOf('function renderHomeCamera('))
     .replace("import('/vendor/hls.js')", 'loadHls()')
 const listeners = source.slice(source.indexOf('for (const view of [homeCamera, detailCamera]) {'),
     source.indexOf("window.addEventListener('pageshow'"))
+const cameraChat = source.slice(source.indexOf('function renderCameraChat()'), source.indexOf('function renderSession()'))
+const verify = source.slice(source.indexOf('async function verifySession()'), source.indexOf('function appLoginMode('))
+const refresh = source.slice(source.indexOf("refreshButton.addEventListener('click'"), source.indexOf("detailRefresh.addEventListener('click'"))
+const resume = source.slice(source.indexOf('async function resumePage()'), source.indexOf("accountEvents?.addEventListener('message'"))
 
 function fixture({ native = 'maybe', mse = true, load, fetch, decode, session, android = false,
     page = 'devices', singlePanel = !android } = {}) {
@@ -61,24 +65,46 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode, session, a
     }
     const state = { session }
     const workspace = { dataset: { page } }
+    const refreshButton = new EventTarget()
+    const nodes = new Map()
+    const byId = id => {
+        if (!nodes.has(id)) nodes.set(id, {})
+        return nodes.get(id)
+    }
+    let current = session
     const controls = runInNewContext(`
-        let homeCameraAutoplay = false
+        let homeCameraAutoplay = true, pendingStamp, resuming = false
         ${source.match(/^const androidShell = .+$/m)[0]}
+        ${cameraChat}
         ${player}
         ${listeners};
+        ${verify}
+        ${refresh}
+        ${resume}
+        function renderSession() { renderCameraDeck() }
+        function clearConnection() {
+            state.session = { authenticated: false, remote: state.session.remote }
+            stopAllCameras()
+            renderSession()
+        }
         renderCameraDeck();
         autoplayDualCamera();
+        if (state.session?.remote && homeCamera.direct) autoplayHomeCamera();
         ({ play: () => playCamera(homeCamera), stop: () => stopCamera(homeCamera),
-            autoplay: autoplayDualCamera,
+            autoplay: autoplayDualCamera, resumePage,
             renderDirect: renderCameraDeck, removeDirect: removeTplinkCamera, stopHa: stopHaCameras,
             render: (entities, cameraSourceGroups) => renderCameraView(homeCamera, { id: 'camera', entities, cameraSourceGroups }) })
     `, {
-        state, tplinkCamera: direct, cameraDeck: direct, haimababiCamera: haimababi, renderCameraChat() {}, androidShell: android,
+        state, tplinkCamera: direct, cameraDeck: direct, haimababiCamera: haimababi, androidShell: android,
+        byId, cameraChatAccess, cameraPrompt: byId('camera-prompt'), voice: {}, refreshButton,
+        jsonRequest: async path => { assert.equal(path, '/api/session'); return current },
+        persona: { render() {} }, catalog: null, transferPanel: { hidden: true }, loadDevices() {},
+        refreshHistory() {}, refreshProactive() {}, refreshPendingActions() {},
         homeCamera: home, detailCamera: view(), robotVideo: { stop() {} },
         showNotice: (node, text) => { node.text = text },
         Date: { now: () => now },
         document, singlePanelLayout: { matches: singlePanel }, stopChatAudio() {},
-        workspace, workbench: { hidden: ['memory', 'capabilities'].includes(page) }, detailDialog: {}, resumeCheck: {},
+        workspace, workbench: { hidden: ['memory', 'capabilities'].includes(page) }, detailDialog: {}, resumeCheck: { close() {} },
         navigator: { userAgent: android ? 'Mobile HouseholdAndroid/1' : 'Browser' },
         isAvailable: camera => camera.state !== 'unavailable', labelOf: camera => camera.name,
         jpegFrames, AbortController, fetch, recordTiming: (...args) => timings.push(args),
@@ -110,7 +136,17 @@ function fixture({ native = 'maybe', mse = true, load, fetch, decode, session, a
         },
     })
     return {
-        ...controls, state, direct, home, haimababi, hls, videos, timers, draws, closed, timings, advance: ms => { now += ms },
+        ...controls, byId, state, direct, home, haimababi, hls, videos, timers, draws, closed, timings, advance: ms => { now += ms },
+        async refresh(session) {
+            current = session
+            refreshButton.dispatchEvent(new Event('click'))
+            await setImmediate()
+        },
+        resume(session) {
+            current = session
+            document.hidden = false
+            return controls.resumePage()
+        },
         tab(name) { direct.choices[name].dispatchEvent(new Event('click')) },
         clickHaima() { haimababi.toggle.dispatchEvent(new Event('click')) },
         clickDirect() { direct.toggle.dispatchEvent(new Event('click')) },
@@ -196,14 +232,17 @@ test('酷豆丁 plays directly without HA, retains its quality across HA resets 
     }
 })
 
-test('酷豆丁 only appears under the local grant and loses both playback modes on revocation', async () => {
+test('酷豆丁 requires a current grant and loses both local playback modes on revocation', async () => {
     const session = { ...local, tplinkAutoplay: false, kudoudingCamera: true }
-    for (const invalid of [{ remote: true }, { sessionStamp: '' }, { authenticated: false }, { kudoudingCamera: false }]) {
-        const ui = fixture({ session: { ...session, ...invalid } })
-        assert.equal(ui.home.section.hidden, true)
-        ui.change('original')
-        ui.click()
-        assert.equal(ui.videos.length, 0)
+    for (const remote of [false, true]) {
+        for (const invalid of [{ sessionStamp: '' }, { authenticated: false }, { kudoudingCamera: false }, { kudoudingCamera: undefined }]) {
+            const ui = fixture({ session: { ...session, remote, ...invalid } })
+            assert.equal(ui.home.section.hidden, true)
+            assert.equal(ui.direct.choices.home.hidden, true)
+            ui.change('original')
+            ui.click()
+            assert.equal(ui.videos.length, 0)
+        }
     }
     for (const mode of ['smooth', 'original']) {
         const ui = compatible({ session: { ...session } })
@@ -456,35 +495,257 @@ test('TP-LINK waits for a visible device board and respects both manual mode and
     }
 })
 
-test('all three concurrent streams are scoped to views and tabs only release hidden ones', async () => {
-    const ui = compatible({ session: { ...local } })
-    ui.renderDirect()
-    assert.equal(ui.home.section.hidden, true)
-    ui.tab('all')
-    await setImmediate()
-    assert.equal(ui.calls.length, 3)
-    assert.ok(ui.calls.every(call => !call.init.signal.aborted))
-    ui.tab('home')
-    assert.deepEqual(ui.calls.map(call => call.init.signal.aborted), [true, true, false])
-    ui.tab('tplink')
-    assert.deepEqual(ui.calls.map(call => call.init.signal.aborted), [true, true, true, false, false])
-    ui.clickDirect()
-    assert.ok(ui.calls.every(call => call.init.signal.aborted))
+test('switching between TP-LINK and an authorized HA source only releases hidden feeds', async () => {
+    for (const remote of [false, true]) {
+        const ui = compatible({ session: { ...local, remote } })
+        ui.renderDirect()
+        assert.equal(ui.home.section.hidden, true)
+        ui.tab('all')
+        await setImmediate()
+        assert.equal(ui.calls.length, 3)
+        assert.ok(ui.calls.every(call => !call.init.signal.aborted))
+        ui.tab('home')
+        assert.deepEqual(ui.calls.map(call => call.init.signal.aborted), [true, true, false])
+        ui.tab('tplink')
+        assert.deepEqual(ui.calls.map(call => call.init.signal.aborted), [true, true, true, false, false])
+        ui.clickDirect()
+        assert.ok(ui.calls.every(call => call.init.signal.aborted))
+    }
 })
 
-test('TP-LINK refuses remote or stale sessions, never falls back to HA and clears video on logout', async () => {
-    for (const invalid of [{ remote: true }, { tplinkCamera: false }, { authenticated: false }, { sessionStamp: '' }]) {
-        const ui = compatible({ session: { ...local, ...invalid } })
-        assert.equal(ui.direct.section.hidden, true)
-        ui.clickDirect()
-        assert.equal(ui.calls.length, 0)
+test('the camera shortcuts track each local vision grant independently of live preview on desktop and Android', async () => {
+    for (const android of [false, true]) {
+        const session = { ...local, agentConfigured: true, agentCamera: 'read', visionConfigured: true,
+            kudoudingCamera: true, haimababiCamera: true, tplinkVision: true }
+        const ui = compatible({ session, android, singlePanel: android })
+        const ask = id => !ui.byId(id + '-camera-ask').hidden
+        assert.deepEqual(['tplink', 'home', 'haimababi'].map(ask), [true, false, false])
+        await ui.refresh({ ...session, tplinkVision: false, kudoudingVision: true, haimababiVision: true })
+        assert.deepEqual(['tplink', 'home', 'haimababi'].map(ask), [false, true, true])
+        assert.doesNotMatch(ui.byId('camera-prompt').textContent, /双摄/)
+        assert.equal(ui.calls.length, 2)
+        assert.ok(ui.calls.every(call => !call.init.signal.aborted))
+        ui.hide()
     }
-    const ui = compatible({ session: { ...local } })
-    await setImmediate()
-    ui.state.signingOut = true
-    ui.renderDirect()
-    assert.equal(ui.calls[0].init.signal.aborted, true)
-    assert.equal(ui.direct.section.hidden, true)
+})
+
+test('a remote TP-LINK grant plays only the two preview feeds on desktop and Android', async () => {
+    for (const android of [false, true]) {
+        const session = { ...local, remote: true, tplinkCameraName: '双镜头', tplinkAutoplay: true,
+            tplinkPtz: true, tplinkVision: true, haimababiCamera: true,
+            agentConfigured: true, agentCamera: 'read', visionConfigured: true }
+        const ui = compatible({ session, android, singlePanel: android })
+        assert.equal(ui.direct.section.hidden, false)
+        assert.equal(ui.direct.title.textContent, '双镜头 · 远程预览')
+        ui.renderDirect([])
+        assert.equal(ui.home.section.hidden, true)
+        assert.equal(ui.direct.tabs.hidden, true)
+        assert.equal(ui.haimababi.section.hidden, true)
+        assert.equal(ui.byId('tplink-camera-ask').hidden, true)
+        assert.equal(ui.byId('camera-prompt').hidden, true)
+        assert.deepEqual(ui.calls.map(call => call.url), ['/api/direct/tplink/1/live.mjpeg', '/api/direct/tplink/2/live.mjpeg'])
+        for (const { init, controller } of ui.calls) {
+            assert.equal(init.headers['X-Dashboard-Session'], 'current')
+            assert.equal(init.credentials, 'same-origin')
+            assert.equal(init.redirect, 'error')
+            assert.equal(init.cache, 'no-store')
+            controller.enqueue(packet)
+        }
+        await setImmediate()
+        assert.equal(ui.draws.length, 2)
+        assert.equal(ui.direct.ptz, null)
+        ui.hide()
+        assert.ok(ui.calls.every(call => call.init.signal.aborted))
+        assert.ok(ui.direct.lenses.every(lens => !lens.frame.video))
+        await ui.resume({ ...session, tplinkCameraName: '新名称' })
+        assert.equal(ui.direct.title.textContent, '新名称 · 远程预览')
+        assert.equal(ui.calls.length, 4)
+        await ui.refresh({ ...session, tplinkCamera: false })
+        assert.equal(ui.direct.section.hidden, true)
+        assert.equal(ui.state.session.tplinkCameraName, undefined)
+        assert.ok(ui.calls.every(call => call.init.signal.aborted))
+        assert.ok(ui.direct.lenses.every(lens => !lens.frame.video))
+    }
+})
+
+test('remote 酷豆丁 offers manual MJPEG only and rechecks the grant before resuming on desktop and Android', async () => {
+    for (const android of [false, true]) {
+        const session = { authenticated: true, remote: true, sessionStamp: 'remote', kudoudingCamera: true,
+            kudoudingCameraName: '儿童房', kudoudingPtz: true, kudoudingVision: true,
+            agentConfigured: true, agentCamera: 'ptz', visionConfigured: true }
+        const ui = compatible({ session: { ...session }, android, singlePanel: android })
+        assert.equal(ui.home.section.hidden, false)
+        assert.equal(ui.direct.tabs.hidden, true)
+        assert.equal(ui.home.title.textContent, '儿童房 · 远程预览')
+        assert.equal(ui.home.canInspect, false)
+        assert.equal(ui.byId('home-camera-ask').hidden, true)
+        assert.equal(ui.byId('camera-prompt').hidden, true)
+        assert.equal(ui.byId('vision-ptz-info').hidden, true)
+        assert.equal(ui.home.profile.hidden, true)
+        assert.deepEqual(ui.home.profiles.options.map(option => option.value), ['smooth'])
+        ui.change('original')
+        ui.click()
+        assert.equal(ui.videos.length, 0)
+        ui.change('smooth')
+        ui.hide()
+        await ui.resume(session)
+        assert.equal(ui.calls.length, 0)
+        ui.click()
+        const [{ url, init, controller }] = ui.calls
+        assert.equal(url, '/api/direct/kudouding/live.mjpeg')
+        assert.equal(init.headers['X-Dashboard-Session'], 'remote')
+        assert.equal(init.credentials, 'same-origin')
+        assert.equal(init.redirect, 'error')
+        assert.equal(init.cache, 'no-store')
+        controller.enqueue(packet)
+        await setImmediate()
+        assert.equal(ui.draws.length, 1)
+        assert.equal(ui.home.ptz, null)
+        ui.hide()
+        assert.ok(init.signal.aborted)
+        assert.equal(ui.home.frame.video, undefined)
+        await ui.resume({ ...session, kudoudingCameraName: '新名称' })
+        assert.equal(ui.home.title.textContent, '新名称 · 远程预览')
+        assert.deepEqual(ui.calls.map(call => call.url), [url, url])
+        ui.click()
+        ui.hide()
+        await ui.resume(session)
+        assert.equal(ui.calls.length, 2)
+        ui.click()
+        ui.hide()
+        await ui.resume({ ...session, kudoudingCamera: false })
+        assert.equal(ui.calls.length, 3)
+        assert.ok(ui.calls.every(call => call.init.signal.aborted))
+        assert.equal(ui.home.section.hidden, true)
+        assert.equal(ui.state.session.kudoudingCameraName, undefined)
+        assert.equal(ui.home.profiles.options.length, 0)
+        await ui.refresh(session)
+        assert.equal(ui.home.section.hidden, false)
+        assert.equal(ui.calls.length, 3)
+        assert.equal(ui.hls.length, 0)
+    }
+})
+
+test('remote camera tabs and side-by-side preview keep independent grants on desktop and Android', async () => {
+    for (const android of [false, true]) {
+        const session = { ...local, remote: true, kudoudingCamera: true, kudoudingCameraName: '窗边' }
+        const ui = compatible({ session: { ...session }, android, singlePanel: android })
+        assert.equal(ui.direct.tabs.hidden, false)
+        assert.equal(ui.direct.choices.home.textContent, '窗边')
+        assert.equal(ui.home.section.hidden, true)
+        assert.equal(ui.calls.length, 2)
+        ui.tab('home')
+        assert.deepEqual(ui.calls.map(call => call.init.signal.aborted), [true, true, false])
+        assert.equal(ui.calls[2].url, '/api/direct/kudouding/live.mjpeg')
+        ui.tab('all')
+        assert.equal(ui.calls.length, 5)
+        ui.renderDirect([])
+        assert.ok(ui.calls.slice(2).every(call => !call.init.signal.aborted))
+        await ui.refresh({ ...session, kudoudingCamera: false })
+        assert.ok(ui.calls[2].init.signal.aborted)
+        assert.equal(ui.home.frame.video, undefined)
+        assert.equal(ui.home.section.hidden, true)
+        assert.ok(ui.calls.slice(3).every(call => !call.init.signal.aborted))
+        await ui.refresh({ ...session, tplinkCamera: false })
+        assert.ok(ui.calls.every(call => call.init.signal.aborted))
+        assert.equal(ui.home.section.hidden, false)
+        assert.equal(ui.direct.section.hidden, true)
+        ui.click()
+        ui.state.signingOut = true
+        ui.renderDirect()
+        assert.equal(ui.calls.length, 6)
+        assert.ok(ui.calls[5].init.signal.aborted)
+        assert.equal(ui.home.section.hidden, true)
+    }
+})
+
+test('separate remote HA and 酷豆丁 grants never carry playback across a source change', async () => {
+    const session = { authenticated: true, remote: true, sessionStamp: 'remote' }
+    const devices = [{ id: 'ha-camera', name: '门口', entities: [first] }]
+    const ui = compatible({ session: { ...session } })
+    ui.renderDirect(devices)
+    assert.equal(ui.home.deviceId, 'ha-camera')
+    ui.click()
+    assert.equal(ui.calls[0].url, '/api/cameras/camera.first/stream/live.mjpeg')
+    await ui.refresh({ ...session, kudoudingCamera: true })
+    assert.ok(ui.calls[0].init.signal.aborted)
+    assert.equal(ui.calls.length, 1)
+    ui.renderDirect(devices)
+    assert.equal(ui.home.deviceId, null)
+    assert.equal(ui.home.title.textContent, '酷豆丁摄像头 · 远程预览')
+    ui.click()
+    assert.equal(ui.calls[1].url, '/api/direct/kudouding/live.mjpeg')
+    await ui.refresh(session)
+    assert.ok(ui.calls[1].init.signal.aborted)
+    ui.renderDirect(devices)
+    assert.equal(ui.home.deviceId, 'ha-camera')
+    assert.equal(ui.home.title.textContent, '门口')
+    ui.hide()
+    await ui.resume(session)
+    assert.equal(ui.calls.length, 2)
+})
+
+test('remote 酷豆丁 clears expired sessions, drops revoked grants and permits retry on transient failures', async () => {
+    for (const status of [401, 403, 404, 503]) {
+        const ui = fixture({
+            session: { ...local, remote: true, tplinkAutoplay: false, kudoudingCamera: true, kudoudingCameraName: '窗边' },
+            fetch: async () => new Response('secret', { status }),
+        })
+        ui.tab('home')
+        await setImmediate()
+        assert.equal(ui.state.session.authenticated, status !== 401)
+        assert.equal(ui.home.section.hidden, status !== 503)
+        assert.equal(ui.direct.section.hidden, status === 401 || status === 503)
+        if (status === 503) assert.equal(ui.home.toggle.textContent, '重试')
+        else assert.equal(ui.state.session.kudoudingCameraName, undefined)
+        assert.equal(ui.home.frame.video, undefined)
+        assert.doesNotMatch(ui.home.status.text, /secret/)
+        assert.equal(ui.timers.size, 0)
+    }
+})
+
+test('remote TP-LINK respects manual mode, Stop, visible pages and revocation during backgrounding', async () => {
+    const session = { ...local, remote: true, tplinkAutoplay: false }
+    const narrow = compatible({ session: { ...session, tplinkAutoplay: true }, android: true, singlePanel: true, page: 'agent' })
+    assert.equal(narrow.calls.length, 0)
+    for (const android of [false, true]) {
+        const ui = compatible({ session: { ...session, tplinkCamera: false }, android, singlePanel: android })
+        assert.equal(ui.direct.section.hidden, true)
+        await ui.refresh(session)
+        assert.equal(ui.direct.section.hidden, false)
+        assert.equal(ui.calls.length, 0)
+        ui.clickDirect()
+        assert.equal(ui.calls.length, 2)
+        ui.clickDirect()
+        ui.hide()
+        await ui.resume({ ...session, tplinkAutoplay: true })
+        assert.equal(ui.calls.length, 2)
+        ui.clickDirect()
+        assert.equal(ui.calls.length, 4)
+        ui.hide()
+        await ui.resume({ ...session, tplinkCamera: false })
+        ui.clickDirect()
+        assert.equal(ui.calls.length, 4)
+        assert.ok(ui.calls.every(call => call.init.signal.aborted))
+        assert.equal(ui.direct.section.hidden, true)
+    }
+})
+
+test('TP-LINK refuses missing grants or stale sessions, never falls back to HA and clears video on logout', async () => {
+    for (const remote of [false, true]) {
+        for (const invalid of [{ tplinkCamera: undefined }, { tplinkCamera: false }, { authenticated: false }, { sessionStamp: '' }]) {
+            const ui = compatible({ session: { ...local, remote, ...invalid } })
+            assert.equal(ui.direct.section.hidden, true)
+            ui.clickDirect()
+            assert.equal(ui.calls.length, 0)
+        }
+        const ui = compatible({ session: { ...local, remote } })
+        await setImmediate()
+        ui.state.signingOut = true
+        ui.renderDirect()
+        assert.ok(ui.calls.every(call => call.init.signal.aborted))
+        assert.equal(ui.direct.section.hidden, true)
+    }
 })
 
 test('TP-LINK clears the current view and activity if the camera becomes unavailable', async () => {
@@ -499,14 +760,15 @@ test('TP-LINK clears the current view and activity if the camera becomes unavail
     assert.equal(ui.calls.length, 2)
 })
 
-test('TP-LINK clears access on forbidden and missing responses without exposing error payloads', async () => {
-    for (const status of [403, 404]) {
+test('TP-LINK clears access on remote login expiry or loss of permission without exposing error payloads', async () => {
+    for (const [remote, status] of [[false, 403], [false, 404], [true, 401], [true, 403], [true, 404]]) {
         const ui = fixture({
-            session: { ...local },
+            session: { ...local, remote },
             fetch: async () => new Response('secret', { status }),
         })
         await setImmediate()
-        assert.equal(ui.state.session.tplinkCamera, false)
+        if (status === 401) assert.equal(ui.state.session.authenticated, false)
+        else assert.equal(ui.state.session.tplinkCamera, false)
         assert.equal(ui.direct.section.hidden, true)
         assert.ok(ui.direct.lenses.every(lens => !lens.frame.video))
         for (const lens of ui.direct.lenses) assert.doesNotMatch(lens.status.text, /secret/)

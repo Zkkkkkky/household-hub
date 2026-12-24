@@ -1,6 +1,6 @@
 import { createOmniAudio, prepareOmniAudio } from './omni-audio.js'
 
-export function createOmni({ byId, beforeStart, onTranscript, onControlResult, onChange, onExpired, onEnableMemory, picker, jsonRequest, createAudio = createOmniAudio, recordTiming = () => {}, legacy = false }) {
+export function createOmni({ byId, beforeStart, onTranscript, onControlResult, onChange, onExpired, onEnableMemory, picker, jsonRequest, createAudio = createOmniAudio, recordTiming = () => {} }) {
     const bar = byId('omni-bar')
     const toggle = byId('omni-toggle')
     const label = byId('omni-label')
@@ -214,9 +214,13 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
                     inspect_cameras: '正在对照多个摄像头…',
                     recall_observation: '正在回顾近期画面…',
                     control_ptz: '正在处理云台指令…',
+                    read_lan_status: '正在检查游戏设备和网关…',
+                    read_ps5_center: '正在查询 PS5 游戏中心…',
+                    request_ps5_standby: '正在核对 PS5 待机权限…',
                     get_weather: '正在查询天气…',
                     get_current_time: '正在查询时间…',
                     calculate: '正在计算…',
+                    read_transfer_status: '正在查询文件中转站…',
                 })[event.tool] || '正在查询设备…'
                 break
             case 'control':
@@ -331,27 +335,17 @@ export function createOmni({ byId, beforeStart, onTranscript, onControlResult, o
                     if (call !== job) return
                     if (memoryStamp !== job.login) return stop(failure)
                 }
-                // A running pre-v3 server may serve new static files before
-                // restart. Never retry a rejected grant on the old path.
-                const oldLocal = legacy && !job.personal && !job.remoteStamp
-                const result = oldLocal
-                    ? await jsonRequest('/api/session', { signal: job.access.signal })
-                    : await jsonRequest(job.personal ? '/api/voice/memory-access' : '/api/voice/access', {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ sessionStamp: job.login }), signal: job.access.signal,
-                    })
+                const endpoint = job.personal ? '/api/voice/memory-access' : '/api/voice/access'
+                const result = await jsonRequest(endpoint, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sessionStamp: job.login }), signal: job.access.signal,
+                })
                 if (call !== job) return
                 if (globalThis.document?.hidden) return interrupt()
                 clearTimeout(job.timer)
-                if (oldLocal) {
-                    if (!result?.authenticated || result.sessionStamp !== job.login || result.remote || result.dashboardVersion != null) {
-                        return stop('登录或服务版本已变化，请刷新页面。')
-                    }
-                } else {
-                    const format = job.personal ? /^household-memory\.[a-zA-Z0-9_-]{43}$/ : /^household-voice\.[a-zA-Z0-9_-]{43}$/
-                    if (result?.ok !== true || !format.test(result.protocol)) return stop(failure)
-                    protocol = result.protocol
-                }
+                const format = job.personal ? /^household-memory\.[a-zA-Z0-9_-]{43}$/ : /^household-voice\.[a-zA-Z0-9_-]{43}$/
+                if (result?.ok !== true || !format.test(result.protocol)) return stop(failure)
+                protocol = result.protocol
             } catch (error) {
                 if (call !== job) return
                 stop(error.message || failure)

@@ -1,9 +1,12 @@
 // Native control panel only. Account credentials never travel via argv.
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { createAssistantAccounts, passwordVerifier } from './auth/assistant-accounts.mjs'
 import { createAppGrant } from './auth/app-grant.mjs'
+import { createDeviceAccess } from './auth/device-access.mjs'
+import { waterStore } from './devices/philips-cloud.mjs'
+import { panelDevices, panelInventory } from './windows-devices.mjs'
 import { HomeAssistantError } from './network/ha-client.mjs'
 import { transaction } from './memory-manager.mjs'
 import { erasePrivateAccountData } from './account-erasure.mjs'
@@ -12,6 +15,10 @@ import { readDashboardEnv } from './dashboard-env.mjs'
 const fields = {
     list: [], authorize: [], disconnect: [], create: ['parent', 'name', 'password'],
     reset: ['owner', 'version', 'password'], delete: ['owner', 'version'],
+    deviceAccess: ['owner', 'version', 'scope'],
+    saveDeviceAccess: ['owner', 'version', 'scope', 'revision', 'changes'],
+    listComputers: [], revokeComputer: ['id'],
+    listPhones: [], revokePhone: ['id'],
 }
 
 function requireInput(condition, message = '无效的账号管理请求。') {
@@ -31,12 +38,65 @@ function discoverMembers(db, accounts) {
     }
 }
 
-export async function panelAccounts(db, request) {
+async function deviceAccess(db, request, loadInventory) {
+    const { owner, version, scope, revision, changes } = request
+    requireInput(['home', 'remote'].includes(scope) && typeof loadInventory === 'function')
+    const active = db.prepare('SELECT 1 FROM assistant_accounts WHERE owner=? AND version=?')
+    const check = () => requireInput(active.get(owner, version), '账号已变更，请刷新列表后重试。')
+    check()
+    // Never accept names or capabilities from the UI. Check the current
+    // registry and pairing again on save, outside the database write lock.
+    const inventory = await loadInventory(scope)
+    const access = createDeviceAccess(db)
+    const editing = request.op === 'saveDeviceAccess'
+    return transaction(db, () => {
+        check()
+        const { devices, warning } = panelDevices(db, { op: 'list' }, inventory)
+        const result = editing ? access.save(owner, scope, revision, changes, devices) : access.read(owner, scope)
+        const priority = device => !device.capabilities.length ? 2 : device.defaults.length ? 1 : 0
+        return {
+            scope, revision: result.revision, warning,
+            devices: devices.sort((a, b) => priority(a) - priority(b)).map(device => {
+                const rule = result.rules[device.id]
+                return { ...device, inherited: !rule, granted: rule ? device.capabilities.filter(key => rule.includes(key)) : device.defaults }
+            }),
+            message: editing ? '授权已保存。请刷新网页或 App 查看。' : '',
+        }
+    })
+}
+
+export async function panelAccounts(db, request, loadInventory) {
     const op = request?.op
     requireInput(typeof op === 'string' && Object.hasOwn(fields, op) &&
         Object.keys(request).every(key => key === 'op' || fields[op].includes(key)) &&
         fields[op].every(key => Object.hasOwn(request, key)))
     const accounts = createAssistantAccounts(db)
+    if (op === 'listPhones' || op === 'revokePhone') {
+        const revoke = op === 'revokePhone'
+        if (revoke) requireInput(typeof request.id === 'string' && /^[a-f0-9]{32}$/.test(request.id), '请选择要撤销信任的手机。')
+        const { createTrustedPhones } = await import('./auth/trusted-phones.mjs')
+        const store = createTrustedPhones(db)
+        const revoked = revoke && store.revoke(request.id)
+        // Only the selected phone and entrance are affected. Keep the public
+        // key, origin, member identifiers and underlying grants out of the UI.
+        const phones = store.list().map(({ id, name, device, scope, createdAt, lastUsedAt }) =>
+            ({ id, name, device, scope, createdAt, lastUsedAt }))
+        const message = !revoke ? '' : revoked ? '已撤销信任，手机在该入口的登录将立即断开。' : '该授权已失效或已撤销，列表已刷新。'
+        return { phones, message }
+    }
+    if (op === 'listComputers' || op === 'revokeComputer') {
+        const revoke = op === 'revokeComputer'
+        if (revoke) requireInput(typeof request.id === 'string' && /^[a-f0-9]{32}$/.test(request.id), '请选择要撤销信任的电脑。')
+        const { createRemoteComputers } = await import('./auth/remote-computers.mjs')
+        const store = createRemoteComputers(db)
+        const revoked = revoke && store.revoke(request.id)
+        // Keep the local panel protocol limited to display metadata and the
+        // non-secret record ID, even if the store gains more fields later.
+        const computers = store.list().map(({ id, name, device, createdAt, lastUsedAt, expiresAt }) =>
+            ({ id, name, device, createdAt, lastUsedAt, expiresAt }))
+        const message = !revoke ? '' : revoked ? '已撤销信任，对应的公网登录将立即断开。' : '该授权已失效或已撤销，列表已刷新。'
+        return { computers, message }
+    }
     const grant = createAppGrant(db)
     let ticket
     let message = ''
@@ -56,6 +116,7 @@ export async function panelAccounts(db, request) {
         const { owner, version } = request
         requireInput(typeof owner === 'string' && owner.startsWith('member:') &&
             Number.isSafeInteger(version) && version > 0)
+        if (op === 'deviceAccess' || op === 'saveDeviceAccess') return deviceAccess(db, request, loadInventory)
         const stale = '账号已变更，请刷新列表后重试。'
         if (op === 'reset') {
             const { salt, verifier } = await passwordVerifier(request.password)
@@ -91,13 +152,22 @@ if (import.meta.main) {
         let data = ''
         for await (const chunk of process.stdin) {
             data += chunk
-            requireInput(data.length <= 8192)
+            requireInput(data.length <= 128 * 1024)
         }
+        const request = JSON.parse(data)
+        requireInput(data.length <= 8192 || request?.op === 'saveDeviceAccess')
         const runtime = fileURLToPath(new URL('../runtime/', import.meta.url))
-        const path = process.env.HOUSEHOLD_STATE_DB ?? readDashboardEnv(join(runtime, 'dashboard.env')).values.HOUSEHOLD_STATE_DB
-        db = new DatabaseSync(path?.trim() || join(runtime, 'butler.sqlite'))
+        const settings = () => readDashboardEnv(join(runtime, 'dashboard.env')).values
+        const configured = process.env.HOUSEHOLD_STATE_DB ?? settings().HOUSEHOLD_STATE_DB
+        const path = configured?.trim() || join(runtime, 'butler.sqlite')
+        db = new DatabaseSync(path)
         db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
-        process.stdout.write(JSON.stringify(await panelAccounts(db, JSON.parse(data))))
+        process.stdout.write(JSON.stringify(await panelAccounts(db, request, scope => {
+            const env = { ...settings(), ...process.env }
+            return panelInventory(runtime, {
+                hybrid: env.HOUSEHOLD_RUNTIME_MODE === 'hybrid', scope, env, water: waterStore(dirname(resolve(path))),
+            })
+        })))
     } catch (error) {
         const message = error instanceof HomeAssistantError ? error.message : '无法管理管家账号，请检查本机数据库或稍后重试。'
         process.stdout.write(JSON.stringify({ error: message }))

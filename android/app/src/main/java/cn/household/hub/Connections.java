@@ -91,7 +91,7 @@ final class Connections {
         forget.setVisibility(last() == null ? View.GONE : View.VISIBLE);
         forget.setOnClickListener(v -> new AlertDialog.Builder(activity)
             .setTitle("清除这台手机的连接？")
-            .setMessage("将清除 App 内两个地址和登录状态。通行密钥仍会保留，如需解除绑定，请在家中打开「远程访问」。")
+            .setMessage("将关闭定时通知，清除所有入口的手机登录密钥、已存地址和登录状态。系统通行密钥仍会保留，如需解除绑定，请在家中打开「远程访问」。")
             .setNegativeButton("取消", null).setPositiveButton("清除", (dialog, which) -> {
                 prefs.edit().clear().apply();
                 activity.clearLogin();
@@ -100,6 +100,11 @@ final class Connections {
     }
 
     private void save(Endpoint next) {
+        TaskFeed.Subscription subscription = TaskPush.current(activity);
+        if (subscription != null && !next.origin.equals(subscription.origin)) {
+            TaskPush.disable(activity);
+            android.widget.Toast.makeText(activity, "已切换入口，原看板的定时通知已关闭。", android.widget.Toast.LENGTH_LONG).show();
+        }
         // Never persist the full input, an OAuth return URL or a #pair fragment.
         prefs.edit().putString(key(next.remote), next.origin).putBoolean("remote", next.remote).apply();
         activity.open(next);

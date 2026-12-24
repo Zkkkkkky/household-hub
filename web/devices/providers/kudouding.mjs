@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { createVault } from '../../auth/vault.mjs'
-import { createSingleCameraProvider, validCameraSource } from './haimababi.mjs'
-import { createOnvifPtz } from './tplink.mjs'
+import { createSingleCameraProvider, validCameraSource } from './single-camera.mjs'
+import { createOnvifPtz } from './onvif-ptz.mjs'
 
 export { validCameraSource }
 

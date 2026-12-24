@@ -94,7 +94,8 @@ final class Endpoint {
         if (uri == null || uri.getRawQuery() != null || !rootPath(uri)) return false;
         String page = uri.getRawFragment();
         return page == null || "devices".equals(page) || "agent".equals(page)
-                || "memory".equals(page) || "capabilities".equals(page);
+                || "memory".equals(page) || "capabilities".equals(page) || "tasks".equals(page)
+                || "transfers".equals(page);
     }
 
     private URI allowedUrl(String url, boolean withLogin) {

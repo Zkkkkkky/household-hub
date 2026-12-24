@@ -12,6 +12,7 @@
     color: var(--muted);
 }
 #persona-open::before { content: ""; position: absolute; inset: -10px 0 -22px -50px; }
+.agent-identity:has(#model-open:not([hidden])) #persona-open::before { bottom: -3px; }
 #persona-open::after, #persona-frequency::after {
     content: "";
     width: 6px;

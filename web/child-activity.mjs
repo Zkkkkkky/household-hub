@@ -7,11 +7,11 @@ const noResult = '这次未能确认小朋友的活动，请稍后重试或检�
 
 // No patrol database or household broadcast. A watch belongs exclusively to
 // the login and camera configuration that started it, including after an SSE reconnect.
-export function createChildActivity({ camera, vision, emit, settings = activitySettings() }) {
+export function createChildActivity({ camera, vision, emit, accessFor, settings = activitySettings() }) {
     const { mode, minutes } = settings
     const watches = new Map()
-    const observer = createTplinkObserver(camera)
-    const { valid } = observer
+    const observer = createTplinkObserver(camera, accessFor)
+    const { authorization, valid } = observer
     let closed = false
 
     function cancelWatch(session) {
@@ -34,7 +34,7 @@ export function createChildActivity({ camera, vision, emit, settings = activityS
         if (closed || !camera || mode === 'off' || !local(session) || !isCurrent(session)) return undefined
         const watch = watches.get(session)
         if (watch) authorizedWatch(session, watch)
-        if (camera.authorization(session)) return status(session, watches.get(session))
+        if (authorization(session)) return status(session, watches.get(session))
     }
 
     function publish(session) {
@@ -44,11 +44,12 @@ export function createChildActivity({ camera, vision, emit, settings = activityS
 
     function authorizedWatch(session, watch) {
         if (watches.get(session) !== watch) return false
-        if (valid(session, watch.version)) return true
+        if (watch.stamp === session.sessionStamp && valid(session, watch.version)) return true
         cancelWatch(session)
         if (isCurrent(session) && !closed) {
-            const reset = camera.authorization(session) ? status(session) :
-                { sessionStamp: session.sessionStamp, enabled: false, last: null, tplinkCamera: false }
+            const reset = authorization(session) ? status(session) :
+                { sessionStamp: session.sessionStamp, enabled: false, last: null,
+                    ...(authorization(session, 'preview') ? { tplinkVision: false } : { tplinkCamera: false }) }
             emit('child_activity', reset, session)
         }
         return false
@@ -90,7 +91,7 @@ export function createChildActivity({ camera, vision, emit, settings = activityS
         const previous = watches.get(session)
         if (previous?.enabled && previous.version === version) return false
         cancelWatch(session)
-        const watch = { version, enabled: true, failures: 0, abort: new AbortController() }
+        const watch = { version, stamp: session.sessionStamp, enabled: true, failures: 0, abort: new AbortController() }
         watches.set(session, watch)
         watch.guard = setInterval(() => authorizedWatch(session, watch), 3000)
         watch.timer = setTimeout(() => void tick(session, watch), 0)
@@ -118,7 +119,7 @@ export function createChildActivity({ camera, vision, emit, settings = activityS
                 return send(response, 403, { error: '开启前请确认允许定期发图给千问。' })
             }
             if (!vision.configured) return send(response, 503, { error: '请先配置阿里云百炼。' })
-            const version = camera.authorization(session)
+            const version = authorization(session)
             if (!valid(session, version)) return send(response, 403, { error: unavailable })
             if (response.destroyed) return
             if (!start(session, version)) return send(response, 200, describe(session))

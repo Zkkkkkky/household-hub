@@ -6,6 +6,8 @@ import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import sharp from 'sharp'
 import { maxImageBytes } from '../aliyun-omni.mjs'
+import { createMemoryStore } from '../memory-store.mjs'
+import { deviceNameKey } from './names.mjs'
 import { createTplinkCamera } from './tplink-camera.mjs'
 
 const session = (sessionStamp = 'first', site = { secure: true }) => ({
@@ -301,7 +303,117 @@ test('a local HTTPS or loopback login can play immediately, without a background
     assert.equal(children.length, 2)
 })
 
-test('remote, expired, malformed, cross-origin and mismatched requests cannot open a lens', async t => {
+test('a remote login needs its own explicit pairing grant and loses both feeds on revocation without interrupting local playback', async t => {
+    const store = createMemoryStore(':memory:')
+    t.after(() => store.close())
+    const { accounts, deviceAccess } = store
+    const owner = 'member:' + 'a'.repeat(64)
+    accounts.rememberMember(owner, '测试')
+    const assistant = await accounts.provision(owner, { name: '账号一', password: 'test-only-password' })
+    const other = await accounts.provision(owner, { name: '账号二', password: 'test-only-password' })
+    const accessFor = actor => deviceAccess.forOwner(accounts.resolve(actor)?.owner, actor.site.remote ? 'remote' : 'home')
+    const { service, provider, play, children } = fixture(t, { accessFor })
+    const remote = { ...session('remote', { secure: true, remote: true }), owner, assistant }
+    const home = { ...session('home'), owner, assistant }
+    const id = deviceNameKey('tplink', 'v1')
+    const capabilities = ['visible', 'preview']
+    const grant = (revision, value) => deviceAccess.save(assistant.owner, 'remote', revision, { [id]: value },
+        [{ id, capabilities, directCamera: true }])
+    assert.equal(service.previewAuthorization(remote), null)
+    assert.equal((await play(remote)).status, 403)
+    grant(0, capabilities)
+    assert.equal(service.authorization(remote), null)
+    assert.equal(service.previewAuthorization(remote), 'v1')
+    for (const actor of [{ ...remote, assistant: other }, { ...remote, assistant: null }]) {
+        assert.equal(service.previewAuthorization(actor), null)
+        assert.equal((await play(actor)).status, 403)
+    }
+    const local = await play(home)
+    const pair = [await play(remote), await play(remote, 2)]
+    assert.equal(children.length, 2)
+    for (const child of children) child.stdout.write(packet)
+    await setImmediate()
+    for (const response of pair) assert.deepEqual(response.output, packet)
+    grant(1, [])
+    for (const child of children) child.stdout.write(packet)
+    await setImmediate()
+    for (const response of pair) {
+        assert.equal(response.ended, true)
+        assert.deepEqual(response.output, packet)
+    }
+    assert.deepEqual(local.output, Buffer.concat([packet, packet]))
+    assert.equal(children[1].killed, true)
+    assert.equal(service.previewAuthorization(remote), null)
+    grant(2, capabilities)
+    service.cancel(remote)
+    assert.equal(service.previewAuthorization(remote), null)
+    remote.sessionStamp = 'refreshed'
+    assert.equal(service.previewAuthorization(remote), 'v1')
+    provider.version = () => 'v2'
+    assert.equal(service.previewAuthorization(remote), null)
+})
+
+test('a remote preview requires HTTPS and the exact same-origin stamped GET and never enables PTZ or capture', async t => {
+    const { service, provider, request, move, play, children } = fixture(t, { accessFor: () => ({ allows: () => true }) })
+    const origin = 'https://home.invalid'
+    const actor = session('remote', { secure: true, remote: true, origin })
+    provider.ptz = t.mock.fn()
+    assert.equal((await play({ ...actor, site: { remote: true, setup: true } })).status, 403)
+    for (const path of ['0/live.mjpeg', '3/live.mjpeg', '1/live.mjpeg?name=test', '1/live.mjpeg?', 'activity', 'ptz']) {
+        assert.equal((await request(actor, path)).status, 403)
+    }
+    for (const headers of [{ 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': undefined }, { 'sec-fetch-site': 'none' },
+        { origin: 'https://other.invalid' }, { 'x-dashboard-session': 'old' }, { 'x-dashboard-session': undefined }]) {
+        assert.equal((await play(actor, 1, { headers })).status, 403)
+    }
+    for (const method of ['POST', 'HEAD', 'PUT']) assert.equal((await play(actor, 1, { method })).status, 403)
+    assert.equal((await move(actor, 'up')).status, 403)
+    await assert.rejects(service.ptz(actor, 'up', { version: 'v1', stamp: 'remote' }), { status: 403 })
+    await assert.rejects(service.capture(actor, new AbortController().signal), { status: 403 })
+    assert.equal(children.length, 0)
+    assert.equal(provider.ptz.mock.callCount(), 0)
+    const stream = await play(actor, 1, { headers: { origin, 'sec-fetch-site': undefined } })
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.equal(stream.status, 200)
+    actor.isBound = () => false
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.equal(stream.ended, true)
+    assert.deepEqual(stream.output, packet)
+})
+
+test('local module grants independently restrict vision and control while an authorized preview continues', async t => {
+    const modules = new Set(['visible', 'preview'])
+    const accessFor = () => ({ allows: (source, version, name) => source === 'tplink' && version === 'v1' && modules.has(name) })
+    const { service, provider, move, request, play, children } = fixture(t, { accessFor })
+    const actor = session()
+    provider.ptz = t.mock.fn(async () => ({ ok: true }))
+    const preview = await play(actor)
+    assert.equal((await move(actor, 'up')).status, 403)
+    assert.equal((await request(actor, 'ptz')).status, 403)
+    await assert.rejects(service.ptz(actor, 'up', { version: 'v1', stamp: actor.sessionStamp }), { status: 403 })
+    await assert.rejects(service.capture(actor, new AbortController().signal), { status: 403 })
+    assert.equal(provider.ptz.mock.callCount(), 0)
+    modules.add('control')
+    assert.equal((await move(actor, 'up')).status, 200)
+    modules.add('vision')
+    const job = service.capture(actor, new AbortController().signal)
+    const rejected = assert.rejects(job, { status: 403 })
+    modules.delete('vision')
+    for (const child of children) child.stdout.write(packet)
+    await rejected
+    assert.equal(children.length, 2)
+    assert.deepEqual(preview.output, packet)
+    assert.equal(children[1].killed, true)
+    modules.delete('visible')
+    children[0].stdout.write(packet)
+    await setImmediate()
+    assert.equal(preview.ended, true)
+    assert.equal(service.authorization(actor, 'control'), null)
+})
+
+test('ungranted remote, expired, malformed, cross-origin and mismatched requests cannot open a lens', async t => {
     const { service, children, play, request } = fixture(t)
     for (const site of [{ remote: true, secure: true }, { secure: false }]) {
         const user = session('blocked', site)

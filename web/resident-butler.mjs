@@ -109,6 +109,8 @@ export function createResidentButler({
     getSkillTools = () => [],
     getSkillPromptSummary = () => '',
     getScheduleTools = () => [],
+    readLanStatus,
+    transferStatus,
     getPersona = () => defaultPersona,
     toolCatalog = [],
     allowedTools,
@@ -124,6 +126,8 @@ export function createResidentButler({
     let appliedToolsVersion = -1
     const autonomousTimestamps = []
     const runtime = {
+        readLanStatus,
+        transferStatus,
         state: { humidityWriteAttempted: false, waterPresetWriteAttempted: false },
         message: '',
         called: new Set(),
@@ -163,27 +167,21 @@ export function createResidentButler({
         }
     }
 
-    function buildTools({ readOnly = false, turnTools } = {}) {
-        const record = (name) => runtime.recordTool(name)
-        const coreTools = createHouseholdTools(runtime)
-        if (!readOnly && turnTools) coreTools.push(...turnTools.tools.map(tool => wrapTool(tool, record)))
-        const filteredCore = readOnly
-            ? coreTools.filter((tool) => readOnlyCoreNames.has(tool.name))
-            : coreTools
-        const memoryTools = createMemoryTools(memoryStore, record, memberMemory, runtime, allowPatrol)
-        const filteredMemory = readOnly
-            ? memoryTools.filter((tool) => tool.name === 'recall_household_memory')
-            : memoryTools
-        const selfTools = getSelfInspectTools(record).map((tool) => wrapTool(tool, record))
-        const filteredSelf = readOnly
-            ? selfTools.filter((tool) => tool.name === 'inspect_butler_runtime')
-            : selfTools
-        const skillTools = getSkillTools(record).map((tool) => wrapTool(tool, record))
-        const scheduleTools = readOnly ? [] : getScheduleTools(record).map((tool) => wrapTool(tool, record))
-        const pluginTools = getPluginTools().map((tool) => wrapTool(tool, record))
-        const proposalTools = readOnly ? [] : getProposalTools().map((tool) => wrapTool(tool, record))
-        return [...filteredCore, ...filteredMemory, ...filteredSelf, ...skillTools, ...scheduleTools, ...pluginTools, ...proposalTools]
-            .filter(tool => !allowedTools || allowedTools.has(tool.name))
+    // Background diagnosis assembles its own read-only tools against bgRuntime.
+    // Keep turn-scoped tools out of the resident set between interactive requests.
+    function buildTools({ turnTools } = {}) {
+        const record = name => runtime.recordTool(name)
+        const wrap = tool => wrapTool(tool, record)
+        return [
+            ...createHouseholdTools(runtime),
+            ...(turnTools?.tools ?? []).map(wrap),
+            ...createMemoryTools(memoryStore, record, memberMemory, runtime, allowPatrol),
+            ...getSelfInspectTools(record).map(wrap),
+            ...getSkillTools(record).map(wrap),
+            ...getScheduleTools(record).map(wrap),
+            ...getPluginTools().map(wrap),
+            ...getProposalTools().map(wrap),
+        ].filter(tool => !allowedTools || allowedTools.has(tool.name))
     }
 
     function listActiveTools() {
@@ -213,7 +211,7 @@ export function createResidentButler({
                     systemPrompt: buildSystemPrompt({ extraGuidelines, persona: null }),
                     model,
                     thinkingLevel: thinking ? 'high' : 'off',
-                    tools: buildTools({ readOnly: false }),
+                    tools: buildTools(),
                     messages: [],
                 },
                 streamFn: createStreamFn(config),
@@ -222,6 +220,10 @@ export function createResidentButler({
                 followUpMode: 'one-at-a-time',
                 sessionId: `household-resident-${randomUUID()}`,
                 beforeToolCall({ assistantMessage, toolCall }) {
+                    const lookup = runtime.state.privateLookup
+                    if (lookup && !lookup.allowed.has(toolCall.name)) {
+                        return { block: true, reason: '本轮包含' + lookup.label + '的私密信息，不能写入记忆或传给其他服务。' }
+                    }
                     const scoped = activeRun?.turnTools
                     if (!scoped) return
                     const isScoped = name => scoped.tools.some(tool => tool.name === name)
@@ -284,7 +286,7 @@ export function createResidentButler({
             agent.state.thinkingLevel = thinking ? 'high' : 'off'
             agent.streamFunction = createStreamFn(config)
             if (appliedToolsVersion !== pluginToolsVersion) {
-                agent.state.tools = buildTools({ readOnly: false })
+                agent.state.tools = buildTools()
                 appliedToolsVersion = pluginToolsVersion
             }
         }
@@ -325,7 +327,7 @@ export function createResidentButler({
     }
 
     function queueMidFlight(message, mode) {
-        if (activeRun.turnTools?.private) throw dataError('正在处理私密观察，请等回答结束后再发送。', 409)
+        if (activeRun.turnTools?.private || runtime.state.privateLookup) throw dataError('正在处理私密观察，请等回答结束后再发送。', 409)
         if (!agent || !agent.state.isStreaming) {
             throw dataError('当前没有进行中的管家任务。', 409)
         }
@@ -350,6 +352,7 @@ export function createResidentButler({
 
     async function send({
         message,
+        modelConfig,
         thinking = false,
         mode,
         onReasoning,
@@ -368,7 +371,7 @@ export function createResidentButler({
         }
         let config
         try {
-            config = resolveAgentConfig()
+            config = modelConfig === undefined ? resolveAgentConfig() : modelConfig
         } catch {
             throw dataError('Agent 模型地址无效，请检查本机服务配置。', 503)
         }
@@ -410,7 +413,7 @@ export function createResidentButler({
                 reasoningInCurrentMessage = false
             } else if (
                 thinking &&
-                !turnTools?.private && typeof onReasoning === 'function' &&
+                !turnTools?.private && !runtime.state.privateLookup && typeof onReasoning === 'function' &&
                 event.type === 'message_update' &&
                 event.assistantMessageEvent?.type === 'thinking_delta' &&
                 event.assistantMessageEvent.delta
@@ -462,6 +465,10 @@ export function createResidentButler({
                 turnTools.finish(answer)
                 return { ...response, answer, cameraLabel: turnTools.label }
             }
+            if (runtime.state.privateLookup) {
+                runtime.state.privateLookup.verify()
+                return { ...response, answer, memoryWarning: '本轮含' + runtime.state.privateLookup.label + '信息，不写入聊天记录和长期记忆。' }
+            }
             const messages = activeRun.messages
             if (memberMemory && memberMemory.contextState().revision !== runtime.sourceRevision) {
                 // A late response must not restore a personal or shared fact
@@ -501,7 +508,7 @@ export function createResidentButler({
             clearTimeout(timer)
             unsubscribe()
             if (turnTools) resident.state.tools = baseTools
-            if (turnTools?.private) resident.state.messages = resident.state.messages.slice(0, startIndex)
+            if (turnTools?.private || runtime.state.privateLookup) resident.state.messages = resident.state.messages.slice(0, startIndex)
             activeRun = null
         }
     }
@@ -609,7 +616,7 @@ export function createResidentButler({
         notifyToolsChanged() {
             pluginToolsVersion += 1
             if (agent && !activeRun) {
-                agent.state.tools = buildTools({ readOnly: false })
+                agent.state.tools = buildTools()
             }
         },
         resetConversation() {

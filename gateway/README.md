@@ -1,10 +1,10 @@
 # 家庭管家远程网关
 
-**单独购买一台阿里云轻量应用服务器，专用 HTTPS 入口为 `https://home.example.com`。** 示例中的域名需要替换。现有 VPN 主机不参与转发，保持原有主机、解析、证书和端口不变。首次试用仅限本人，设备只读，语音和视频关闭。家中连接器不会随 `start-windows.ps1` 自动启动。
+**单独购买一台阿里云轻量应用服务器，专用 HTTPS 入口为 `https://home.example.com:8443`。** 示例中的域名需要替换。现有 VPN 主机不参与转发，保持原有主机、解析、证书和端口不变。首次试用建议仅限本人，设备只读。请在开通前核对远程媒体清单和账号中心的设备授权。家中连接器不会随 `start-windows.ps1` 自动启动。
 
 ```text
-手机浏览器 https://home.example.com       HTTPS / WSS
-  → 轻量服务器 TCP 443            NGINX stream 透传 TLS
+手机浏览器 https://home.example.com:8443  HTTPS / WSS
+  → 轻量服务器 TCP 8443           NGINX stream 透传 TLS
   → 轻量服务器 127.0.0.1:18443    SSH 反向监听
   → 家中 Windows 127.0.0.1:19443  Caddy 终止 TLS
   → 家中 Windows 127.0.0.1:18765  Node 远程入口，校验来源和成员权限
@@ -37,14 +37,16 @@
 
 等[实例状态](https://help.aliyun.com/zh/simple-application-server/user-guide/create-a-server)从「准备中」切换到「运行中」，核对实例 ID 和公网 IPv4。首次管理可在轻量控制台使用「远程连接」→ [Workbench 一键连接](https://help.aliyun.com/zh/simple-application-server/user-guide/connect-to-linux-server-remotely) →「立即登录」。先核对系统与 SSH 主机公钥。隧道公钥只用于下文的受限账户，不通过实例的「绑定密钥」授予管理员权限。备案完成前保留本机测试，不发布内地 Web 入口。
 
-1. 通过轻量控制台核对实例地域、公网 IPv4 和 SSH 主机身份。Linux 的[轻量防火墙](https://help.aliyun.com/zh/simple-application-server/user-guide/manage-the-firewall-of-a-server)默认开放 TCP 22、80 和 443。先确认备用管理通道可用，再将 22 的来源限制为家庭公网出口和可信管理地址，避免留下允许任意来源的重复规则。家庭出口变化时更新白名单。网关用 DNS 验证证书，关闭 80。443 在部署完成前关闭，测试时仅对测试来源放行。主机内防火墙按同样范围核对，不开放 18443、19443、18765、8123、8124、8765、8766 或 TURN 端口。
+1. 通过轻量控制台核对实例地域、公网 IPv4 和 SSH 主机身份。Linux 的[轻量防火墙](https://help.aliyun.com/zh/simple-application-server/user-guide/manage-the-firewall-of-a-server)默认开放 TCP 22、80 和 443。先确认备用管理通道可用，再将 22 的来源限制为家庭公网出口和可信管理地址，避免留下允许任意来源的重复规则。家庭出口变化时更新白名单。网关用 DNS 验证证书，无需用 80 或 443 转发看板。部署前保持 8443 关闭。试点时只对测试来源放行 TCP 8443，正式开放范围按实际授权设置。主机内防火墙按同样范围核对，不开放 18443、19443、18765、8123、8124、8765、8766 或 TURN 端口。
 2. 在[阿里云解析](https://help.aliyun.com/zh/dns/pubz-add-parsing-record/)确认能新增独立的 `home` 子域名。核对现有记录、通配符和委派。部署准备好后仅为 `home` 新增指向新轻量服务器公网 IPv4 的 A 记录，保留其他记录。暂不添加 AAAA。
 3. 使用专用 Windows 账户运行看板和网关。将 Git 忽略的 `runtime/gateway/` 目录 ACL 限制到运行账户与必要管理员。不要把凭据传到云端、聊天或日志中。
 
 ## 3. 家中配置
 
 - 按[主说明](../README.md)在受限目录中准备 `runtime/gateway/remote.env`。只把远程来源、共享密钥、设备与媒体清单和可选的 DPAPI 文件路径放入此文件。备案期间保持 `runtime/dashboard.env` 不变。看板与网关只有在设置 `HOUSEHOLD_REMOTE_CONFIG=gateway` 后才读取该文件。原有直接配置方式仍可用，切换前须移除原有同类变量，保留已绑定的 DPAPI 文件位置。
-- 公网来源用 `https://home.example.com` 的形式，小写、无尾斜杠、无路径，标准 443 不写端口。证书、SNI 和 WebAuthn RP ID 用裸域名，Host、Origin、WSS 和配对链接保留公网端口。密钥只在家中由看板与 Caddy 共享。
+- 在混合模式下配对摄像头后，进入 Windows「管家配置 → 账号中心」，选中账号，打开「设备授权 → 公网登录」。为酷豆丁或 TP-LINK 双摄勾选「预览」并保存。两台设备默认都不开放公网预览，授权相互独立。已经能看双摄的账号也需单独授权才能看酷豆丁。
+- 获授权的成员通过公网登录后可在「全屋设备」查看静音直播。直连摄像头仅转发酷豆丁一路和双摄两路的流畅预览 GET 请求，必须带看板会话头且不能有查询参数。看板会核对登录、设备配对和账号权限。公网不提供这些设备的原画、云台、管家看图或小朋友提醒。
+- 公网来源用 `https://home.example.com:8443` 的形式，小写、无尾斜杠、无路径，保留端口。证书、SNI 和 WebAuthn RP ID 用裸域名，Host、Origin、WSS 和配对链接保留公网端口。密钥只在家中由看板与 Caddy 共享。
 - 将 [gateway.env.example](gateway.env.example) 的配置填写到 `runtime/gateway/gateway.env`。`HOUSEHOLD_RELAY_IPV4` 只填新轻量服务器的公网 IPv4。清理旧文件和环境中的 `HOUSEHOLD_VPS_IPV4` 和 `HOUSEHOLD_ECS_IPV4`。旧版独立 ECS 部署可以单独沿用原变量，新旧地址同时设置会拒绝启动。配置可信 Caddy 可执行文件绝对路径。正式网关的环境变量优先于文件。不要把云端 DNS 凭据放入看板环境。
 - 若 Windows 的默认路由经过虚拟网卡，确认家庭物理网卡对应的路由后，可在网关文件设置 `HOUSEHOLD_SSH_BIND_IPV4` 为该网卡的局域网 IPv4。它仅绑定 SSH 客户端的出站源地址，不改系统路由和远端回环监听。留空时使用系统选路。网卡地址变化时需更新该值并重启连接器。
 - `HOUSEHOLD_TLS_MODE=alidns` 需要包含 [dns.providers.alidns 模块](https://github.com/caddy-dns/alidns)的 Caddy。可在 [Caddy 官方下载页](https://caddyserver.com/download)选 Windows amd64 和 `github.com/caddy-dns/alidns`，将程序放在 `runtime/gateway/caddy.exe`，用 `caddy.exe list-modules` 核对 `dns.providers.alidns`。使用仅满足目标 DNS 验证需要的 RAM 身份配置 [DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)，核实授权范围和证书续签。若现有 DNS 权限过大，先评估单独委派验证记录或使用下方 PEM 方式，避免授予修改整个 VPN 域名的权限。此模式由 Caddy 管理证书，管理端口及 HTTP 跳转关闭。
@@ -55,7 +57,7 @@
 
 - 新建专用非管理员账户 `hub-tunnel`。在其 `.ssh/authorized_keys` 安装 [受限公钥](relay/authorized_keys.example)，将占位符替换成专用公钥的 Base64 部分，保留选项。核对文件权限和所有者。不与管理账户共用密钥。
 - 检查已有 SSH 配置的 Match 顺序，将 [用户限制](relay/sshd_config.homehub) 放在合适的末尾。保持现有管理连接和云控制台可用，先执行 `sshd -t` 并用 `sshd -T -C` 核对该账户的生效配置，再重载并验证管理连接。仅授权指定回环反向监听，关闭交互、命令和本地转发。参见 [OpenSSH 转发约束](https://man.openbsd.org/sshd_config#PermitListen)。
-- 在轻量服务器核对 [NGINX stream](https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html) 与 [Debian 12 动态模块](https://packages.debian.org/bookworm/amd64/libnginx-mod-stream/filelist) 版本匹配，避免系统默认的 nginx.service 额外监听 80。用 [preflight.sh](relay/preflight.sh) 只读检查监听和模块。首次启动前 443 和 18443 都应无监听，脚本不检查轻量防火墙。
+- 在轻量服务器核对 [NGINX stream](https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html) 与 [Debian 12 动态模块](https://packages.debian.org/bookworm/amd64/libnginx-mod-stream/filelist) 版本匹配，避免系统默认的 nginx.service 额外监听 80。用 [preflight.sh](relay/preflight.sh) 只读检查监听和模块。首次部署前 443、8443 和 18443 均应无监听，脚本不检查轻量防火墙。若正式 SSH 隧道已建立，则单独核对 18443 仅监听回环。
 - 将 [NGINX 完整配置](relay/homehub.stream.conf) 放到 `/etc/homehub/homehub.stream.conf`，将 [systemd 服务](relay/homehub-stream.service) 放到 `/etc/systemd/system/homehub-stream.service`。文件由 root 管理，动态服务账户只读。该配置独立运行，不要包含进现有 nginx.conf。
 - 用 `systemd-analyze verify /etc/systemd/system/homehub-stream.service` 核对服务单元。此时保持默认 NGINX 和 `homehub-stream.service` 停止，暂不开机自启。第 5 节的回环验证只需要 SSH 和家中测试程序，无需启动云端转发，也无需配置正式域名和 DNS 凭据。
 
@@ -100,16 +102,26 @@ node gateway/gateway.mjs probe
 
 `check` 验证本地文件、密钥格式、固定的 SSH 目标和 Caddy 配置。`run` 在本机启动 Caddy，使用目标域名检查真实证书链，确认匿名 `/api/session` 返回 `remote: true` 和 `authenticated: false` 后才建立隧道。健康检查失败会关闭隧道。SSH 退出后逐步延长重连间隔，Caddy 退出时监督进程停止。`probe` 只检查家中回环的 TLS 和远程站点，仍需从外网核实公网链路。
 
-确认正式隧道只监听云端 `127.0.0.1:18443`。在云端用 `curl -q -fsS --noproxy '*' --max-time 12 --connect-to home.example.com:443:127.0.0.1:18443 https://home.example.com/api/session` 验证受信证书与匿名响应，命令中的两处域名都要替换。此时不再使用测试证书或回执。
+已有网关升级酷豆丁或双摄预览时，需同时更新家中看板和 [Caddyfile](Caddyfile)，已开通双摄预览的网关也需更新。重启看板，在原网关终端按 Ctrl+C 停止连接器，再按上文执行 `check`、`run` 和 `probe`。无需改动云端 NGINX、SSH 或防火墙。以后在账号中心调整设备授权无需重启网关。
 
-上述检查通过且云端防火墙已将 TCP 443 限制到试点来源后，再加载服务单元并启动 `homehub-stream.service`。启动前会自动执行 `nginx -t`。服务使用[动态用户和低端口绑定能力](https://manpages.debian.org/bookworm/systemd/systemd.exec.5.en.html)，只新增公网 TCP 443，限制每来源 32 个、总计 48 个 TCP 连接，空闲超时 5 分钟。完成试点后再考虑开机自启。
+启用 [Android 1.3.0 可信手机](../docs/releases/V1.3.0升级与验收.md)时同样更新家中看板和 Caddyfile，按上述步骤重启。网关提供 `/phone.js`，手机登录只新增同源 POST `/api/phone/options` 和 `/api/phone/verify`。可信手机列表和撤销操作保留在 Windows 本机账号中心。沿用原来的公网域名和端口，无需修改云端转发。
+
+确认正式隧道只监听云端 `127.0.0.1:18443`。在云端用 `curl -q -fsS --noproxy '*' --max-time 12 --connect-to home.example.com:8443:127.0.0.1:18443 https://home.example.com:8443/api/session` 验证受信证书与匿名响应，命令中的两处域名都要替换。此时不再使用测试证书或回执。
+
+在云端备份原有的管家配置和服务单元，确认只替换本项目的两个文件。按第 4 节校验后执行 `systemctl daemon-reload`，再启动 `homehub-stream.service`。启动前会自动执行 `nginx -t`。服务使用动态用户，清空能力集合，仅监听 TCP 8443，限制每来源 32 个、总计 48 个 TCP 连接，空闲超时 5 分钟。先在服务器本机将上面的回环目标改成 `127.0.0.1:8443` 验证转发，再按已批准范围放行 TCP 8443。正式部署可用 `systemctl enable homehub-stream.service` 设置自启，家庭端连接器需另行启动。
+
+外网验收使用完整网址 `https://home.example.com:8443/api/session`，不覆盖 Host。预期未登录时返回 HTTP 200、`remote=true`、`authenticated=false`。若返回 421，请核对看板、网关和客户端的来源都包含 `:8443`，保留 Host 和 Origin 校验。旧地址与新地址的配对库不可混用。Android 原生通行密钥另见[签名与域名关联](../android/README.md)。
 
 | 检查 | 通过条件 |
 | --- | --- |
 | 未登录 | 手机关闭 Wi-Fi、VPN 和 Tailscale，打开 HTTPS 域名看到通行密钥登录。HA 授权页、本地证书、插件和管理接口不可达 |
+| [可信手机](../README.md#可信手机) | Android 首次验证并确认后，短会话过期应能恢复原账号。Windows 撤销公网记录后预览停止，需重新验证。普通手机网页不显示 App 授权提示 |
+| [公网可信电脑](../README.md#公网可信电脑) | 在个人电脑勾选信任并完成账号登录。普通会话过期后应能恢复原账号。Windows 账号中心撤销该电脑后无法恢复。复用现有登录路径，网关需保留响应中的多条 Set-Cookie，禁止记录 Cookie 值 |
 | 绑定与角色 | 家中完成同一成员的独立授权，手机注册并核对校验码。只读试点能看本人设备和对话，不能写入。手机退出不影响本地登录 |
 | 受限写入 | 仅对已授权的测试实体执行一次操作并回读。敏感操作需要本人会话确认。撤销后原会话和审批失效 |
 | 音视频 | 分别开启语音、单台固定摄像头、机器人直播。检查语音打断、首帧、分片、切换网络和退出停流。用实际流量判断是否需要试点直连 |
+| TP-LINK 双摄 | 确认未登录和未授权账号看不到视频。获授权账号登录后在「全屋设备」核对两个镜头均有画面，无云台和提醒控制。退出或撤销授权后确认两路停流 |
+| 酷豆丁 | 使用仅有双摄预览权限的账号确认看不到酷豆丁。再给该账号单独授权，刷新后在「全屋设备」核对酷豆丁静音画面，无原画、云台或管家看图入口。撤销酷豆丁授权后确认其停流，双摄仍可预览 |
 | 回退 | 在网关终端按 Ctrl+C，确认 Caddy 及隧道子进程已退出，服务器回环监听消失，公网不可用，原本机及家庭 Wi-Fi 入口仍能使用 |
 
 临时停用可直接关网关。在轻量服务器上可单独停止 `homehub-stream.service` 并收回新增入站规则，核对原 VPN 正常，按需撤销新增的 `home` 记录。遇到安全事件先限制管家入站并停用隧道公钥，使用家庭看板解绑并核对 HA 授权。永久停用时保留加密撤销记录直至清理完成。只有公网和回退都通过实测后，才考虑停用原 Tailscale 入口。
@@ -122,7 +134,7 @@ node gateway/gateway.mjs probe
 
 ```powershell
 $env:HOUSEHOLD_TEST_CADDY = (Resolve-Path -LiteralPath 'runtime/gateway/caddy.exe').Path
-$env:HOUSEHOLD_TEST_REMOTE_ORIGIN = 'https://home.example.test'
+$env:HOUSEHOLD_TEST_REMOTE_ORIGIN = 'https://home.example.test:8443'
 node --test gateway/proxy.test.mjs web/remote-access.test.mjs
 ```
 

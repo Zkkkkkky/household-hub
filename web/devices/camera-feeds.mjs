@@ -35,7 +35,7 @@ export function createCameraFeeds(provider, allowed, timeout, unavailable) {
                 const header = '--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + pixels.length + '\r\n\r\n'
                 for (const viewer of feed.viewers) {
                     const { session } = viewer
-                    if (viewer.stamp !== session.sessionStamp || !allowed(session)) {
+                    if (viewer.stamp !== session.sessionStamp || !allowed(session, feed.version, viewer.capability)) {
                         viewer.finish()
                         continue
                     }
@@ -49,7 +49,7 @@ export function createCameraFeeds(provider, allowed, timeout, unavailable) {
         }
     }
 
-    function subscribe(session, channel, version, receive, end) {
+    function subscribe(session, channel, version, receive, end, capability = 'vision') {
         let feed = feeds.get(channel)
         if (feed && feed.version !== version) {
             stop(feed)
@@ -60,7 +60,7 @@ export function createCameraFeeds(provider, allowed, timeout, unavailable) {
             feed = { channel, version, viewers: new Set() }
             feeds.set(channel, feed)
         }
-        const viewer = { session, stamp: session.sessionStamp, receive, finish() {
+        const viewer = { session, stamp: session.sessionStamp, capability, receive, finish() {
             if (!feed.viewers.delete(viewer)) return
             clearTimeout(viewer.timer)
             end(viewer.finish)
@@ -92,7 +92,7 @@ export function createCameraFeeds(provider, allowed, timeout, unavailable) {
             if (response.destroyed) return
             if (response.headersSent) response.end()
             else send(response, 503, { error: unavailable })
-        })
+        }, 'preview')
         if (!response.writableEnded && !response.destroyed) response.once('close', finish)
     }
 

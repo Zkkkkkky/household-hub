@@ -12,7 +12,7 @@ class Button extends EventTarget {
     click() { this.dispatchEvent(new Event('click')) }
 }
 
-function fixture(t, { configured = true, start = async () => true, picker, voiceMemory = false, jsonRequest, legacy = false, dialog = false } = {}) {
+function fixture(t, { configured = true, start = async () => true, picker, voiceMemory = false, jsonRequest, dialog = false } = {}) {
     const sockets = []
     const devices = []
     const timings = []
@@ -46,7 +46,7 @@ function fixture(t, { configured = true, start = async () => true, picker, voice
     const onExpired = t.mock.fn()
     const onChange = t.mock.fn(() => omni.render(options))
     const omni = createOmni({
-        byId, beforeStart, onTranscript, onControlResult, onExpired, onChange, picker, jsonRequest, legacy,
+        byId, beforeStart, onTranscript, onControlResult, onExpired, onChange, picker, jsonRequest,
         ...(dialog && { onEnableMemory(enabled) {
             options.voiceMemory = enabled
             omni.render(options)
@@ -80,14 +80,11 @@ test('unconfigured and insecure calls never request microphone access', t => {
     assert.equal(ui.beforeStart.mock.callCount(), 0)
 })
 
-test('legacy household calls recheck the same account, never downgrade a remote or personal grant', async t => {
-    const session = { authenticated: true, sessionStamp: 'demo-session' }
-    const jsonRequest = t.mock.fn(async path => path === '/api/session' ? session : { ok: false })
-    const ui = fixture(t, { jsonRequest, legacy: true, voiceMemory: true })
+test('household, personal and remote calls all require a matching one-use voice grant', async t => {
+    const jsonRequest = t.mock.fn(async () => ({ ok: true, authenticated: true, sessionStamp: 'demo-session' }))
+    const ui = fixture(t, { jsonRequest, voiceMemory: true })
     ui.toggle.click()
     await setImmediate()
-    assert.equal(ui.sockets[0].protocol, undefined)
-    ui.omni.stop()
     ui.personal.checked = true
     ui.toggle.click()
     await setImmediate()
@@ -95,14 +92,9 @@ test('legacy household calls recheck the same account, never downgrade a remote 
     ui.omni.render(ui.options)
     ui.toggle.click()
     await setImmediate()
-    ui.options.remote = false
-    ui.omni.render(ui.options)
-    session.sessionStamp = 'other'
-    ui.toggle.click()
-    await setImmediate()
-    assert.equal(ui.sockets.length, 1)
+    assert.equal(ui.sockets.length, 0)
     assert.deepEqual(jsonRequest.mock.calls.map(item => item.arguments[0]), [
-        '/api/session', '/api/voice/memory-access', '/api/voice/access', '/api/session',
+        '/api/voice/access', '/api/voice/memory-access', '/api/voice/access',
     ])
 })
 

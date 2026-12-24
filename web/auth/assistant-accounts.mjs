@@ -29,8 +29,8 @@ export async function passwordVerifier(value) {
   return { salt, verifier: await derive(password(value), salt, 64, cost) }
 }
 
-// A household login authorizes devices. An assistant login is a separate
-// credential scoped to that HA identity, never a device authorization.
+// An assistant login is scoped to its HA member. Device-specific permissions
+// are resolved by account owner and cannot expand the parent's HA grant.
 export function createAssistantAccounts(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS assistant_accounts (
     parent TEXT NOT NULL, owner TEXT PRIMARY KEY, name TEXT NOT NULL,

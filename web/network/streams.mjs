@@ -3,7 +3,7 @@ import { isCurrent } from '../auth/sessions.mjs'
 const deviceEvents = new Set(['devices_changed', 'devices_reset', 'source_status'])
 
 // Separate per-login streams from broadcasts for the private dashboard.
-export function createEventStreams() {
+export function createEventStreams({ allowBroadcast = () => true } = {}) {
   const clients = new Map()
   const blocked = new Map()
 
@@ -37,7 +37,7 @@ export function createEventStreams() {
     if (deviceEvents.has(eventName) && !recipient) return
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`
     for (const [response, session] of clients) {
-      if (recipient ? recipient !== session : session.site.remote) continue
+      if (recipient ? recipient !== session : session.site.remote || !allowBroadcast(session)) continue
       write(response, session, frame, deviceEvents.has(eventName))
     }
   }

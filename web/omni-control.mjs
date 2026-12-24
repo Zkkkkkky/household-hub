@@ -1,6 +1,6 @@
 import { classifyControlTargets, createHouseholdTools, presetFailureMessage, sanitizeControlParams } from './agent.mjs'
 
-export const controlTools = new Set(['control_home_device', 'set_home_target_humidity', 'set_water_dispenser_preset'])
+export const controlTools = new Set(['control_home_device', 'set_home_target_humidity', 'set_water_dispenser_preset', 'wake_ps5'])
 
 // The speech transcript comes from a separate recognizer. Use it to corroborate
 // the model's request, never to construct an arbitrary HA service call.
@@ -51,7 +51,7 @@ function spokenNumber(word) {
     return String(result + digit)
 }
 
-function commandText(transcript) {
+export function commandText(transcript) {
     const text = normalize(transcript)
         .replace(/^(?:你好[,。]?|管家[,。]?|小管家[,。]?)*/u, '')
         .replace(/^(?:能不能|可不可以|能否|可以)(?=帮我|把|将)/u, '')

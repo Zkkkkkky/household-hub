@@ -4,6 +4,18 @@ import { isoCBOR } from '@simplewebauthn/server/helpers'
 const sha = value => createHash('sha256').update(value).digest()
 const encode = value => Buffer.from(value).toString('base64url')
 
+// Match Android Keystore's SPKI public key and SHA256withECDSA DER signature.
+export function phoneKey() {
+  const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  const publicKey = encode(pair.publicKey.export({ type: 'spki', format: 'der' }))
+  const answer = challenge => ({ challenge, signature: encode(sign('sha256', Buffer.from(challenge), pair.privateKey)) })
+  return { publicKey, answer }
+}
+
+export const phoneHeaders = {
+  'user-agent': 'Mobile HouseholdAndroid/1 HouseholdPhone/1', 'sec-fetch-site': 'same-origin',
+}
+
 // Produce a real ES256 discoverable credential and signed assertions. No mocks
 // of the WebAuthn server, authenticator data parser, counters or verifier.
 export function authenticator(origin = 'https://hub.example.com') {

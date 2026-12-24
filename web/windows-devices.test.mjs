@@ -10,6 +10,7 @@ import { deviceNameKey } from './devices/names.mjs'
 import { saveKudoudingBinding } from './devices/kudouding-binding.mjs'
 import { createKudoudingProvider } from './devices/providers/kudouding.mjs'
 import { createDeviceState } from './devices/state.mjs'
+import { lanDirectory, readLanSettings } from './lan-settings.mjs'
 import { panelDevices, panelInventory } from './windows-devices.mjs'
 
 function fixture(t) {
@@ -44,6 +45,85 @@ function fixture(t) {
 
 const ref = ({ id, version }) => ({ id, version })
 const list = { op: 'list' }
+const remoteEnv = {
+    HOUSEHOLD_REMOTE_ORIGIN: 'https://hub.example.com:8443', HOUSEHOLD_REMOTE_SECRET: 'ac'.repeat(32),
+    HOUSEHOLD_REMOTE_CONTROLS: 'light.left', HOUSEHOLD_REMOTE_MEDIA: 'camera.backup',
+}
+
+test('account directory respects the current entrance, source switches, aliases and paired camera identity', async t => {
+    const { runtime, panel } = fixture(t)
+    const dual = join(runtime, 'tplink-camera.dpapi')
+    const single = join(runtime, 'kudouding.dpapi')
+    writeFileSync(dual, 'private-pairing')
+    writeFileSync(single, 'private-kudouding')
+    writeFileSync(join(runtime, 'haimababi.dpapi'), 'private-nursery')
+    const env = { ...remoteEnv, HOUSEHOLD_LAN_UU_SSID: 'private-wifi' }
+    const read = options => panelInventory(runtime, { hybrid: true, env, ...options })
+    const byId = (inventory, id) => inventory.devices.find(device => device.id === id)
+    const target = panel(list, await read()).devices.find(device => device.originalName === 'TP-LINK 双摄')
+    panel({ op: 'rename', ...ref(target), name: '书房双摄' }, await read())
+    const home = await read({ scope: 'home' })
+    const remote = await read({ scope: 'remote' })
+    assert.equal(remote.warning, '')
+    assert.deepEqual(byId(home, target.id).capabilities, ['visible', 'control', 'preview', 'vision'])
+    assert.deepEqual(byId(remote, target.id).capabilities, ['visible', 'preview'])
+    assert.equal(byId(remote, target.id).directCamera, true)
+    assert.deepEqual(byId(remote, target.id).defaults, [])
+    assert.equal(byId(panel(list, remote), target.id).name, '书房双摄')
+    const nursery = home.devices.find(device => device.originalName === '酷豆丁摄像头')
+    assert.deepEqual(nursery.capabilities, ['visible', 'control', 'preview', 'vision'])
+    assert.deepEqual(byId(remote, nursery.id).capabilities, ['visible', 'preview'])
+    assert.equal(byId(remote, nursery.id).directCamera, true)
+    assert.deepEqual(byId(remote, nursery.id).defaults, [])
+    assert.equal(byId(await read({ scope: 'remote', hybrid: false }), nursery.id), undefined)
+    assert.deepEqual(byId(remote, deviceNameKey('ha', 'lamp-1')).capabilities, ['visible', 'control'])
+    assert.deepEqual(byId(remote, deviceNameKey('ha', 'lamp-2')).capabilities, ['visible'])
+    assert.deepEqual(byId(home, deviceNameKey('ha', 'lamp-2')).capabilities, ['visible', 'control'])
+    const other = home.devices.find(device => device.originalName.startsWith('海马爸比'))
+    assert.deepEqual(other.capabilities, ['visible', 'preview', 'vision'])
+    assert.deepEqual(byId(remote, other.id).capabilities, [])
+    assert.deepEqual(byId(remote, deviceNameKey('lan', 'uu:private-wifi')).capabilities, [])
+    const limited = await read({ scope: 'home', env: { ...env, HOUSEHOLD_AGENT_CAMERA: 'off', HOUSEHOLD_TPLINK_PTZ: '0' } })
+    assert.deepEqual(byId(limited, target.id).capabilities, ['visible', 'preview'])
+    for (const broken of [{}, { ...env, HOUSEHOLD_REMOTE_SECRET: '' }, { ...env, HOUSEHOLD_REMOTE_MEDIA: '*' }]) {
+        const unavailable = await read({ scope: 'remote', env: broken })
+        assert.match(unavailable.warning, /公网/)
+        assert.ok(unavailable.devices.every(device => !device.capabilities.length))
+    }
+    const output = JSON.stringify([home, remote])
+    assert.doesNotMatch(output, /private-wifi|private-pairing|private-kudouding|private-nursery|light\.left|acacacac|example\.com/)
+    writeFileSync(single, 'replacement')
+    const changed = await read({ scope: 'remote' })
+    assert.equal(byId(changed, nursery.id), undefined)
+    assert.deepEqual(changed.devices.find(d => d.originalName === nursery.originalName).defaults, [])
+    assert.deepEqual(byId(changed, target.id), byId(remote, target.id))
+    writeFileSync(dual, 'different-pairing')
+    assert.equal(byId(await read({ scope: 'remote' }), target.id), undefined)
+})
+
+test('LAN names follow the configured source, never expose network identifiers and survive a failed HA inventory', async t => {
+    const { runtime, catalog, panel, save } = fixture(t)
+    const path = join(runtime, 'dashboard.env')
+    const env = { HOUSEHOLD_LAN_PS5: '1', HOUSEHOLD_LAN_UU_SSID: 'private-network-name',
+        HOUSEHOLD_LAN_GATEWAYS: '192.168.50.1,192.168.50.2' }
+    writeFileSync(path, Object.entries(env).map(([k, v]) => k + '=' + v).join('\n'))
+    save('device', {})
+    const inventory = await panelInventory(runtime)
+    const { devices, warning } = panel(list, inventory)
+    assert.match(warning, /Home Assistant/)
+    assert.equal(devices.length, 4)
+    assert.ok(devices.every(d => d.source === '局域网检测' && d.room === '游戏与网络'))
+    const target = lanDirectory(readLanSettings(env)).find(d => d.kind === 'gateway' && d.index === 1)
+    const child = devices.find(d => d.id === deviceNameKey('lan', target.identity))
+    const request = { op: 'rename', ...ref(child), name: '书房网关' }
+    const renamed = panel(request, inventory)
+    assert.equal(catalog.names.lookup('lan', target.identity), '书房网关')
+    assert.doesNotMatch(JSON.stringify(renamed), /192\.168\.|private-network-name|identity/)
+    const replaced = await panelInventory(runtime, { env: { ...env, HOUSEHOLD_LAN_GATEWAYS: '192.168.50.1,192.168.50.3' } })
+    assert.ok(!panel(list, replaced).devices.some(d => d.custom))
+    assert.throws(() => panel(request, replaced), { status: 409 })
+    assert.match((await panelInventory(runtime, { env: { HOUSEHOLD_LAN_GATEWAYS: '8.8.8.8' } })).warning, /局域网/)
+})
 
 test('panel names survive catalog sync and refresh only devices in the current member view', async t => {
     const { runtime, catalog, panel, raw, storage } = fixture(t)
@@ -175,6 +255,15 @@ test('Kudouding uses a direct name only for the paired HA device and keeps ident
     assert.equal(catalog.names.lookup('kudouding', version), '书房')
     assert.equal(catalog.names.lookup('ha', 'backup'), undefined)
     assert.equal(catalog.names.lookup('ha', 'other'), undefined)
+    const byScope = async scope => (await panelInventory(runtime, { hybrid: true, env: remoteEnv, scope })).devices
+    const remote = await byScope('remote')
+    assert.deepEqual(remote.find(item => item.id === backup).capabilities, ['visible', 'preview', 'vision'])
+    assert.deepEqual(remote.find(item => item.id === direct).capabilities, ['visible', 'preview'])
+    assert.deepEqual(remote.find(item => item.id === direct).defaults, [])
+    assert.deepEqual(remote.find(item => item.id === other).capabilities, [])
+    assert.ok(!(await byScope('home')).some(item => item.id === backup))
+    save('entity', { entities: [...entities, { device_id: 'backup', entity_id: 'sensor.battery', platform: 'onvif' }] })
+    assert.deepEqual((await byScope('home')).find(item => item.id === backup).capabilities, ['visible'])
     assert.deepEqual((await panelInventory(runtime, { hybrid: false })).devices.map(item => item.id), [backup, other])
     writeFileSync(storage, 'different-pairing')
     const next = await panelInventory(runtime, { hybrid: true })

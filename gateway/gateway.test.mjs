@@ -29,7 +29,7 @@ test('configuration fails closed on partial secrets, ambiguous origins or comman
     assert.throws(() => config(dashboard, { ...gateway, HOUSEHOLD_RELAY_IPV4: '-o ConnectTimeout=1' }))
 })
 
-test('a dedicated relay uses HTTPS 443 by default and cannot silently fall back to the old VPN gateway', () => {
+test('legacy HTTPS origins without a port still work and never fall back to the old VPN gateway', () => {
     assert.equal(settings.authority, 'hub.example.com')
     assert.equal(settings.host, settings.authority)
     assert.throws(() => config(dashboard, { ...gateway, HOUSEHOLD_VPS_IPV4: '192.0.2.2' }), /HOUSEHOLD_VPS_IPV4/)
@@ -111,9 +111,10 @@ test('OpenSSH parses the isolated client arguments without dialing the relay', t
     assert.doesNotMatch(child.stdout, /^localforward /m)
 })
 
-test('Relay handles only TCP 443 and loopback forwarding, with no SSH session', () => {
+test('Relay handles only TCP 8443 and loopback forwarding, with no SSH session', () => {
     const stream = source('relay/homehub.stream.conf')
-    assert.match(stream, /listen 443;/)
+    assert.match(stream, /listen 8443;/)
+    assert.match(source('gateway.env.example'), /HOUSEHOLD_REMOTE_ORIGIN=https:\/\/home\.example\.com:8443\b/)
     assert.match(stream, /proxy_pass 127\.0\.0\.1:18443;/)
     assert.doesNotMatch(stream, /ssl_|proxy_protocol|8123|8765|18765/)
     const sshd = source('relay/sshd_config.homehub')
@@ -124,7 +125,7 @@ test('Relay handles only TCP 443 and loopback forwarding, with no SSH session', 
     assert.match(source('relay/authorized_keys.example'), /^restrict,port-forwarding,permitlisten="127\.0\.0\.1:18443" ssh-ed25519 /)
 })
 
-test('Relay preflight reports only status and flags either conflicting port or an unavailable listener check', t => {
+test('Relay preflight reports only status and flags the old listener, conflicting ports or unavailable checks', t => {
     const script = readFileSync(new URL('./relay/preflight.sh', import.meta.url), 'utf8')
         .replaceAll('/usr/sbin/nginx', '/bin/sh')
         .replaceAll('/usr/lib/nginx/modules/ngx_stream_module.so', '/bin/sh')
@@ -132,10 +133,10 @@ test('Relay preflight reports only status and flags either conflicting port or a
     const mock = `ss() {
         case "$3" in
             "sport = :22"|"sport = :$busy") echo private-listener-data ;;
-            "sport = :443"|"sport = :18443") [ "$busy" != unknown ] ;;
+            "sport = :443"|"sport = :8443"|"sport = :18443") [ "$busy" != unknown ] ;;
         esac
     }\n`
-    for (const busy of ['none', '443', '18443', 'unknown']) {
+    for (const busy of ['none', '443', '8443', '18443', 'unknown']) {
         const check = spawnSync('sh', ['-s'], {
             input: 'busy=' + busy + '\n' + mock + script, encoding: 'utf8', timeout: 3000, windowsHide: true,
         })
@@ -143,7 +144,7 @@ test('Relay preflight reports only status and flags either conflicting port or a
         assert.equal(check.status, busy === 'none' ? 0 : 1, check.stderr + check.stdout)
         assert.match(check.stdout, /^TCP 22 listening$/m)
         assert.doesNotMatch(check.stdout, /private-listener-data/)
-        for (const port of ['443', '18443']) {
+        for (const port of ['443', '8443', '18443']) {
             const state = busy === port ? 'listening' : busy === 'unknown' ? 'unknown' : 'no-listener'
             assert.ok(check.stdout.includes('TCP ' + port + ' ' + state))
         }

@@ -81,7 +81,7 @@ public final class EndpointTest {
         Endpoint alternate = Endpoint.parse("home.example.com:8443", true);
         for (Endpoint endpoint : new Endpoint[] {tls, plain, publicSite, alternate}) {
             String origin = endpoint.origin;
-            for (String path : new String[] {"", "/", "/#devices", "/#agent", "/#memory", "/#capabilities"}) {
+            for (String path : new String[] {"", "/", "/#devices", "/#agent", "/#memory", "/#capabilities", "/#transfers"}) {
                 check(endpoint.isHome(origin + path) && endpoint.isDashboard(origin + path)
                         && endpoint.allows(origin + path), "home " + path);
             }

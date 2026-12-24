@@ -4,6 +4,8 @@ import { HomeAssistantError } from '../network/ha-client.mjs'
 import { body, send } from '../network/http.mjs'
 import { cookie, sessionCookie, sessionLifetime } from './cookies.mjs'
 import { requireSession, withHomeAssistant } from './sessions.mjs'
+import { createComputerLogin } from './remote-computer-login.mjs'
+import { markPhoneLogin } from './phone-login.mjs'
 
 export async function verifyMember(session) {
   requireSession(session)
@@ -16,7 +18,8 @@ export async function verifyMember(session) {
   return session.appSession ? { ...identity, isAdmin: false } : identity
 }
 
-export function createRemoteAuth({ origin, keys, oauth, add, endSession }) {
+export function createRemoteAuth({ origin, keys, oauth, add, endSession, computers, accounts }) {
+  const computer = createComputerLogin({ origin, keys, computers, accounts })
   async function enroll(id, session, grant, token) {
     try {
       const identity = await readCurrentMember(token)
@@ -33,32 +36,86 @@ export function createRemoteAuth({ origin, keys, oauth, add, endSession }) {
     requireSession(session)
   }
 
-  async function signIn(response, site, input, previousId, previous) {
-    const grant = await keys.authenticate(input.challengeId, input.credential)
+  async function verifiedSession(site, grant) {
     const next = {
       ...grant, site, mustEndAt: Date.now() + 60_000, idleUntil: Date.now() + 60_000,
-      isBound: () => keys.active(grant.owner, grant.credentialId),
+      isBound: () => keys.active(grant.owner, grant.credentialId) &&
+        (!next.computer || computers.active(next.computer)),
     }
     try {
-      await verifyMember(next)
+      const identity = await verifyMember(next)
+      accounts.rememberMember(next.owner, identity.name)
     } catch (error) {
       if (error.status === 401 && next.isBound()) await keys.remove(grant)
       throw error
     }
+    return next
+  }
+
+  async function resumePhone(site, record) {
+    const next = await verifiedSession(site, await keys.resumeDevice(record))
+    next.assistant = record.assistant
+    next.accountState = 'active'
+    return next
+  }
+
+  async function signIn(request, response, site, grant, previousId, previous, options = {}) {
+    const next = await verifiedSession(site, grant)
+    if (options.restore) next.assistant = options.restore.record.assistant
+    else if (!options.device) markPhoneLogin(request, next)
     if (previous) await endSession(previousId, previous)
     const id = add(next)
     response.setHeader('Set-Cookie', cookie(site, sessionCookie, id, sessionLifetime))
+    try {
+      computer.complete(request, response, next, options)
+    } catch (error) {
+      response.removeHeader('Set-Cookie')
+      await endSession(id, next)
+      throw error
+    }
     return { ok: true }
   }
 
   async function mobile(request, response, site, action, id, session) {
     const input = await body(request, 64 * 1024)
-    if (!input || typeof input !== 'object') throw new HomeAssistantError('验证请求无效。', 400)
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HomeAssistantError('验证请求无效。', 400)
+    // Browser approval never creates or replaces a browser session. Only the
+    // original App can redeem its one-use code with the matching PKCE verifier.
+    if (Object.hasOwn(input, 'flow')) {
+      const { flow, ...payload } = input
+      if (flow === 'remembered' && action === 'login/verify' && !Object.keys(payload).length) {
+        if (session) throw new HomeAssistantError('此浏览器已经登录，请刷新页面。', 409)
+        const restore = await computer.restore(request)
+        return signIn(request, response, site, restore.grant, id, session, { restore })
+      }
+      if (Object.hasOwn(payload, 'rememberComputer')) throw new HomeAssistantError('验证请求无效。', 400)
+      if (flow === 'browser' && action === 'login/options') {
+        return { ...await keys.browserOptions(payload), flow }
+      }
+      if (flow === 'browser' && action === 'login/verify' && Object.keys(payload).length === 2) {
+        return keys.authorizeBrowser(payload.challengeId, payload.credential)
+      }
+      if (flow === 'redeem' && action === 'login/verify') {
+        if (session) throw new HomeAssistantError('App 已有登录，请重新打开管家。', 409)
+        return signIn(request, response, site, await keys.redeemBrowser(payload), id, session)
+      }
+      throw new HomeAssistantError('验证请求无效。', 400)
+    }
+    if (['code', 'verifier', 'state', 'challenge'].some(key => Object.hasOwn(input, key))) {
+      throw new HomeAssistantError('验证请求无效。', 400)
+    }
     switch (action) {
       case 'register/options': return { options: await keys.registrationOptions(input.token), challengeId: input.token }
       case 'register/verify': return keys.register(input.challengeId, input.credential)
       case 'login/options': return keys.authenticationOptions()
-      case 'login/verify': return signIn(response, site, input, id, session)
+      case 'login/verify': {
+        if (Object.hasOwn(input, 'rememberComputer') && typeof input.rememberComputer !== 'boolean') {
+          throw new HomeAssistantError('信任选项无效。', 400)
+        }
+        const device = input.rememberComputer ? computer.requestTrust(request) : null
+        const grant = await keys.authenticate(input.challengeId, input.credential, Boolean(device))
+        return signIn(request, response, site, grant, id, session, { device })
+      }
       default: throw new HomeAssistantError('页面不存在。', 404)
     }
   }
@@ -104,5 +161,5 @@ export function createRemoteAuth({ origin, keys, oauth, add, endSession }) {
     send(response, 200, result)
   }
 
-  return { route, enroll, keys }
+  return { route, enroll, keys, computer, resumePhone }
 }

@@ -18,7 +18,7 @@ test('observations are bounded, specific to availability and do not treat malfor
     }
 })
 
-function fixture(t, mode = 'ask-auto') {
+function fixture(t, mode = 'ask-auto', accessFor) {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_700_000_000_000 })
     const session = { site: { setup: true }, sessionStamp: 'actor', mustEndAt: Date.now() + 3_600_000 }
     const camera = {
@@ -35,7 +35,7 @@ function fixture(t, mode = 'ask-auto') {
         }),
     }
     const emit = t.mock.fn()
-    const service = createChildActivity({ camera, vision, emit, settings: { mode, minutes: 1 } })
+    const service = createChildActivity({ camera, vision, emit, accessFor, settings: { mode, minutes: 1 } })
     t.after(() => service.close())
     const on = { enabled: true, confirmed: true, sessionStamp: session.sessionStamp }
     const off = { enabled: false, sessionStamp: session.sessionStamp }
@@ -175,6 +175,32 @@ test('changing cameras stops the previous watch until the user confirms again', 
     assert.equal((await request(on)).json.enabled, true)
     await tick(0)
     assert.equal(service.describe(session).last.text, '小朋友在翻书。')
+})
+
+test('revoking only vision clears a watch and discards pending observations while preserving preview', async t => {
+    const modules = new Set(['visible', 'preview', 'vision'])
+    const { service, session, request, on, camera, vision, tick, emit } = fixture(t, 'ask-auto', () => ({
+        allows: (source, version, name) => source === 'tplink' && version === 'a' && modules.has(name),
+    }))
+    assert.equal((await request(on)).status, 200)
+    await tick(0)
+    assert.ok(service.describe(session).last)
+    const pending = Promise.withResolvers()
+    camera.capture.mock.mockImplementationOnce(() => pending.promise)
+    await tick()
+    modules.delete('vision')
+    pending.resolve({ jpeg: Buffer.from('late'), channels: [1, 2] })
+    await tick(3000)
+    assert.equal(vision.observe.mock.callCount(), 1)
+    assert.equal(service.describe(session), undefined)
+    assert.deepEqual(emit.mock.calls.at(-1).arguments[1], {
+        sessionStamp: session.sessionStamp, enabled: false, last: null, tplinkVision: false,
+    })
+    assert.equal((await request()).status, 403)
+    assert.equal((await request(on)).status, 403)
+    modules.add('vision')
+    assert.equal(service.describe(session).enabled, false)
+    assert.equal(service.describe(session).last, null)
 })
 
 test('removing a camera clears the last observation for that login', async t => {

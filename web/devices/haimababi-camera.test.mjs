@@ -78,7 +78,7 @@ test('pair validates two frames before replacing a grant, status stays offline a
     assert.equal(vault.load.mock.callCount(), 1)
 })
 
-function fixture(t) {
+function fixture(t, accessFor) {
     const children = []
     const provider = {
         version: () => 'first',
@@ -91,7 +91,7 @@ function fixture(t) {
             return child
         },
     }
-    const camera = createHaimababiCamera({ provider, memberAllowed: actor => actor.access })
+    const camera = createHaimababiCamera({ provider, accessFor, memberAllowed: actor => actor.access })
     t.after(camera.close)
     function play(actor, { method = 'GET', endpoint = path, headers = {} } = {}) {
         const response = Object.assign(new EventEmitter(), {
@@ -113,13 +113,14 @@ async function packet(color) {
 }
 
 test('a model or browser cannot supply a target, evade session checks or open a feed over the public gateway', async t => {
-    const { children, camera, provider, play } = fixture(t)
+    const { children, camera, provider, play } = fixture(t, () => ({ allows: () => true }))
     const actor = login()
     assert.throws(() => play(null), { status: 401 })
     for (const user of [{ ...actor, access: false }, { ...actor, site: { remote: true, secure: true } },
         { ...actor, site: { lan: true } }]) {
         assert.equal(camera.authorization(user), null)
-        assert.equal(play(user).status, 403)
+        assert.equal(camera.previewAuthorization(user), null)
+        assert.equal(play(user, { headers: { 'sec-fetch-site': 'same-origin' } }).status, 403)
         await assert.rejects(camera.capture(user, new AbortController().signal), { status: 403 })
     }
     for (const options of [{ method: 'POST' }, { endpoint: path + '?device=tplink' },
@@ -130,6 +131,27 @@ test('a model or browser cannot supply a target, evade session checks or open a 
     provider.version = () => null
     assert.equal(play(actor).status, 404)
     assert.equal(children.length, 0)
+})
+
+test('海马爸比 rechecks the account vision grant before delivering a sample without interrupting authorized playback', async t => {
+    const modules = new Set(['visible', 'preview', 'vision'])
+    const { children, camera, play } = fixture(t, () => ({ allows: (source, version, name) =>
+        source === 'haimababi' && version === 'first' && modules.has(name) }))
+    const user = login()
+    const response = play(user)
+    const reading = camera.capture(user, new AbortController().signal)
+    modules.delete('vision')
+    const red = await packet('red')
+    children[0].stdout.write(red)
+    await assert.rejects(reading, { status: 403 })
+    assert.deepEqual(Buffer.concat(response.output), red)
+    await assert.rejects(camera.capture(user, new AbortController().signal), { status: 403 })
+    modules.delete('preview')
+    children[0].stdout.write(red)
+    await setImmediate()
+    assert.equal(response.ended, true)
+    assert.deepEqual(Buffer.concat(response.output), red)
+    assert.equal(play(user).status, 403)
 })
 
 test('preview and observation share the decoder, await new pixels and stop on lock, disconnect or re-pair', async t => {

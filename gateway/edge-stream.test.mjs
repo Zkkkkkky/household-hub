@@ -12,7 +12,7 @@ const config = readFileSync(new URL('./relay/homehub.stream.conf', import.meta.u
 const directives = config.replace(/#[^\n]*/g, '')
 const moduleLine = 'load_module /usr/lib/nginx/modules/ngx_stream_module.so;'
 const pidLine = 'pid /run/homehub-nginx/nginx.pid;'
-const listenLine = 'listen 443;'
+const listenLine = 'listen 8443;'
 const targetLine = 'proxy_pass 127.0.0.1:18443;'
 
 function only(directive, expected) {
@@ -20,7 +20,7 @@ function only(directive, expected) {
     assert.deepEqual(lines, expected)
 }
 
-test('dedicated cloud relay has one IPv4 listener on 443 and one private upstream, without HTTP or TLS termination', () => {
+test('dedicated cloud relay has one IPv4 listener on 8443 and one private upstream, without HTTP or TLS termination', () => {
     only('listen', [listenLine])
     only('proxy_pass', [targetLine])
     only('load_module', [moduleLine])
@@ -43,7 +43,7 @@ test('relay bounds concurrent connections per IP and globally, with a finite idl
     only('proxy_next_upstream', ['proxy_next_upstream off;'])
 })
 
-test('systemd validates and runs the standalone config under a dynamic user with only bind capability', () => {
+test('systemd validates and runs the standalone config under a dynamic user with no capabilities', () => {
     const unit = readFileSync(new URL('./relay/homehub-stream.service', import.meta.url), 'utf8')
     const command = '/usr/sbin/nginx -e stderr -c /etc/homehub/homehub.stream.conf'
     assert.deepEqual(unit.match(/^Exec.*$/gm), [
@@ -51,8 +51,7 @@ test('systemd validates and runs the standalone config under a dynamic user with
         'ExecStart=' + command,
     ])
     assert.deepEqual(unit.match(/^(?:AmbientCapabilities|CapabilityBoundingSet)=.*$/gm), [
-        'CapabilityBoundingSet=CAP_NET_BIND_SERVICE',
-        'AmbientCapabilities=CAP_NET_BIND_SERVICE',
+        'CapabilityBoundingSet=',
     ])
     for (const line of ['DynamicUser=yes', 'RuntimeDirectory=homehub-nginx', 'RuntimeDirectoryMode=0700',
         'NoNewPrivileges=yes', 'KillSignal=SIGQUIT']) assert.ok(unit.split(/\r?\n/).includes(line))

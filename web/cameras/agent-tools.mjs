@@ -78,10 +78,10 @@ function registry(snapshot, allowed) {
     return result
 }
 
-export function createCameraTools({ camera, haimababi, kudouding, vision, options, getDevices, frames, canViewRemote, lookupName, now = Date.now }) {
-    const observer = createTplinkObserver(camera)
+export function createCameraTools({ camera, haimababi, kudouding, vision, options, getDevices, frames, canViewRemote, lookupName, accessFor, now = Date.now }) {
+    const observer = createTplinkObserver(camera, accessFor)
     const singles = new Map([[sharedView, haimababi], [nurseryView, kudouding]].map(([view, device]) =>
-        [view.id, { view, device, observer: createTplinkObserver(device) }]))
+        [view.id, { view, device, observer: createTplinkObserver(device, accessFor, view.id) }]))
     const recent = new Map()
     const active = new Set()
     const enabled = ['read', 'ptz'].includes(options.agentCamera)
@@ -121,7 +121,9 @@ export function createCameraTools({ camera, haimababi, kudouding, vision, option
         const remote = session.site.remote
         if (closed || !catalog.length || !(local(session) || (remote && session.site.secure && canViewRemote))) return
         requireSession(session)
-        const version = !remote && camera?.authorization(session)
+        const dualVision = vision.configured && observer.authorization(session)
+        const dualControl = canMoveDual && observer.authorization(session, 'control')
+        const version = dualVision || dualControl
         function named(view, key) {
             const name = lookupName?.(view.id, key)
             return name ? { ...view, label: clean(name), aliases: [view.label, ...(view.aliases ?? [])] } : view
@@ -130,15 +132,16 @@ export function createCameraTools({ camera, haimababi, kudouding, vision, option
         function addTarget(id, device, grant, label) {
             targets.set(id, { device, grant, label, generation: device.ptzGeneration?.(), awaitingView: false, halted: false })
         }
-        if (version && canMoveDual) addTarget('tplink', camera, version, 'TP-LINK 云台')
+        if (version && dualControl === version) addTarget('tplink', camera, version, 'TP-LINK 云台')
         const direct = new Map()
         if (local(session)) {
             for (const [id, item] of singles) {
-                const ptz = id === nurseryView.id && Boolean(canMoveNursery)
-                if (!vision.configured && !ptz) continue
-                const grant = item.device?.authorization(session)
+                const read = vision.configured && item.observer.authorization(session)
+                const control = id === nurseryView.id && canMoveNursery && item.observer.authorization(session, 'control')
+                const grant = read || control
                 if (typeof grant !== 'string' || !grant) continue
-                const source = named({ ...item.view, ptz, available: Boolean(vision.configured) }, grant)
+                const ptz = control === grant
+                const source = named({ ...item.view, ptz, available: Boolean(read) }, grant)
                 direct.set(id, { grant, source })
                 if (ptz) addTarget(id, item.device, grant, source.label + ' 云台')
             }
@@ -146,13 +149,13 @@ export function createCameraTools({ camera, haimababi, kudouding, vision, option
         const shared = direct.get(sharedView.id)?.source
         const stamp = session.sessionStamp
         const motion = targets.size > 0
-        const dual = version && (vision.configured || targets.has('tplink')) &&
-            named({ id: 'tplink', label: 'TP-LINK 双摄', ptz: targets.has('tplink'), available: Boolean(vision.configured) }, version)
+        const dual = version &&
+            named({ id: 'tplink', label: 'TP-LINK 双摄', ptz: targets.has('tplink'), available: Boolean(dualVision) }, version)
         const previous = recent.get(context)
         const validRecall = () => !remote && previous && recent.get(context) === previous &&
             previous.session === session && previous.stamp === stamp && previous.until > now() &&
-            (!previous.version || previous.version === version) &&
-            previous.grants.every(([id, grant]) => direct.get(id)?.grant === grant)
+            (!previous.version || previous.version === dualVision) &&
+            previous.grants.every(([id, grant]) => direct.get(id)?.grant === grant && direct.get(id).source.available)
         if (previous && !validRecall()) forget(context)
         const selected = catalog.filter(({ name }) => {
             if (name === 'control_ptz') return motion
@@ -179,9 +182,13 @@ export function createCameraTools({ camera, haimababi, kudouding, vision, option
 
         function check(signal = lifetime) {
             requireSession(session)
-            if (closed || stamp !== session.sessionStamp || (version && camera.authorization(session) !== version)) throw denied()
+            if (closed || stamp !== session.sessionStamp || (dualVision && !observer.valid(session, dualVision)) ||
+                (dualControl && observer.authorization(session, 'control') !== dualControl)) throw denied()
             for (const [id, grant] of usedDirect) {
-                if (!singles.get(id).observer.valid(session, grant)) throw denied()
+                const reader = singles.get(id).observer
+                const { source } = direct.get(id)
+                if ((source.available && !reader.valid(session, grant)) ||
+                    (source.ptz && reader.authorization(session, 'control') !== grant)) throw denied()
             }
             signal.throwIfAborted()
         }
@@ -259,8 +266,8 @@ export function createCameraTools({ camera, haimababi, kudouding, vision, option
             check(signal)
             try {
                 if (!id && dual) id = dual.id
-                if (id === 'tplink') return dual ? await observe(dual, null, signal) : fail('unavailable', '没有获授权的直连双摄。')
-                if (singles.has(id)) return direct.has(id) ? await observe(direct.get(id).source, null, signal) :
+                if (id === 'tplink') return dual?.available ? await observe(dual, null, signal) : fail('unavailable', '没有获授权的直连双摄。')
+                if (singles.has(id)) return direct.get(id)?.source.available ? await observe(direct.get(id).source, null, signal) :
                     fail('unavailable', '没有获授权的该视频源，请勿改用其他镜头。')
                 const { cameras, snapshot } = await inventory(signal)
                 if (!id) for (const [key, { grant, source }] of direct) {
@@ -371,7 +378,7 @@ export function createCameraTools({ camera, haimababi, kudouding, vision, option
             if (!available.has('inspect_camera')) return ''
             return [
                 '本次登录已获准使用 inspect_camera 读取现场画面。',
-                dual ? 'TP-LINK 双摄已配对，可直接调用 inspect_camera 取新画面。' : '',
+                dual?.available ? 'TP-LINK 双摄已配对，可直接调用 inspect_camera 取新画面。' : '',
                 available.has('list_cameras') ? '需要核实可用镜头时调用 list_cameras，无需再次向用户索取已授予的权限。' : '',
                 available.has('recall_observation') ? '有近期的私密观察记录，可用 recall_observation 取回。' : '',
                 '询问视野内的人、物、活动或现场情况时，应先查看再答。没有取图不等于没看到。用户禁止查看、只谈功能或问题无关时不取图。',
@@ -382,7 +389,7 @@ export function createCameraTools({ camera, haimababi, kudouding, vision, option
             tools, authority,
             prompt: [
                 authority(new Set(tools.map(tool => tool.name))),
-                dual ? '直连 tplink 一次查看两个镜头。其他摄像头（包括酷豆丁）请用 list_cameras 查找设备名、房间与视频源，指定来源不可自行替换。' : '按 list_cameras 返回的实际名称、位置和视频源选取，目标不清时澄清。',
+                dual?.available ? '直连 tplink 一次查看两个镜头。其他摄像头（包括酷豆丁）请用 list_cameras 查找设备名、房间与视频源，指定来源不可自行替换。' : '按 list_cameras 返回的实际名称、位置和视频源选取，目标不清时澄清。',
                 shared ? '海马爸比智慧 SC-AI28 使用独立授权的视频源，不能凭厂商名称替换成 Home Assistant 镜头。' + shared.limitation + '只描述画面可见内容，说明时效限制。' : '',
                 validRecall() ? '本会话最近有一段私密摄像头问答，不在普通聊天记录中。省略主语、澄清镜头选择或延续刚才所见的追问先调用 recall_observation。需要现状或补看细节时重新查看原镜头并说明时间。' : '',
                 '一份观察只来自其 camera 字段指定的设备。TP-LINK 左右两列是同一台的两个镜头，上下是同一镜头前后两帧，不重复计数。跨设备对照时分别归纳，忽略描述中对来源的猜测。localTime 已是家庭本地时间。',

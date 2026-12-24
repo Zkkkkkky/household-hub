@@ -55,17 +55,17 @@ function sharedCameraTools(frame, text, askFrame) {
 // The browser keeps one authenticated socket. Only ASR receives microphone
 // audio. Each completed utterance has its own cancellable model and TTS work.
 export function createVoiceCall({
-    env = process.env, connect, stream, getPersona = () => defaultPersona,
+    env = process.env, connect, stream, agentConfig, getPersona = () => defaultPersona,
 } = {}) {
     const input = createSpeechInput({ env, connect })
-    const agent = createVoiceAgent({ env, stream })
+    const agent = createVoiceAgent({ env, stream, config: agentConfig })
     const output = createSpeechOutput({ env, connect })
     const configured = input.configured && agent.configured && output.configured
     const preferred = env.HOUSEHOLD_OMNI_VOICE?.trim()
     const defaultVoice = knownVoice(preferred) ? preferred : 'Cherry'
 
-    function start(client, { getDevices, controls, toolPolicy, expiresAt, onClose, voice = defaultVoice, memory = null,
-        cameraFrames, askFrame, createTurnTools, recordTiming = () => {} }) {
+    function start(client, { getDevices, readLanStatus, controls, toolPolicy, expiresAt, onClose, voice = defaultVoice, memory = null,
+        cameraFrames, askFrame, createTurnTools, transferStatus, recordTiming = () => {} }) {
         const startedAt = performance.now()
         function timing(name, outcome) {
             try { recordTiming(name, performance.now() - startedAt, outcome) }
@@ -182,6 +182,7 @@ export function createVoiceCall({
             let synthesis
             let turnTools
             let visual = false
+            let privateLookup = false
             let phase = 'model'
             function check() {
                 if (!live(job)) throw new Error('Expired turn')
@@ -237,8 +238,8 @@ export function createVoiceCall({
                 try {
                     check()
                     const answer = await agent.answer({
-                        text, history, style, memory, getDevices, controls, toolPolicy, signal, check, send, onText,
-                        turnTools, onCamera,
+                        text, history, style, memory, getDevices, readLanStatus, controls, toolPolicy, signal, check, send, onText,
+                        turnTools, onCamera, transferStatus, onPrivateLookup: () => { privateLookup = true },
                     })
                     check()
                     turnTools?.finish?.(answer)
@@ -258,7 +259,7 @@ export function createVoiceCall({
                 check()
                 // Both captions are final. Playback can fail or be interrupted
                 // independently, so commit this pair before starting synthesis.
-                const eligible = !visual && !forgotten && !isSensitiveMemory(text) && !isSensitiveMemory(answer)
+                const eligible = !visual && !privateLookup && !forgotten && !isSensitiveMemory(text) && !isSensitiveMemory(answer)
                 if (eligible && persistent) {
                     try {
                         memory.appendExchange(text, answer)

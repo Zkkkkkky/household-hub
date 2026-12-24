@@ -4,7 +4,7 @@ import { panelAccounts } from './windows-accounts.mjs'
 
 // Exercise the real panel operations against a dashboard fixture's private
 // :memory: database, without adding a test-only provisioning route.
-export function testAccountPanel(t) {
+export function testAccountPanel(t, loadInventory) {
     const exec = DatabaseSync.prototype.exec
     let db
     const hook = t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
@@ -22,6 +22,6 @@ export function testAccountPanel(t) {
             assert.equal(parents.length, 1)
             request = { ...request, parent: parents[0].parent }
         }
-        return panelAccounts(db, request)
+        return panelAccounts(db, request, loadInventory)
     }
 }

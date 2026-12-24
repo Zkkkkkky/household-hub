@@ -56,7 +56,7 @@ https://{$HOUSEHOLD_GATEWAY_HOST}:19443 {
 
 	@asset {
 		method GET HEAD
-		path / /.well-known/assetlinks.json /manifest.webmanifest /sw.js /icon-192.png /icon-512.png /offline.html /offline.css /device-view.js /app.js /account.js /capabilities.js /memory.js /memory.css /persona.js /persona.css /proactive.js /proactive.css /omni.js /vision.js /omni-picker.js /omni-audio.js /omni-capture.js /voice.js /voice-capture.js /chat-speech.js /robot-video.js /camera-ptz.js /styles.css /remote.js /remote.css /vendor/hls.js /api/voice/preview
+		path / /.well-known/assetlinks.json /manifest.webmanifest /sw.js /icon-192.png /icon-512.png /offline.html /offline.css /device-view.js /app.js /account.js /capabilities.js /memory.js /memory.css /persona.js /persona.css /proactive.js /proactive.css /omni.js /vision.js /omni-picker.js /omni-audio.js /omni-capture.js /voice.js /voice-capture.js /chat-speech.js /robot-video.js /camera-ptz.js /styles.css /remote.js /remote.css /phone.js /vendor/hls.js /api/voice/preview
 	}
 	@read {
 		method GET
@@ -66,10 +66,22 @@ https://{$HOUSEHOLD_GATEWAY_HOST}:19443 {
 		method GET
 		path_regexp camera ^/api/cameras/camera\.[a-z0-9_]+/stream/(live\.mjpeg|master_playlist\.m3u8|playlist\.m3u8|init\.mp4|segment/[0-9]+(\.[0-9]+)?\.m4s)$
 	}
+	# Match the complete URI, excluding query strings and other direct camera APIs.
+	# The dashboard verifies the session header against the signed-in member.
+	@directPreview {
+		method GET
+		header X-Dashboard-Session *
+		expression `{http.request.uri} in ['/api/direct/tplink/1/live.mjpeg', '/api/direct/tplink/2/live.mjpeg', '/api/direct/kudouding/live.mjpeg']`
+	}
 	@write {
 		method POST
 		header Origin https://{$HOUSEHOLD_GATEWAY_AUTHORITY}
 		path /api/chat /api/account /api/logout /api/devices/control /api/voice/access /api/voice/memory-access /api/voice/transcribe /api/voice/recognize /api/voice/synthesize /api/vision /api/actions/decision /api/remote/register/options /api/remote/register/verify /api/remote/login/options /api/remote/login/verify
+	}
+	@phone {
+		method POST
+		header Origin https://{$HOUSEHOLD_GATEWAY_AUTHORITY}
+		expression `{http.request.uri} in ['/api/phone/options', '/api/phone/verify']`
 	}
 	@robot {
 		method POST
@@ -101,7 +113,13 @@ https://{$HOUSEHOLD_GATEWAY_HOST}:19443 {
 		handle @camera {
 			import remote
 		}
+		handle @directPreview {
+			import remote
+		}
 		handle @write {
+			import remote
+		}
+		handle @phone {
 			import remote
 		}
 		handle @robot {

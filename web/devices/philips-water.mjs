@@ -39,7 +39,7 @@ export async function readInventory(session, water, readHA, options = {}) {
     if (signal?.aborted) throw new HomeAssistantError('设备读取已取消。', 408)
     // HA may have taken several seconds. The grant may have been retired or
     // replaced while waiting, so do not return a stale copy of the appliance.
-    const appliance = observed && water.cached()
+    const appliance = observed && water.cached(session)
     if (ha.error) {
         if (!appliance || ![424, 502, 503, 504].includes(ha.error.status)) throw ha.error
         return withWater({ ...empty, sourceStatus: 'direct', haUnavailable: true }, appliance)
@@ -97,7 +97,7 @@ function outcome(result, sample, preset) {
     return { status: confirmed ? result.status : 'unconfirmed', observedTemperatureC, observedTemperatureMode, observedVolumeMl }
 }
 
-export function createPhilipsWater({ store = waterStore(), invoke = invokePhilips, onChange, onFilterLow, lookupName,
+export function createPhilipsWater({ store = waterStore(), invoke = invokePhilips, onChange, onFilterLow, lookupName, accessFor,
     intervalMs = 300_000, watchMs = 3_000 } = {}) {
     let version, grant, device, timer, active, loading
     let next = 0, failures = 0, closed = false, low = false
@@ -176,28 +176,48 @@ export function createPhilipsWater({ store = waterStore(), invoke = invokePhilip
         return job.promise
     }
 
-    function displayedDevice() {
+    function canReadDevice(id, access) {
+        return Boolean(id && id === device?.id && current(version) && grant?.fingerprint &&
+            access.allows('philips', grant.fingerprint, 'visible'))
+    }
+
+    function visible(session, capability = 'visible') {
+        if (!session || !accessFor) return true
+        const access = accessFor(session)
+        if (!grant?.fingerprint) return !access.restricted
+        return access.allows('philips', grant.fingerprint, capability)
+    }
+
+    function displayedDevice(session) {
+        if (!visible(session)) return null
         const name = device && grant?.fingerprint && lookupName?.('philips', grant.fingerprint)
-        return name ? { ...device, name, originalName: device.name } : device
+        const item = name ? { ...device, name, originalName: device.name } : device
+        if (!item || visible(session, 'control')) return item
+        return { ...item, controlBlocked: true, controlNote: '当前账号只能查看净水器。',
+            entities: item.entities.map(entity => ({ ...entity, controls: [] })) }
     }
 
     async function read(session, { force = false } = {}) {
         requireSession(session)
         if (!waterAccess(session)) return null
+        await reload()
+        if (!visible(session)) return null
         await refresh(force)
         requireSession(session)
         if (!current(version)) throw waterError('changed')
-        return displayedDevice()
+        return displayedDevice(session)
     }
 
     async function write(session, id, preset, { signal } = {}) {
         requireSession(session)
-        if (!waterAccess(session) || !isWaterId(id)) denied()
+        if (!waterAccess(session) || !isWaterId(id) || !visible(session, 'control')) denied()
+        const stamp = session.sessionStamp
         const key = version
         return store.exclusive(async () => {
             if (!current(key) || !grant?.enabled || device?.id !== id || device.controlBlocked) throw waterError('changed')
             if (active) await active.promise
             requireSession(session)
+            if (stamp !== session.sessionStamp || !visible(session, 'control')) denied()
             if (!current(key) || signal?.aborted || device?.id !== id || device.controlBlocked) throw waterError('changed')
             const abort = new AbortController()
             const clock = setTimeout(() => abort.abort(), session.mustEndAt - Date.now()).unref()
@@ -230,6 +250,7 @@ export function createPhilipsWater({ store = waterStore(), invoke = invokePhilip
             await job.promise
             if (current(key) && reply.status === 'unconfirmed') void refresh(false).catch(() => {})
             requireSession(session)
+            if (stamp !== session.sessionStamp || !visible(session, 'control')) denied()
             return current(key) ? reply : { status: 'unconfirmed' }
         })
     }
@@ -242,7 +263,7 @@ export function createPhilipsWater({ store = waterStore(), invoke = invokePhilip
     }
     return {
         read, write, start, cancel: session => jobs.get(session)?.abort(),
-        cached: () => current(version) ? displayedDevice() : null,
+        visible, canReadDevice, cached: session => current(version) ? displayedDevice(session) : null,
         async close() {
             closed = true
             clearInterval(timer)

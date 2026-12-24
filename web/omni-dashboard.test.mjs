@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { testAccountPanel } from './account-test-helpers.mjs'
+import { deviceNameKey } from './devices/names.mjs'
 import { EventEmitter } from 'node:events'
 import fs, { mkdtempSync, rmSync } from 'node:fs'
 import http from 'node:http'
@@ -13,6 +14,7 @@ import { setImmediate } from 'node:timers/promises'
 import sharp from 'sharp'
 import { WebSocket } from 'ws'
 import { modelDir } from './voice-model.mjs'
+import { profileEdits } from './model-profiles.mjs'
 
 const local = new URL('http://127.0.0.1:18765')
 const lan = new URL('http://192.168.50.42:18765')
@@ -29,6 +31,10 @@ async function dashboard(t, defaultVoice, agentKey = 'mock-agent-secret', speech
     const plugins = mkdtempSync(join(os.tmpdir(), 'household-omni-'))
     t.after(() => rmSync(plugins, { recursive: true, force: true }))
     t.mock.property(process, 'env', {
+        // tmpdir() also reads the mocked environment. Scope uploads to the
+        // fixture, including on Windows where a missing TEMP fell back to
+        // a relative "undefined\\temp" under the working directory.
+        TEMP: plugins, TMP: plugins, TMPDIR: plugins,
         HOUSEHOLD_STATE_DB: ':memory:', HOUSEHOLD_PAGE_PORT: local.port,
         HOUSEHOLD_PLUGINS_DIR: plugins, HOUSEHOLD_SKILLS_DIR: join(plugins, 'skills'),
         HOUSEHOLD_LAN_IPV4: lan.hostname, HOUSEHOLD_PAGE_HTTPS_ORIGIN: secure.origin,
@@ -159,6 +165,384 @@ function complete(delta, finish = 'stop') {
         { headers: { 'Content-Type': 'text/event-stream' } })
 }
 
+test('two accounts on one HA login see separate devices in the browser and in multi-turn tool results', async t => {
+    const lamps = ['顶灯', '落地灯']
+    const fixture = lamps.map((name, i) => ({ id: 'lamp' + i, name, area_id: 'test' }))
+    const entities = fixture.map(({ id }) => ({ device_id: id, entity_id: 'light.' + id, original_name: '灯' }))
+    mockIdentity(t, {
+        get_states: entities.map(({ entity_id }, i) => ({ entity_id, state: i ? 'on' : 'off', attributes: {} })),
+        get_config: { components: [] }, 'config/device_registry/list': fixture,
+        'config/entity_registry/list': entities, 'config/area_registry/list': [{ area_id: 'test', name: '书房' }],
+    })
+    const panel = testAccountPanel(t, () => ({ devices: fixture.map(({ id, name }) => ({
+        id: deviceNameKey('ha', id), originalName: name, room: '书房', capabilities: ['visible', 'control'],
+        defaults: ['visible', 'control'],
+    })) }))
+    const { send, login, fetch } = (await dashboard(t, 'sibling-access'))(secure)
+    const credentials = ['甲', '乙'].map(name => ({ name, password: 'only-test-password' }))
+    const first = await login()
+    const profile = async cookie => JSON.parse((await send('/api/account', cookie)).data)
+    await profile(first)
+    for (const account of credentials) await panel({ op: 'create', ...account })
+    const { owner, version } = (await panel()).accounts.find(row => row.name === '乙')
+    const update = (revision, firstRule, secondRule) => panel({ op: 'saveDeviceAccess', owner, version, revision,
+        scope: 'home', changes: { [deviceNameKey('ha', 'lamp0')]: firstRule, [deviceNameKey('ha', 'lamp1')]: secondRule } })
+    await update(0, [], ['visible'])
+    async function unlock(cookie, account) {
+        const { sessionStamp } = await profile(cookie)
+        const result = await send('/api/account', cookie, 'POST', {}, { ...account, sessionStamp, action: 'login' })
+        assert.equal(result.status, 200)
+        return result.headers['set-cookie'].split(';')[0]
+    }
+    const alice = await unlock(first, credentials[0])
+    const bob = await unlock(await login(), credentials[1])
+    const devices = async cookie => JSON.parse((await send('/api/devices', cookie)).data)
+    assert.equal((await devices(alice)).devices.length, 2)
+    const limited = await devices(bob)
+    assert.deepEqual(limited.devices.map(d => d.name), ['落地灯'])
+    assert.equal(limited.devices[0].controlBlocked, true)
+    assert.deepEqual(JSON.parse((await send('/api/plugins', bob)).data).plugins, [])
+    assert.equal((await send('/api/plugins/action', bob, 'POST', {}, { action: 'enable', id: 'test' })).status, 403)
+    assert.equal((await send('/api/patrol/ack', bob, 'POST', {}, { id: 'test' })).status, 403)
+    const tools = JSON.parse((await send('/api/capabilities', bob)).data).tools
+    assert.ok(tools.some(tool => tool.id === 'read_home_device'))
+    assert.ok(!tools.some(tool => tool.source === 'plugin' || tool.id === 'inspect_butler_runtime'))
+    assert.equal((await send('/api/account', bob, 'POST', {}, { action: 'saveDeviceAccess',
+        sessionStamp: limited.sessionStamp })).status, 400)
+    const observations = []
+    fetch.mock.mockImplementation(async (_, options) => {
+        const { messages } = JSON.parse(options.body)
+        const last = messages.at(-1)
+        if (last.role === 'user') return complete({ tool_calls: [{ index: 0, id: 'read' + observations.length,
+            type: 'function', function: { name: 'read_home_device', arguments: JSON.stringify({ room: '书房' }) } }] }, 'tool_calls')
+        assert.equal(last.role, 'tool')
+        const { devices } = JSON.parse(last.content)
+        observations.push(devices.map(d => d.name))
+        return complete({ content: devices.map(d => d.name + d.entities[0].state).join('、') })
+    })
+    const ask = async (message, sessionStamp) => JSON.parse((await send('/api/chat', bob, 'POST', {}, {
+        message, sessionStamp,
+    })).data).answer
+    assert.match(await ask('书房都亮着哪些灯？', limited.sessionStamp), /落地灯on/)
+    await update(1, ['visible'], [])
+    const revised = await devices(bob)
+    assert.notEqual(revised.sessionStamp, limited.sessionStamp)
+    assert.equal((await send('/api/devices', bob, 'GET', { 'x-dashboard-session': limited.sessionStamp })).status, 401)
+    assert.deepEqual(revised.devices.map(d => d.name), ['顶灯'])
+    assert.match(await ask('现在再看看呢？', revised.sessionStamp), /顶灯off/)
+    assert.deepEqual(observations, [['落地灯'], ['顶灯']])
+    assert.equal((await devices(alice)).devices.length, 2)
+})
+
+test('the same member can transfer across secure sites and ask the main agent for private status only', async t => {
+    mockIdentity(t)
+    const sites = await dashboard(t, 'transfer')
+    const home = sites(local)
+    assert.equal((await home.send('/api/health')).headers['x-household-transfers'], '1')
+    assert.equal((await home.send('/api/transfers')).status, 401)
+    const wifi = sites(lan)
+    const plain = await wifi.login()
+    assert.equal(JSON.parse((await wifi.send('/api/session', plain)).data).transfers, undefined)
+    assert.equal((await wifi.send('/api/transfers', plain)).status, 403)
+    assert.equal((await wifi.send('/transfers.js', plain)).status, 404)
+    const { login, send, fetch } = sites(secure)
+    const cookie = await login()
+    const { sessionStamp, transfers } = JSON.parse((await send('/api/session', cookie)).data)
+    assert.equal(transfers, true)
+    const headers = { 'x-dashboard-session': sessionStamp }
+    const binary = Buffer.from('private-content-5')
+    const upload = await send('/api/transfers', cookie, 'POST', {
+        ...headers, 'x-file-name': 'private-name.txt', 'content-length': String(binary.length),
+        'content-type': 'application/octet-stream',
+    }, binary)
+    assert.equal(upload.status, 201)
+    assert.ok(fs.readdirSync(os.tmpdir()).some(name => name.startsWith('household-transfers-')))
+    const { file } = JSON.parse(upload.data)
+    const desktop = await home.login()
+    const desktopStamp = JSON.parse((await home.send('/api/session', desktop)).data).sessionStamp
+    const list = await home.send('/api/transfers', desktop, 'GET', { 'x-dashboard-session': desktopStamp })
+    assert.deepEqual(JSON.parse(list.data).files, [file])
+    assert.match((await send('/api/capabilities', cookie)).data, /read_transfer_status/)
+    const ask = async message => JSON.parse((await send('/api/chat', cookie, 'POST', {}, { message, sessionStamp })).data)
+    fetch.mock.mockImplementationOnce(async () => complete({ content: '我不能查看中转站。' }))
+    await ask('手机传过来的东西到了吗？')
+    const prompts = []
+    fetch.mock.mockImplementation(async (_, options) => {
+        const body = JSON.parse(options.body)
+        prompts.push(body)
+        const last = body.messages.at(-1)
+        const call = (name, args) => complete({ tool_calls: [{ index: 0, id: 'lookup' + prompts.length,
+            type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls')
+        if (last.role === 'user') return call('read_transfer_status', {})
+        if (prompts.length === 2) {
+            const stats = JSON.parse(last.content)
+            return call('calculate', { expression: stats.quotaBytes + '-' + stats.usedBytes })
+        }
+        return complete({ content: '剩余字节数为 ' + JSON.parse(last.content).result })
+    })
+    const reply = await ask('再帮我看看，传完还剩多少空间？')
+    assert.deepEqual(reply.tools, ['read_transfer_status', 'calculate'])
+    assert.ok(prompts[0].tools.some(tool => tool.function.name === 'read_transfer_status'))
+    assert.doesNotMatch(JSON.stringify(prompts), /private-name|private-content/)
+    const result = JSON.parse(prompts[1].messages.at(-1).content)
+    assert.equal(result.count, 1)
+    assert.equal(result.nextExpiry, file.expiresAt)
+    assert.equal(result.usedBytes, binary.length)
+    assert.equal(reply.answer, '剩余字节数为 ' + (1024 ** 3 - binary.length))
+    assert.doesNotMatch((await send('/api/chat/history', cookie)).data, /剩余字节数|还剩多少空间/)
+    assert.equal((await send('/api/transfers/' + file.id + '/delete', cookie, 'POST', headers)).status, 200)
+})
+
+test('model choices need a private login and a configured alternative can replace an empty default', async t => {
+    mockIdentity(t)
+    const selection = { provider: 'openai', model: 'gpt-5.4-mini' }
+    const sites = await dashboard(t, 'model-private', '', 'mock-voice-key', profileEdits('openai', {
+        api: 'openai-completions', baseUrl: 'https://models.invalid/v1', model: selection.model, apiKey: 'mock-api-key',
+    }))
+    for (const site of [lan, secure]) {
+        const { send, login } = sites(site)
+        const cookie = await login()
+        const { sessionStamp, agentChoices } = JSON.parse((await send('/api/account', cookie)).data)
+        const change = input => send('/api/chat/model', cookie, 'POST', {}, { sessionStamp, ...input })
+        if (site === lan) {
+            assert.equal(agentChoices, undefined)
+            assert.equal((await change(selection)).status, 403)
+        } else {
+            assert.ok(agentChoices.find(item => item.id === 'openai').configured)
+            assert.equal((await send('/model-picker.js', cookie)).status, 200)
+            const result = await change(selection)
+            assert.equal(result.status, 200)
+            assert.equal(JSON.parse(result.data).omniConfigured, true)
+            const reset = await change({ provider: '', model: '' })
+            assert.equal(JSON.parse(reset.data).agentConfigured, false)
+            assert.equal(JSON.parse(reset.data).omniConfigured, false)
+        }
+    }
+})
+
+test('disabled transfer service hides the UI, status tool and HTTP endpoints', async t => {
+    mockIdentity(t)
+    const sites = await dashboard(t, 'transfer-off', '', '', { HOUSEHOLD_TRANSFER_ENABLED: '0' })
+    const { login, send } = sites(local)
+    const cookie = await login()
+    await send('/api/account', cookie)
+    assert.equal((await send('/api/health')).headers['x-household-transfers'], '0')
+    assert.equal(JSON.parse((await send('/api/session', cookie)).data).transfers, undefined)
+    assert.equal((await send('/transfers.js', cookie)).status, 404)
+    assert.equal((await send('/api/transfers', cookie)).status, 403)
+    assert.doesNotMatch((await send('/api/capabilities', cookie)).data, /read_transfer_status/)
+})
+
+test('LAN cards and multi-turn chat use the same scoped readings, even after a previous denial', async t => {
+    mockIdentity(t, { get_states: [], get_config: { components: [] }, 'config/device_registry/list': [],
+        'config/entity_registry/list': [], 'config/area_registry/list': [] })
+    const module = new URL('./devices/lan-status.mjs', import.meta.url).href
+    const url = 'data:text/javascript,' + encodeURIComponent(`
+        export * from '${module}'
+        import { createLanStatus as create } from '${module}'
+        export const createPs5Wake = () => ({ current: () => null, async refresh() {} })
+        export const createLanStatus = options => create({ ...options, probe: async () => [
+            { kind: 'ps5', index: 0, status: '待机中', detail: '待机响应', reachable: true },
+            { kind: 'uu', index: 0, status: '热点可见', detail: '未知是否加速', reachable: true, signalPct: 62 },
+            { kind: 'gateway', index: 0, status: '部分响应', detail: '1/2 次', reachable: true, latencyMs: 4 },
+        ] })
+    `)
+    const sites = await mockedDashboard(t, 'lan-fixture', url, ['./devices/lan-status.mjs', './devices/ps5-wake.mjs'], 'mock-agent-secret', '',
+        { HOUSEHOLD_LAN_PS5: '1', HOUSEHOLD_LAN_UU_SSID: 'fixture-wifi', HOUSEHOLD_LAN_GATEWAYS: '192.168.50.1' })
+    const { login, send, fetch } = sites(secure)
+    const cookie = await login()
+    const { sessionStamp, lanStatus } = JSON.parse((await send('/api/session', cookie)).data)
+    assert.equal(lanStatus, true)
+    const capabilities = async (send, cookie) => JSON.parse((await send('/api/capabilities', cookie)).data).tools
+        .some(tool => tool.id === 'read_lan_status')
+    assert.equal(await capabilities(send, cookie), true)
+    const data = (await send('/api/devices', cookie)).data
+    assert.doesNotMatch(String(data), /fixture-wifi|192\.168\.50\.1/)
+    assert.deepEqual(JSON.parse(data).devices.map(d => d.lanStatus.status), ['待机中', '热点可见', '部分响应'])
+    const plain = sites(lan)
+    const other = await plain.login()
+    assert.equal(JSON.parse((await plain.send('/api/session', other)).data).lanStatus, undefined)
+    assert.equal(await capabilities(plain.send, other), false)
+    assert.equal(JSON.parse((await plain.send('/api/devices', other)).data).devices.length, 0)
+    const ask = async message => JSON.parse((await send('/api/chat', cookie, 'POST', {}, { message, sessionStamp })).data)
+    const previous = '我无法查看这里的游戏设备。'
+    fetch.mock.mockImplementationOnce(async () => complete({ content: previous }))
+    assert.equal((await ask('能看看主机吗？')).answer, previous)
+    const calls = [['read_lan_status', {}], ['read_home_device', { device: '加速器' }]]
+    const results = []
+    fetch.mock.mockImplementation(async (_, options) => {
+        const { messages, tools } = JSON.parse(options.body)
+        assert.ok(tools.some(tool => tool.function.name === 'read_lan_status'))
+        const last = messages.at(-1)
+        if (last.role === 'user') {
+            const [name, args] = calls.shift()
+            return complete({ tool_calls: [{ index: 0, id: 'device' + results.length,
+                type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls')
+        }
+        assert.equal(last.role, 'tool')
+        assert.doesNotMatch(last.content, /fixture-wifi|192\.168\.50\.1/)
+        const { devices } = JSON.parse(last.content)
+        results.push(devices)
+        const content = devices.length === 1 ? devices[0].lanStatus.signalPct + '%' :
+            devices.map(d => d.name + d.status).join('，')
+        return complete({ content })
+    })
+    assert.match((await ask('刚才串流掉了，家里这几台情况如何？')).answer, /PS5待机中.*电信主网关部分响应/)
+    assert.equal((await ask('那盒子信号多强？')).answer, '62%')
+    assert.equal(results[0][1].signalPct, results[1][0].lanStatus.signalPct)
+})
+
+test('a paired console accepts one scoped dashboard operation or an explicit chat tool and loses both on revocation', async t => {
+    mockIdentity(t, { get_states: [], get_config: { components: [] }, 'config/device_registry/list': [],
+        'config/entity_registry/list': [], 'config/area_registry/list': [] })
+    const module = new URL('./devices/lan-status.mjs', import.meta.url).href
+    const url = 'data:text/javascript,' + encodeURIComponent(`
+        export * from '${module}'
+        import { createLanStatus as create } from '${module}'
+        export const fixture = { binding: { revision: 'fixture', remote: false }, count: 0, asleep: true }
+        export const createPs5Wake = () => ({
+            current: () => fixture.binding, async refresh() {},
+            async wake(target, check) {
+                check()
+                fixture.count++
+                fixture.asleep = false
+                return { status: 'updated', message: '已开机' }
+            }
+        })
+        export const createLanStatus = options => create({ ...options, probe: async () => [
+            { kind: 'ps5', index: 0, status: fixture.asleep ? '待机中' : '已开机', detail: '状态回读',
+                reachable: true, canWake: fixture.asleep },
+        ] })
+    `)
+    const { fixture } = await import(url)
+    const sites = await mockedDashboard(t, 'ps5-fixture', url, ['./devices/lan-status.mjs', './devices/ps5-wake.mjs'],
+        'mock-agent-secret', '', { HOUSEHOLD_LAN_PS5: '1' })
+    const { login, send, fetch } = sites(secure)
+    const cookie = await login()
+    const { sessionStamp } = JSON.parse((await send('/api/session', cookie)).data)
+    const read = async () => JSON.parse((await send('/api/devices', cookie)).data).devices[0]
+    const initial = await read()
+    assert.ok(initial.lanStatus.canWake)
+    const request = { sessionStamp, deviceId: initial.id, operationId: 'console-000000000001', action: 'wake' }
+    const wake = extra => send('/api/devices/control', cookie, 'POST', {}, { ...request, ...extra })
+    assert.equal((await wake({ deviceId: 'stale' })).status, 403)
+    assert.equal((await wake({ host: 'other' })).status, 403)
+    assert.equal((await wake({ sessionStamp: 'old' })).status, 403)
+    assert.equal(fixture.count, 0)
+    assert.equal(JSON.parse((await wake()).data).status, 'updated')
+    assert.equal(JSON.parse((await wake()).data).replayed, true)
+    assert.equal(fixture.count, 1)
+    assert.equal((await read()).lanStatus.status, '已开机')
+    fixture.asleep = true
+    const ask = async message => JSON.parse((await send('/api/chat', cookie, 'POST', {}, { message, sessionStamp })).data)
+    fetch.mock.mockImplementation(async (_, options) => {
+        const { messages, tools } = JSON.parse(options.body)
+        assert.equal(tools.some(t => t.function.name === 'wake_ps5'), !!fixture.binding)
+        const last = messages.at(-1)
+        if (!fixture.binding) return complete({ content: '当前无唤醒工具。' })
+        if (last.role === 'user') return complete({ tool_calls: [{ index: 0, id: 'wake1',
+            type: 'function', function: { name: 'wake_ps5', arguments: '{}' } }] }, 'tool_calls')
+        return complete({ content: JSON.parse(last.content).message })
+    })
+    assert.equal((await ask('我要串流了，帮我叫醒那台游戏机。')).answer, '已开机')
+    assert.equal(fixture.count, 2)
+    fixture.binding = null
+    assert.equal((await wake()).status, 403)
+    assert.equal((await ask('还能唤醒吗？')).answer, '当前无唤醒工具。')
+    assert.equal(fixture.count, 2)
+})
+
+test('PS5 center uses real scoped tools across turns and only a fresh dashboard confirmation can interrupt play', async t => {
+    mockIdentity(t, { get_states: [], get_config: { components: [] }, 'config/device_registry/list': [],
+        'config/entity_registry/list': [], 'config/area_registry/list': [] })
+    const lanModule = new URL('./devices/lan-status.mjs', import.meta.url).href
+    const url = 'data:text/javascript,' + encodeURIComponent(`
+        export * from '${lanModule}'
+        import { createLanStatus as create } from '${lanModule}'
+        export const fixture = { binding: { revision: 'v1', standby: true }, count: 0, game: 'Demo Game' }
+        export const createPs5Wake = () => ({
+            current: () => fixture.binding, async refresh() {},
+            async standby(target, check) {
+                check()
+                fixture.count++
+                return { status: 'updated', message: '主机已待机' }
+            }
+        })
+        export const createPsnDirect = () => ({ revision: () => 'fixture', read: async () => ({
+            status: 'ok', gameTitle: fixture.game, trophies: { platinum: 4, gold: 12, silver: 100, bronze: 200 },
+            accountId: 'private-id', coverUrl: 'http://localhost/unsafe'
+        }) })
+        export const createLanStatus = options => create({ ...options, probe: async () => [
+            { kind: 'ps5', index: 0, status: fixture.count ? '待机中' : '已开机', detail: '状态回读', reachable: true },
+            { kind: 'gateway', index: 0, status: '部分响应', latencyMs: 9, reachable: true }
+        ] })
+    `)
+    const { fixture } = await import(url)
+    const sites = await mockedDashboard(t, 'game-fixture', url, ['./devices/lan-status.mjs', './devices/ps5-wake.mjs',
+        './devices/psn-direct.mjs'], 'mock-agent-secret', '', { HOUSEHOLD_LAN_PS5: '1', HOUSEHOLD_GAME_PSN: '1',
+        HOUSEHOLD_LAN_GATEWAYS: '192.168.50.1' })
+    const { login, send, fetch } = sites(secure)
+    const cookie = await login()
+    const { sessionStamp } = JSON.parse((await send('/api/session', cookie)).data)
+    const headers = { 'x-dashboard-session': sessionStamp }
+    const devices = (await send('/api/devices', cookie)).data
+    assert.doesNotMatch(devices, /private-id|Demo Game/)
+    const [console] = JSON.parse(devices).devices
+    assert.ok(console.lanStatus.gameCenter && console.lanStatus.canStandby)
+    const path = '/api/ps5/center?deviceId=' + console.id
+    const center = async () => JSON.parse((await send(path, cookie, 'GET', headers)).data)
+    assert.equal((await send(path)).status, 401)
+    assert.equal((await send(path, cookie)).status, 403)
+    assert.equal((await send(path + '&x=1', cookie, 'GET', headers)).status, 403)
+    assert.equal((await send(path.replace('center', 'cover'), cookie, 'GET', headers)).status, 403)
+    assert.equal((await center()).psn.gameTitle, fixture.game)
+    const ask = async message => JSON.parse((await send('/api/chat', cookie, 'POST', {}, { message, sessionStamp })).data)
+    const first = '我无法获取游戏信息。'
+    fetch.mock.mockImplementationOnce(async () => complete({ content: first }))
+    assert.equal((await ask('最近玩的是什么？')).answer, first)
+    const calls = ['read_lan_status', 'read_ps5_center', 'read_ps5_center', 'request_ps5_standby']
+    const outputs = []
+    fetch.mock.mockImplementation(async (_, options) => {
+        const { messages, tools } = JSON.parse(options.body)
+        const last = messages.at(-1)
+        if (last.role === 'tool') {
+            assert.doesNotMatch(last.content, /private-id|unsafe|confirmationId|192\.168\./)
+            const data = JSON.parse(last.content)
+            outputs.push(data)
+            if (!data.devices) return complete({ content: data.message ?? data.psn.gameTitle + ' ' + data.psn.trophies.gold })
+            assert.equal(data.devices[1].latencyMs, 9)
+        } else assert.doesNotMatch(JSON.stringify(messages), /Demo Game/)
+        const name = calls.shift()
+        assert.ok(tools.some(t => t.function.name === name))
+        return complete({ tool_calls: [{ index: 0, id: 'game' + calls.length, type: 'function',
+            function: { name, arguments: '{}' } }] }, 'tool_calls')
+    })
+    const reply = await ask('再看一下网络和我现在玩的游戏，还有几个金杯？')
+    assert.equal(reply.answer, 'Demo Game 12')
+    assert.deepEqual(reply.tools, ['read_lan_status', 'read_ps5_center'])
+    assert.equal(outputs[1].network.gateways[0].latencyMs, 9)
+    fixture.game = 'Another Game'
+    assert.equal((await ask('PS5 现在换游戏了吗？')).answer, 'Another Game 12')
+    assert.doesNotMatch((await send('/api/chat/history', cookie)).data, /Demo Game|Another Game/)
+    assert.match((await ask('玩好了，帮我把游戏机切到待机吧。')).answer, /尚未执行/)
+    assert.equal((await center()).pendingStandby, true)
+    const post = (action, operationId, extra = {}) => send('/api/devices/control', cookie, 'POST', {},
+        { sessionStamp, deviceId: console.id, action, operationId, ...extra })
+    const op = 'operation-00000001'
+    assert.equal((await post('standby', op)).status, 403)
+    assert.equal((await post('prepare_standby', op, { extra: true })).status, 403)
+    const { confirmationId } = JSON.parse((await post('prepare_standby', op)).data)
+    assert.ok(confirmationId)
+    assert.equal(fixture.count, 0)
+    assert.equal((await post('standby', op + 'a', { confirmationId: 'other' })).status, 409)
+    assert.equal(JSON.parse((await post('standby', op + 'b', { confirmationId })).data).status, 'updated')
+    assert.equal((await post('standby', op + 'c', { confirmationId })).status, 409)
+    assert.equal(fixture.count, 1)
+    assert.equal((await center()).power.status, '待机中')
+    fixture.binding = null
+    assert.equal((await send(path, cookie, 'GET', headers)).status, 403)
+})
+
 test('HTTPS chat drives camera tools from the model and gives it the results for reasoning and follow-ups', async t => {
     mockIdentity(t)
     const url = 'data:text/javascript,' + encodeURIComponent(
@@ -235,6 +619,13 @@ test('HTTPS chat drives camera tools from the model and gives it the results for
     assert.equal(vision.scene.mock.callCount(), 3)
     assert.equal(upstream.mock.callCount(), 0)
     assert.doesNotMatch(JSON.stringify(requests), /mock-collage|mock-access|mock-voice-secret/)
+    const switched = await send('/api/chat/model', cookie, 'POST', {}, { sessionStamp, provider: 'deepseek', model: 'another' })
+    assert.equal(switched.status, 200)
+    steps.push('普通回答')
+    await ask('刚才的画面呢？')
+    assert.equal(requests.at(-1).model, 'another')
+    assert.ok(!requests.at(-1).tools.some(tool => tool.function.name === 'recall_observation'))
+    assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /蓝色积木/)
     await send('/api/chat', cookie, 'POST', {}, { message: '家里现在有人没' })
     assert.ok(!requests.at(-1).tools.some(tool => /camera|ptz|observation/.test(tool.function.name)))
     assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /已获准使用 inspect_camera|双摄已配对/)
@@ -399,7 +790,7 @@ test('the dashboard rechecks the HA registry, releases its single frame and abor
         assert.equal(abort.mock.callCount(), 1)
     })
 
-function mockIdentity(t) {
+function mockIdentity(t, registry = {}) {
     class IdentitySocket extends EventTarget {
         constructor() {
             super()
@@ -411,6 +802,7 @@ function mockIdentity(t) {
         send(json) {
             const { id, type } = JSON.parse(json)
             if (type === 'auth') return this.queue({ type: 'auth_ok' })
+            if (Object.hasOwn(registry, type)) return this.queue({ type: 'result', id, success: true, result: registry[type] })
             assert.equal(type, 'auth/current_user')
             this.queue({ type: 'result', id, success: true, result: { id: 'alpha', is_admin: true } })
         }
@@ -672,13 +1064,24 @@ test('voice upgrades are origin-bound and stop on logout', { timeout: 10000 }, a
 
 test('personal real-time captions and typed chat share the dashboard transcript in both directions', { timeout: 8000 }, async t => {
     mockIdentity(t)
-    const { send, upgrade, login, fetch } = (await dashboard(t, 'voice-chat-history'))(local)
+    const sites = await dashboard(t, 'voice-chat-history', undefined, undefined, {
+        ...profileEdits('openai', { apiKey: 'mock-voice-chat-key', baseUrl: 'https://mock-voice-chat.invalid/v1',
+            model: 'gpt-5.4-mini', api: 'openai-completions' }),
+    })
+    const { send, upgrade, login, fetch } = sites(local)
     const cookie = await login()
     const { sessionStamp } = JSON.parse((await send('/api/session', cookie)).data)
     const post = (route, body) => send(route, cookie, 'POST', {}, { sessionStamp, ...body })
     const prompts = []
-    const reply = content => fetch.mock.mockImplementationOnce(async (_url, options) => {
-        prompts.push(JSON.parse(options.body).messages)
+    const models = []
+    const reply = content => fetch.mock.mockImplementationOnce(async (url, options) => {
+        const payload = JSON.parse(options.body)
+        prompts.push(payload.messages)
+        models.push(payload.model)
+        if (payload.model === 'gpt-5.4-mini') {
+            assert.equal(url, 'https://mock-voice-chat.invalid/v1/chat/completions')
+            assert.equal(new Headers(options.headers).get('authorization'), 'Bearer mock-voice-chat-key')
+        }
         const event = { choices: [{ index: 0, delta: { content }, finish_reason: 'stop' }] }
         return new Response('data: ' + JSON.stringify(event) + '\n\ndata: [DONE]\n\n',
             { headers: { 'Content-Type': 'text/event-stream' } })
@@ -686,6 +1089,11 @@ test('personal real-time captions and typed chat share the dashboard transcript 
     assert.equal((await post('/api/memories', { action: 'settings', voiceMemory: true })).status, 200)
     reply('选蓝色的纸。')
     assert.equal((await post('/api/chat', { message: '我想折一只纸鹤。' })).status, 200)
+    const route = '/api/chat/model'
+    const selection = { provider: 'openai', model: 'gpt-5.4-mini' }
+    const oldGrant = JSON.parse((await post('/api/voice/memory-access')).data)
+    assert.equal((await post(route, selection)).status, 200)
+    assert.equal(upgrade(cookie, local.origin, path + '?personal=1', oldGrant.protocol).status, 403)
 
     // Simulate the speech provider only. The grant, socket upgrade, text
     // model adapter, archive and history endpoint use their normal paths.
@@ -715,6 +1123,7 @@ test('personal real-time captions and typed chat share the dashboard transcript 
     const { protocol } = JSON.parse((await post('/api/voice/memory-access')).data)
     const call = upgrade(cookie, local.origin, path + '?personal=1', protocol)
     assert.equal(call.status, 101)
+    assert.equal((await post(route, { provider: '', model: '' })).status, 409)
     const emit = (type, fields = {}) => recognition.emit('message', Buffer.from(JSON.stringify({ type, ...fields })))
     emit('session.created')
     emit('session.updated')
@@ -736,6 +1145,7 @@ test('personal real-time captions and typed chat share the dashboard transcript 
     reply('再沿对角线折。')
     assert.equal((await post('/api/chat', { message: '然后呢？' })).status, 200)
     assert.equal(prompts.length, 3)
+    assert.deepEqual(models, ['deepseek-flash', 'gpt-5.4-mini', 'gpt-5.4-mini'])
     assert.match(JSON.stringify(prompts[2]), /先把蓝纸对折.*然后呢/)
     assert.doesNotMatch(JSON.stringify(prompts), /未完成的转写/)
 })

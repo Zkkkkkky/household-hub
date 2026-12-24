@@ -37,7 +37,7 @@ async function inventory(session, signal) {
     return raw
 }
 
-export function createDirectService({ catalog, commands, history, recordAudit, water, onChange = () => {},
+export function createDirectService({ catalog, commands, history, recordAudit, water, lanStatus, onChange = () => {},
     provider = createPhilipsProvider(), readInventory = inventory }) {
     const active = new Set()
     let closed = false
@@ -122,6 +122,22 @@ export function createDirectService({ catalog, commands, history, recordAudit, w
                         { kind: 'control', entityCount: count, source: count ? 'direct' : 'none' },
                         { kind: 'diagnostics', entityCount: 1, source: 'direct' },
                     ] })
+            }
+            const readLan = lanStatus?.reader(session)
+            if (readLan) {
+                for (const device of await readLan({ signal })) {
+                    devices.push({ id: device.id, name: device.name, room: device.room, native: true,
+                        capabilities: [
+                            { kind: 'read', entityCount: device.entities.length, source: 'direct' },
+                            { kind: 'diagnostics', entityCount: 1, source: 'direct' },
+                            ...(device.lanStatus.kind === 'ps5' && readLan.wake ?
+                                [{ kind: 'wake', entityCount: 1, source: 'direct' }] : []),
+                            ...(device.lanStatus.gameCenter ?
+                                [{ kind: 'game_center', entityCount: 1, source: 'direct' }] : []),
+                            ...(device.lanStatus.standbyEnabled ?
+                                [{ kind: 'standby', entityCount: 1, source: 'direct' }] : []),
+                        ] })
+                }
             }
             return { devices, history: history() }
         })

@@ -52,7 +52,7 @@ $bitmap = [Windows.Media.Imaging.BitmapImage]::new([Uri](Join-Path $PSScriptRoot
 $window.Icon = $bitmap
 $ui.Logo.ImageSource = $bitmap
 $state = @{
-    Dashboard = 'unknown'; Assistant = 'unknown'; Seen = $false
+    Dashboard = 'unknown'; Assistant = 'unknown'; Transfers = $null; AndroidBrowserLogin = $null; Seen = $false
     Probe = $null; Next = [DateTime]::MinValue; Revision = 0
     Action = ''; Child = $null; Error = ''; Expected = ''
 }
@@ -98,6 +98,8 @@ function Update-HouseholdPanel {
     $ui.StopServices.Visibility = if ($bothStopped) { 'Collapsed' } else { 'Visible' }
     foreach ($name in 'NavAccounts','NavDevices','NavModel','NavVoice','NavGeneral') { $ui[$name].IsEnabled = !$busy }
     $editor.Apply.IsEnabled = !$busy -and $state.Dashboard -eq 'ready'
+    Update-PanelTransferStatus
+    Update-PanelAndroidBrowserStatus
     $ui.StartServices.IsEnabled = !$busy -and !$bothReady
     $ui.StopServices.IsEnabled = !$busy -and !$bothStopped
     $ui.Progress.IsIndeterminate = $busy
@@ -165,6 +167,8 @@ function Update-HouseholdStatus {
                 $value = $result.$service
                 $state[$service] = if ($value -in 'ready','stopped','unresponsive') { $value } else { 'unknown' }
             }
+            $state.Transfers = $result.Transfers
+            $state.AndroidBrowserLogin = $result.AndroidBrowserLogin
             $state.Seen = $true
             if ($state.Action -eq 'restart' -and !$state.Child) {
                 if ($state.ExitCode -eq 0 -and $state.Dashboard -eq 'ready') {

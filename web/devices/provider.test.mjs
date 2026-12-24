@@ -23,7 +23,7 @@ function snapshot(...rows) {
     ])
 }
 
-function fixture(t, home, { remote, status = 200 } = {}) {
+function fixture(t, home, { remote, status = 200, accessFor } = {}) {
     class Identity extends EventTarget {
         constructor() {
             super()
@@ -58,7 +58,7 @@ function fixture(t, home, { remote, status = 200 } = {}) {
     const invalidate = t.mock.fn()
     const readFresh = t.mock.fn(async () => home)
     const forSession = createProvider({
-        commands, invalidate, readFresh, noteCommand() {}, isApproved: () => true,
+        commands, invalidate, readFresh, accessFor, noteCommand() {}, isApproved: () => true,
         remotePolicy: () => createRemotePolicy({ HOUSEHOLD_REMOTE_CONTROLS: remote }),
     })
     return { session, posts, invalidate, readFresh, commands, runtime: forSession(session), approve: a => forSession(session, a) }
@@ -197,6 +197,74 @@ test('remote controls still require their own allowlist after capability checks'
     await assert.rejects(runtime.callService(command('light.other', 'turn_on')), denied)
     await runtime.callService(command('light.desk', 'turn_on'))
     assert.deepEqual(posts.map(item => item.body), [{ entity_id: 'light.desk' }])
+})
+
+test('a visible HA device can lose control permission between dispatch and execution', async t => {
+    let allowed = true
+    const accessFor = () => ({
+        restricted: true,
+        allows(source, id, module) {
+            assert.equal(source, 'ha')
+            assert.equal(id, deviceId)
+            return module === 'visible' || (module === 'control' && allowed)
+        },
+    })
+    const { commands, runtime, posts } = fixture(t, snapshot(['light.desk', 'off']), { remote: 'light.desk', accessFor })
+    const dispatch = commands.dispatch
+    commands.dispatch = (...args) => {
+        allowed = false
+        return dispatch(...args)
+    }
+    await assert.rejects(runtime.callService(command('light.desk', 'turn_on')), denied)
+    await assert.rejects(runtime.callService(command('light.desk', 'turn_off')), denied)
+    assert.equal(posts.length, 0)
+    commands.dispatch = dispatch
+    allowed = true
+    await runtime.callService(command('light.desk', 'turn_on'))
+    assert.equal(posts.length, 1)
+})
+
+test('HA water presets need visibility and control, and a previous account cannot inherit a new grant', async t => {
+    let withheld = 'visible'
+    const accessFor = () => ({ restricted: true, allows: (source, id, module) => module !== withheld })
+    const { session, runtime, posts } = fixture(t, snapshot(temperature, volume), { accessFor })
+    const send = () => runtime.setWaterPreset(deviceId, { temperatureC: 65 })
+    await assert.rejects(send(), denied)
+    withheld = 'control'
+    await assert.rejects(send(), denied)
+    withheld = null
+    await send()
+    session.sessionStamp = 'replacement'
+    await assert.rejects(send(), denied)
+    assert.equal(posts.length, 1)
+})
+
+test('a direct water preset cannot follow an account switch while reading the appliance', async t => {
+    const home = snapshot(temperature, volume)
+    const { session, commands } = fixture(t, home)
+    session.site.setup = true
+    const device = { ...home.devices[0], philipsDirect: true, id: 'philips_water_sample' }
+    const water = {
+        async read() {
+            session.sessionStamp = 'replacement'
+            return device
+        },
+        write: t.mock.fn(),
+    }
+    const runtime = createProvider({ commands, water, accessFor: () => ({ allows: () => true }) })(session)
+    await assert.rejects(runtime.setWaterPreset(device.id, { temperatureC: 65 }), denied)
+    assert.equal(water.write.mock.callCount(), 0)
+})
+
+test('restricted accounts cannot trigger indirect HA actions even from a stale scene or script list', async t => {
+    const home = snapshot(['scene.home', 'off'], ['script.all', 'off'])
+    const access = { restricted: true, allows: () => true }
+    const { runtime, posts } = fixture(t, home, { accessFor: () => access })
+    for (const id of ['scene.home', 'script.all']) await assert.rejects(runtime.callService(command(id, 'turn_on')), denied)
+    assert.equal(posts.length, 0)
+    access.restricted = false
+    await runtime.callService(command('scene.home', 'turn_on'))
+    assert.equal(posts[0].path, '/api/services/scene/turn_on')
 })
 
 test('a trusted 401 invalidates the access token and snapshot without retrying the POST', async t => {
