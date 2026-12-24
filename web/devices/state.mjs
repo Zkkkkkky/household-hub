@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { isCurrent, requireSession, withHomeAssistant } from '../auth/sessions.mjs'
+import { applyCameraGroups, readCameraGroups } from '../cameras/source-groups.mjs'
 import { memberKey } from '../habit-events.mjs'
 import { currentMember, deviceQueries, normalizeDevices } from '../home-assistant.mjs'
 import { HomeAssistantError, readHomeAssistant } from '../network/ha-client.mjs'
@@ -35,10 +36,21 @@ function changes(before, after) {
   return upserts.length || previous.size || patch.scenes || patch.scripts ? patch : null
 }
 
+function lostVisibility(before, after) {
+  const current = new Map(after.devices.map(device => [device.id, device]))
+  return before.devices.some(device => {
+    const next = current.get(device.id)
+    if (!next || (device.robotVideo && device.robotVideo.vacuumId !== next.robotVideo?.vacuumId)) return true
+    const entities = new Map(next.entities.map(entity => [entity.id, entity]))
+    return device.entities.some(entity => !entities.has(entity.id) ||
+      (entity.visionCamera && !entities.get(entity.id).visionCamera))
+  })
+}
+
 // For member-facing GETs only. Controls, approvals, tools and media opening
 // each require a separate fresh check using the requesting member's grant.
 export function createDeviceState({
-  emit, restrict, onInvalidate, project = value => value, mode = process.env.HOUSEHOLD_DEVICE_SYNC ?? 'poll',
+  emit, restrict, onInvalidate, project = value => value, projectionVersion, mode = process.env.HOUSEHOLD_DEVICE_SYNC ?? 'poll',
   read = readHomeAssistant, subscribe = subscribeHomeState,
   permissionMs = 30_000, calibrationMs = 15 * 60_000, idleMs = 60_000,
   retryDelay = reconnectDelay,
@@ -68,22 +80,25 @@ export function createDeviceState({
     return { epoch: view.epoch, revision: view.revision, syncedAt: view.syncedAt, sourceStatus: view.sourceStatus }
   }
 
-  function publish(view, announce = false) {
+  function visibleSnapshot(view, raw) {
+    const visible = project(normalizeDevices(raw, false, true), raw, view.session)
+    return view.site.remote ? restrict(visible) : visible
+  }
+
+  function publish(view, { announce = false, localOnly = false } = {}) {
     if (!valid(view) || Date.now() >= view.expiresAt) throw refused()
-    const visible = project(normalizeDevices(view.raw, false, true), view.raw)
-    const next = view.site.remote ? restrict(visible) : visible
+    const version = projectionVersion?.(view.session)
+    const next = visibleSnapshot(view, view.raw)
+    if (localOnly) next.updatedAt = view.snapshot.updatedAt
+    applyCameraGroups(next, view.cameraGroups)
     const patch = view.snapshot && changes(view.snapshot, next)
-    if (patch && onInvalidate) {
-      const allowed = new Set(next.devices.flatMap(device => device.entities.map(entity => entity.id)))
-      if (view.snapshot.devices.some(device => device.entities.some(entity => !allowed.has(entity.id)))) {
-        onInvalidate(view.session, 'visibility')
-      }
-    }
+    if (patch && onInvalidate && lostVisibility(view.snapshot, next)) onInvalidate(view.session, 'visibility')
     const previousRevision = view.revision
     if (patch || !view.snapshot) view.revision++
     // A permission probe with no visible change must not advance the UI's
     // device revision or manufacture a state-change event for a hidden entity.
     view.snapshot = { ...next, ...info(view) }
+    view.projectionVersion = version
     if (patch && mode === 'events') {
       counters.changes++
       notify(view, 'devices_changed', {
@@ -100,6 +115,7 @@ export function createDeviceState({
     view.syncedAt = null
     view.expiresAt = 0
     view.snapshot = view.raw = view.states = null
+    view.cameraGroups = null
     view.sourceStatus = sourceStatus
     clearTimeout(view.renew)
     clearTimeout(view.expire)
@@ -311,7 +327,7 @@ export function createDeviceState({
     const full = !permissionOnly || !view.raw || Date.now() - view.lastFull >= calibrationMs
     const queries = full ? fullQueries : permissionQueries
     const checkedAt = Date.now()
-    const [user, ...result] = await withHomeAssistant(session, async token => {
+    const { owner, result, cameraGroups } = await withHomeAssistant(session, async token => {
       if (!valid(view)) throw refused()
       const first = !view.channel && mode === 'events' && Date.now() >= view.retryAt
       if (first) await connect(view, token)
@@ -319,20 +335,25 @@ export function createDeviceState({
       if (full) counters.fullReads++
       else counters.permissionChecks++
       if (!view.channel) counters.pollReads++
-      if (first && view.channel) return view.channel.read(queries)
       // A fresh grant check also detects revocation while the long-running
       // event socket may still carry its original set of permissions.
-      return read(token, queries, '暂时无法同步该成员的设备。', { signal: view.abort.signal })
+      const [user, ...result] = first && view.channel ? await view.channel.read(queries)
+        : await read(token, queries, '暂时无法同步该成员的设备。', { signal: view.abort.signal })
+      const owner = memberKey(currentMember(user).id)
+      if (!valid(view) || (session.owner && session.owner !== owner) || (view.owner && view.owner !== owner)) throw refused()
+      const cameraGroups = full && result[4]?.components?.includes('household_camera')
+        ? await readCameraGroups(token, visibleSnapshot(view, result), view.abort.signal) : null
+      return { owner, result, cameraGroups }
     })
     if (!valid(view)) throw refused()
     if (view.writeVersion !== writeVersion) {
       if (afterWrite) throw new HomeAssistantError('设备正在变化，请稍后刷新。', 503)
       return update(view, false, true)
     }
-    const owner = memberKey(currentMember(user).id)
     if ((session.owner && session.owner !== owner) || (view.owner && view.owner !== owner)) throw refused()
     view.owner = owner
     if (full) {
+      view.cameraGroups = cameraGroups
       view.raw = result
       view.lastFull = checkedAt
     } else {
@@ -347,7 +368,7 @@ export function createDeviceState({
     // module import / member check. Let this short burst share one poll.
     view.reuseUntil = Date.now() + 1_000
     view.expiresAt = checkedAt + permissionMs
-    publish(view, true)
+    publish(view, { announce: true })
     renew(view)
     return view.snapshot
   }
@@ -374,6 +395,9 @@ export function createDeviceState({
     if (!force && !view.pending && !view.dirty && view.snapshot && view.expiresAt > Date.now() &&
         (view.channel || view.reuseUntil > Date.now())) {
       counters.cacheHits++
+      // Reapply account grants and local names to this member's still-valid registry.
+      // This does not extend its permission deadline or require an HA fetch.
+      if (view.projectionVersion !== projectionVersion?.(session)) publish(view, { localOnly: true })
       return view.snapshot
     }
     const result = await waitFor(synchronize(view), signal)

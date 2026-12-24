@@ -36,7 +36,17 @@
             <p id="remote-instructions"></p>
             <strong class="remote-code" id="remote-phone-code" role="status" hidden></strong>
             <p id="remote-error" role="alert" hidden></p>
+            <div id="remote-trust" hidden>
+                <label>
+                    <input id="remote-remember" type="checkbox" autocomplete="off" aria-describedby="remote-trust-help">
+                    信任此电脑，30 天内免重复验证
+                </label>
+                <p id="remote-trust-help">仅限私人电脑。退出登录或锁定账号会取消信任，也可随时在电脑控制后台撤销。</p>
+            </div>
             <button type="button" class="button button-primary" id="remote-authenticate">使用通行密钥登录</button>
+            <a class="button button-secondary" id="remote-browser" href="household://browser-login" hidden>用系统浏览器验证</a>
+            <a class="button button-primary" id="remote-return" rel="noreferrer" hidden>返回家庭管家 App</a>
+            <a class="button button-secondary" id="remote-alternate" rel="noreferrer" hidden>未能返回？尝试直接打开 App</a>
             <p id="remote-help">首次使用，请先在家中登录家庭管家，打开「远程访问」绑定通行密钥。</p>
             <button type="button" id="remote-back" hidden>返回登录</button>
         </section>
@@ -63,6 +73,10 @@
                         管家对话<span class="nav-count" id="nav-count" hidden></span>
                         <span id="proactive-dot" role="img" aria-label="有新建议" hidden></span>
                     </a>
+                    <a class="nav-link" id="transfer-link" href="#transfers" aria-label="文件中转站" hidden>
+                        <svg class="nav-icon line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M3 7v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-9M7 12h10l-2-2m2 6H7l2 2"/></svg>
+                        <span>文件中转<span>站</span></span>
+                    </a>
                     <a class="nav-link" href="#memory">
                         <svg class="nav-icon line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h13v18H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3Zm-3 15a3 3 0 0 1 3-3h13M10 3v8l3-2 3 2V3"/></svg>
                         记忆中心
@@ -74,6 +88,10 @@
                 </nav>
                 <div class="workspace-actions" id="workspace-actions">
                     <span class="connection-label" id="connection-label" role="status">正在检查连接</span>
+                    <button type="button" id="account-open" aria-haspopup="dialog" aria-controls="account-dialog" hidden>
+                        <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a8 5 0 0 1 16 0v2"/></svg>
+                        <span id="account-label"></span>
+                    </button>
                     <a class="button button-primary" id="sign-in" href="/auth/login" hidden>连接 Home Assistant</a>
                     <button type="button" id="remote-open" aria-haspopup="dialog" aria-controls="remote-dialog" hidden>远程访问</button>
                     <button type="button" class="button button-secondary" id="sign-out" aria-label="退出连接" hidden>
@@ -85,6 +103,67 @@
 
         <main class="workspace">
             <h1 id="workspace-title">全屋设备</h1>
+
+            <section id="transfers" aria-labelledby="transfer-title" hidden>
+                <header class="transfer-heading">
+                    <div>
+                        <h1 id="transfer-title">文件中转站</h1>
+                        <p>在家中用同一管家账号登录手机和电脑，即可互传文件。共用账号的人也能查看。</p>
+                    </div>
+                    <div id="transfer-storage" hidden>
+                        <span id="transfer-usage"></span>
+                        <progress id="transfer-meter" aria-label="中转站空间使用量"></progress>
+                    </div>
+                </header>
+                <p id="transfer-unavailable" role="status">正在检查登录状态…</p>
+                <div id="transfer-content" hidden>
+                    <div id="transfer-drop">
+                        <svg class="transfer-illustration" viewBox="0 0 112 86" fill="none" aria-hidden="true">
+                            <g stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2">
+                                <path d="M8 27q0-6 6-6h24l9 10h38q6 0 6 6v35H8Z" fill="var(--surface)"/>
+                                <rect x="45" y="4" width="42" height="53" rx="5" transform="rotate(13 45 4)" fill="var(--surface)"/>
+                                <path d="m53 18 21 5m-23 3 13 3M97 23h10m-5-5v10M8 7h6m-3-3v6"/>
+                                <path d="M8 72 16 41q1-4 6-4h73q6 0 5 6l-8 30q-1 5-7 5H14q-7 0-6-6Z" fill="var(--accent-soft)"/>
+                                <path d="M41 53h24l-6-6m5 15H40l6 6" stroke-width="3"/>
+                            </g>
+                        </svg>
+                        <div>
+                            <h2>上传文件<span>，或拖到这里</span></h2>
+                            <p id="transfer-limits"></p>
+                        </div>
+                        <input type="file" id="transfer-input" multiple hidden>
+                        <button id="transfer-pick" type="button" class="button button-primary" aria-describedby="transfer-limits" disabled>
+                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M3 14v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg>
+                            选择文件
+                        </button>
+                    </div>
+                    <div id="transfer-progress" hidden>
+                        <span id="transfer-current"></span>
+                        <button class="button button-secondary" id="transfer-stop" type="button">取消上传</button>
+                        <progress id="transfer-bar" aria-label="当前文件上传进度" max="100"></progress>
+                    </div>
+                    <p id="transfer-feedback" role="status"></p>
+                    <p id="transfer-error" class="notice notice-error" role="alert" hidden></p>
+                    <div class="transfer-toolbar">
+                        <h2>我的文件 <span id="transfer-count"></span></h2>
+                        <button id="transfer-refresh" class="button button-secondary" type="button">
+                            <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5M20 10a8.3 8.3 0 0 0-15-3M4 14a8.3 8.3 0 0 0 15 3"/></svg>
+                            刷新
+                        </button>
+                    </div>
+                    <ul id="transfer-list"></ul>
+                    <p id="transfer-empty" hidden>还没有文件。上传后，可在另一台设备打开中转站下载。</p>
+                    <dialog id="transfer-dialog" aria-labelledby="transfer-confirm-title" aria-describedby="transfer-confirm-name">
+                        <h2 id="transfer-confirm-title">从中转站删除这个文件？</h2>
+                        <p id="transfer-confirm-name"></p>
+                        <p>删除后，所有设备都无法再从这里下载。已下载的副本会保留。</p>
+                        <div>
+                            <button id="transfer-cancel" class="button button-secondary" type="button" autofocus>取消</button>
+                            <button id="transfer-delete" class="button button-primary" type="button">确认删除</button>
+                        </div>
+                    </dialog>
+                </div>
+            </section>
 
             <section id="memory" aria-labelledby="workspace-title" hidden>
                 <div id="memory-controls" hidden>
@@ -109,9 +188,9 @@
                             <div>
                                 <label class="thinking-switch">
                                     <input class="visually-hidden" id="memory-voice" type="checkbox" role="switch" autocomplete="off" aria-describedby="memory-voice-description">
-                                    <span class="thinking-switch-track" aria-hidden="true"></span>旧版通话使用个人记忆
+                                    <span class="thinking-switch-track" aria-hidden="true"></span>实时通话共用聊天记录
                                 </label>
-                                <p id="memory-voice-description">按住说话和打字共用当前账号的对话和记忆。此开关只影响旧版客户端的独立通话，每次仍需单独授权。</p>
+                                <p id="memory-voice-description">拨打个人通话时，双方的最终转写会保存到本账号的聊天记录，与文字共用上下文和记忆。关闭后已有记录仍保留。共享通话不读写个人记录。按住说话始终与文字共用记录。</p>
                             </div>
                             <div>
                                 <label class="thinking-switch">
@@ -210,7 +289,13 @@
 
             <div class="workbench">
                 <section class="device-board" id="devices" aria-label="全屋设备">
-                    <section class="camera-view home-camera" id="tplink-camera-view" data-state="idle" aria-labelledby="tplink-camera-title" hidden>
+                    <div class="camera-tabs" id="camera-tabs" role="group" aria-label="选择摄像头" hidden>
+                        <button type="button" id="tab-tplink" aria-controls="tplink-camera-view" aria-pressed="true">TP-LINK 双摄</button>
+                        <button type="button" id="tab-home" aria-controls="home-camera-view" aria-pressed="false">家庭摄像头</button>
+                        <button type="button" id="tab-haimababi" aria-controls="haimababi-camera-view" aria-pressed="false" hidden>海马爸比</button>
+                        <button type="button" id="tab-all" aria-controls="tplink-camera-view home-camera-view haimababi-camera-view" aria-pressed="false">全部同屏</button>
+                    </div>
+                    <section class="camera-view home-camera" id="tplink-camera-view" aria-labelledby="tplink-camera-title" hidden>
                         <div class="camera-header">
                             <div class="camera-heading">
                                 <span class="camera-icon" aria-hidden="true"></span>
@@ -218,16 +303,41 @@
                                 <span class="live-badge" id="tplink-camera-live" role="status" hidden>直播中</span>
                             </div>
                             <div class="camera-actions">
-                                <label class="camera-profile" id="tplink-camera-profile">
-                                    <span class="visually-hidden">双摄通道</span>
-                                    <select id="tplink-camera-profiles">
-                                        <option value="1">通道 1 · 主码流</option>
-                                        <option value="2">通道 2 · 主码流</option>
-                                    </select>
-                                </label>
-                                <button class="button button-primary" id="tplink-camera-toggle" type="button">播放</button>
+                                <button class="button" id="tplink-camera-ask" type="button" hidden>问管家</button>
+                                <button class="button button-primary" id="tplink-camera-toggle" type="button">播放双摄</button>
                             </div>
                         </div>
+                        <div class="dual-lenses" id="tplink-lenses" hidden>
+                            <div id="tplink-1-view" class="lens" data-state="idle">
+                                <div class="camera-stage">
+                                    <div class="camera-frame" id="tplink-1-frame"></div>
+                                    <span class="lens-label">通道 1</span>
+                                    <p class="camera-status" id="tplink-1-status" role="status" hidden></p>
+                                    <button class="lens-retry button" type="button" id="tplink-1-toggle" aria-label="重试通道 1" hidden>重试</button>
+                                </div>
+                            </div>
+                            <div id="tplink-2-view" class="lens" data-state="idle">
+                                <div class="camera-stage">
+                                    <div class="camera-frame" id="tplink-2-frame"></div>
+                                    <span class="lens-label">通道 2</span>
+                                    <p class="camera-status" id="tplink-2-status" role="status" hidden></p>
+                                    <button class="lens-retry button" type="button" id="tplink-2-toggle" aria-label="重试通道 2" hidden>重试</button>
+                                </div>
+                            </div>
+                        </div>
+                        <template id="camera-ptz-controls">
+                            <span>云台</span>
+                            <div class="ptz-keys" role="group" aria-label="云台点动">
+                                <button type="button" data-ptz="left" aria-label="向左转动" title="向左转动">←</button>
+                                <button type="button" data-ptz="up" aria-label="向上转动" title="向上转动">↑</button>
+                                <button type="button" data-ptz="stop" aria-label="停止转动" title="停止转动">■</button>
+                                <button type="button" data-ptz="down" aria-label="向下转动" title="向下转动">↓</button>
+                                <button type="button" data-ptz="right" aria-label="向右转动" title="向右转动">→</button>
+                            </div>
+                            <span class="ptz-message" role="status"></span>
+                            <button type="button" class="button ptz-retry" hidden>重新检测</button>
+                        </template>
+                        <div id="tplink-ptz" class="camera-ptz" role="group" aria-labelledby="tplink-camera-title" hidden></div>
                         <div id="child-activity" class="child-activity" hidden>
                             <div class="camera-actions">
                                 <button id="child-ask" type="button" class="button" aria-describedby="child-privacy">看看小朋友</button>
@@ -245,10 +355,6 @@
                             <p id="child-latest" hidden></p>
                             <p id="child-notice" role="status" hidden></p>
                         </div>
-                        <div class="camera-stage">
-                            <div class="camera-frame" id="tplink-camera-frame"></div>
-                            <p class="camera-status" id="tplink-camera-status" role="status" hidden></p>
-                        </div>
                     </section>
                     <section class="camera-view home-camera" id="home-camera-view" data-state="idle" aria-labelledby="home-camera-title" hidden>
                         <div class="camera-header">
@@ -259,15 +365,35 @@
                             </div>
                             <div class="camera-actions">
                                 <label class="camera-profile" id="home-camera-profile" hidden>
-                                    <span class="visually-hidden">视频源</span>
+                                    <span class="visually-hidden">视频源与播放模式</span>
                                     <select id="home-camera-profiles"></select>
                                 </label>
+                                <button class="button" id="home-camera-ask" type="button" hidden>问管家</button>
                                 <button class="button button-primary" id="home-camera-toggle" type="button">播放</button>
                             </div>
                         </div>
                         <div class="camera-stage">
                             <div class="camera-frame" id="home-camera-frame"></div>
                             <p class="camera-status" id="home-camera-status" role="status">点击播放查看实时画面</p>
+                        </div>
+                        <div id="kudouding-ptz" class="camera-ptz" role="group" aria-labelledby="home-camera-title" hidden></div>
+                    </section>
+                    <section class="camera-view home-camera" id="haimababi-camera-view" data-state="idle" aria-labelledby="haimababi-camera-title" hidden>
+                        <div class="camera-header">
+                            <div class="camera-heading">
+                                <span class="camera-icon" aria-hidden="true"></span>
+                                <h2 id="haimababi-camera-title">海马爸比智慧</h2>
+                                <span class="live-badge" id="haimababi-camera-live" role="status" hidden>预览中</span>
+                            </div>
+                            <div class="camera-actions">
+                                <button class="button" id="haimababi-camera-ask" type="button" hidden>问管家</button>
+                                <button class="button button-primary" id="haimababi-camera-toggle" type="button" aria-describedby="haimababi-camera-note">播放</button>
+                            </div>
+                        </div>
+                        <p id="haimababi-camera-note">SC-AI28 · 无声预览，画面可能延迟，请核对时间。</p>
+                        <div class="camera-stage">
+                            <div class="camera-frame" id="haimababi-camera-frame"></div>
+                            <p class="camera-status" id="haimababi-camera-status" role="status">点击播放查看实时画面</p>
                         </div>
                     </section>
                     <div class="overview" id="device-overview" hidden>
@@ -295,7 +421,7 @@
                             </button>
                         </div>
                         <p class="snapshot-time" id="snapshot-time" role="status" hidden></p>
-                        <div class="room-filters" id="room-filters" role="group" aria-label="按房间筛选" hidden></div>
+                        <div class="room-filters" id="room-filters" role="group" aria-label="按房间或设备类型筛选" hidden></div>
                     </div>
                     <p class="notice notice-error" id="device-error" role="alert" hidden></p>
                     <section id="direct-devices" aria-label="直连设备" hidden></section>
@@ -311,8 +437,13 @@
                             <div class="persona-heading">
                                 <h2 id="agent-title">管家对话</h2>
                                 <button type="button" id="persona-open" aria-haspopup="dialog" aria-controls="persona-dialog" title="人格中心" hidden><span class="visually-hidden">人格中心</span></button>
+                                <span id="agent-account" hidden></span>
                             </div>
-                            <p id="agent-status" class="agent-status">正在连接管家</p>
+                            <div class="agent-model">
+                                <span id="agent-status" class="agent-status">正在连接管家</span>
+                                <button type="button" id="model-open" aria-haspopup="dialog" aria-controls="chat-settings"
+                                        aria-describedby="agent-status" hidden>切换模型</button>
+                            </div>
                         </div>
                         <button type="button" id="proactive-open" class="chat-icon" aria-haspopup="dialog" aria-controls="proactive-dialog" title="管家建议" hidden>
                             <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9H9Zm0 3h6m-4 2h2M9 9l3 3 3-3m-3 3v5"/></svg>
@@ -348,12 +479,53 @@
                         </details>
                         <div class="agent-tools" id="agent-tools" hidden>
                             <h3>提醒与工具</h3>
+                            <details class="resident-drawer" id="task-inbox" hidden>
+                                <summary id="task-result-count">我的任务结果</summary>
+                                <div class="resident-list" id="task-results"></div>
+                                <button class="voice-action" type="button" id="task-read">全部标为已读</button>
+                            </details>
                             <details class="resident-drawer" id="patrol-box" hidden>
                                 <summary id="patrol-summary">巡检与主动提醒</summary>
                                 <div class="resident-list" id="patrol-list"></div>
                             </details>
                             <details class="resident-drawer" id="schedule-box" hidden>
                                 <summary id="schedule-summary">定时任务</summary>
+                                <div id="task-options" hidden>
+                                    <p class="resident-item-meta" id="task-status"></p>
+                                    <div class="resident-item-actions">
+                                        <a class="button button-secondary" id="task-push-link" href="household://task-push" hidden>手机通知设置</a>
+                                        <button type="button" class="voice-action" id="task-unlink" hidden>解绑我的全部手机</button>
+                                    </div>
+                                    <details id="task-create">
+                                        <summary>新建个人任务</summary>
+                                        <form id="task-form">
+                                            <label>执行方式
+                                                <select id="task-kind">
+                                                    <option value="agent">自主查询并汇报</option>
+                                                    <option value="reminder">原文提醒</option>
+                                                </select>
+                                            </label>
+                                            <label>内容
+                                                <textarea id="task-goal" rows="3" required maxlength="1500" placeholder="查询当天的天气，结合降雨和温度给出出门建议"></textarea>
+                                            </label>
+                                            <div class="task-times">
+                                                <label>重复
+                                                    <select id="task-repeat">
+                                                        <option value="daily">每天</option>
+                                                        <option value="weekday">周一至周五</option>
+                                                        <option value="once">仅一次</option>
+                                                    </select>
+                                                </label>
+                                                <label>北京时间<input id="task-time" type="time" value="08:00" required></label>
+                                                <label id="task-date-label" hidden>日期<input id="task-date" type="date"></label>
+                                            </div>
+                                            <label id="task-search-label" hidden><input id="task-search" type="checkbox"> 允许把公开检索词发给 Brave Search</label>
+                                            <p class="resident-item-meta" id="task-limits"></p>
+                                            <button class="button button-primary" type="submit">创建任务</button>
+                                        </form>
+                                    </details>
+                                    <p id="task-feedback" class="resident-item-body" role="status"></p>
+                                </div>
                                 <div class="resident-list" id="schedule-list"></div>
                             </details>
                             <details class="resident-drawer" id="plugin-box" hidden>
@@ -371,6 +543,7 @@
                         <div class="agent-welcome" id="agent-welcome">
                             <svg class="welcome-mark" viewBox="0 0 48 48" aria-hidden="true"><use href="#persona-mark"/></svg>
                             <p class="agent-intro" id="agent-intro">想了解家里的什么？</p>
+                            <button class="prompt" id="camera-prompt" type="button" hidden disabled></button>
                             <button class="prompt" id="sample-prompt" type="button" disabled>主卧现在湿度多少，除湿机开着吗？</button>
                             <button class="prompt" type="button" disabled>哪些设备当前不可用？</button>
                             <button class="prompt" type="button" disabled>明天上海会下雨吗？</button>
@@ -382,12 +555,13 @@
                             <button type="button" class="voice-action" id="history-retry">重试</button>
                         </div>
                         <p class="notice agent-notice" id="agent-notice" role="status" hidden></p>
+                        <p class="notice agent-notice" id="account-preference-error" role="status" hidden></p>
                         <div class="voice-feedback" id="voice-feedback" hidden>
                             <span id="voice-status" role="status"></span>
                             <button type="button" class="voice-action" id="voice-cancel">取消</button>
                         </div>
                         <div class="reply-options" id="reply-options" hidden>
-                            <label title="朗读新回复，取消勾选即可停止">
+                            <label id="voice-reply-option" title="朗读新回复，取消勾选即可停止">
                                 <input id="voice-auto" type="checkbox" autocomplete="off" disabled>语音回复
                             </label>
                             <div class="omni-choice" id="omni-choice" hidden>
@@ -397,6 +571,7 @@
                                 </button>
                             </div>
                             <button type="button" class="voice-action" id="speech-stop" hidden>停止朗读</button>
+                            <button type="button" class="voice-action" id="call-open" aria-haspopup="dialog" aria-controls="call-dialog" hidden>实时通话</button>
                         </div>
                         <form class="composer" id="composer">
                             <button class="voice-mic" id="voice-mic" type="button" aria-label="按住说话，松开发送" aria-pressed="false" disabled>
@@ -429,13 +604,13 @@
         <p id="remote-setup-error" role="alert" hidden></p>
         <section id="remote-new" hidden>
             <h3>绑定通行密钥</h3>
-            <p>先用当前 Home Assistant 账号单独授权，再在自己的手机上创建通行密钥。核对两端的校验码后，才能远程访问。</p>
+            <p>先用当前 Home Assistant 账号单独授权，再在自己的手机或电脑上创建通行密钥。核对两端的校验码后，才能远程访问。</p>
             <button type="button" class="button button-primary" id="remote-start">前往授权</button>
         </section>
         <section id="remote-pending" hidden>
             <h3 id="remote-deadline"></h3>
             <div id="remote-share">
-                <p>请用自己的手机打开一次性配对链接。若已在手机上操作，可以直接打开。请勿转发给他人。</p>
+                <p>请用自己的手机或电脑打开一次性配对链接。也可在此设备上直接打开。请勿转发给他人。</p>
                 <input id="remote-link" type="text" aria-label="一次性配对链接" readonly autocomplete="off" spellcheck="false">
                 <div class="remote-actions">
                     <button type="button" class="button button-secondary" id="remote-copy">复制链接</button>
@@ -444,14 +619,14 @@
             </div>
             <div id="remote-check" hidden>
                 <strong class="remote-code" id="remote-local-code"></strong>
-                <p>请核对上方账号和手机上的校验码。只有本人发起、两端一致时才能确认。</p>
+                <p>请核对上方账号和配对设备上的校验码。只有本人发起、两端一致时才能确认。</p>
                 <button type="button" class="button button-primary" id="remote-confirm">校验码一致，确认绑定</button>
             </div>
             <button type="button" id="remote-cancel">取消本次配对</button>
         </section>
         <section id="remote-existing" hidden>
             <h3>已绑定的通行密钥</h3>
-            <p>通行密钥可能在多台设备间同步。手机丢失时，请解除相应绑定。</p>
+            <p>通行密钥可能在多台设备间同步。设备丢失时，请解除相应绑定。</p>
             <ul id="remote-bindings"></ul>
         </section>
         <button type="button" id="remote-refresh">刷新状态</button>
@@ -463,18 +638,96 @@
                 <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
             </button>
         </header>
+        <button id="chat-account-open" class="button button-secondary" type="button" aria-haspopup="dialog" aria-controls="account-dialog" hidden>
+            <span>管家账号</span><span id="chat-account-name"></span>
+        </button>
+        <p id="model-load-error" hidden>模型切换暂时不可用，请刷新看板重试。</p>
+        <details id="model-picker" hidden>
+            <summary>对话模型<span id="model-current"></span></summary>
+            <form id="model-form" method="dialog" autocomplete="off">
+                <label>服务商<select id="model-provider"></select></label>
+                <label>模型版本<select id="model-version"></select></label>
+                <label id="model-custom-field" hidden>模型 ID
+                    <input id="model-custom" maxlength="160" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="填写完整模型 ID">
+                </label>
+                <p id="model-setup">未配置的服务商需先在电脑的「管家配置 → 对话模型」中填写密钥并重启看板。</p>
+                <p id="model-scope">下条消息和下次通话起，对话上下文将发给所选服务商。仅本次登录有效，同一登录的标签页共用。</p>
+                <div>
+                    <button type="button" class="button button-secondary" id="model-reset">跟随电脑默认</button>
+                    <button type="submit" class="button button-primary" id="model-apply">应用切换</button>
+                </div>
+                <p id="model-status" role="status"></p>
+            </form>
+        </details>
         <label class="thinking-switch" title="切换后用于下一条发送的消息">
             <span>思考模式</span>
             <input class="visually-hidden" id="thinking-mode" type="checkbox" role="switch" autocomplete="off" disabled>
             <span class="thinking-switch-track" aria-hidden="true"></span>
         </label>
         <p id="speech-notice">按住说话，松开后由云端识别并发送，上滑松手可取消。转写和打字共用当前账号的对话、记忆和设备权限。勾选语音回复后，云端语音服务会收到需要朗读的回复正文。</p>
-        <p id="vision-notice">说“帮我看看摄像头”就能查看实景。普通看图每次会把一帧画面和问题发给云端看图服务。<span id="child-vision-info" hidden>查看小朋友活动时，管家会把双摄的短时拼图发给阿里云千问，按调用计费。</span></p>
+        <p id="vision-notice" hidden>
+            <span id="vision-basic-info" hidden>管家可按需查看或对照已授权的摄像头。画面发给阿里云千问，观察文字交给当前对话模型推理，两个模型都可能按次计费。管家不保存图片。</span>
+            <span id="vision-followup-info" hidden>观察摘要只在本次会话内存中保留 <span id="vision-minutes"></span> 分钟，期间可以追问。</span>
+            <span id="vision-once-info" hidden>本轮可看图，不为后续追问保留摘要。</span>
+            <span id="vision-ptz-info" hidden></span>
+        </p>
         <p>消息和相关记忆会发给所选模型。<span class="local-only">设备排障还会发送设备状态、日志摘要和厂商错误码。</span></p>
         <p>管家直接向 <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> 查询指定城市或默认城市的天气。查询会发送城市名和对应的城市坐标，不读取家庭位置。</p>
         <button type="button" id="system-open" class="button button-secondary" aria-haspopup="dialog" aria-controls="system-dialog" hidden>运行状态与摄像头</button>
         <button type="button" id="remote-chat-open" class="button button-secondary" aria-haspopup="dialog" aria-controls="remote-dialog" hidden>远程访问</button>
         <button id="chat-sign-out" type="button" hidden>退出连接</button>
+    </dialog>
+    <dialog id="account-dialog" aria-labelledby="account-title" aria-describedby="account-hint">
+        <div id="account-brand" hidden>
+            <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 48 48"><use href="#persona-mark"/></svg></span>
+            家庭管家
+        </div>
+        <header>
+            <h2 id="account-title">管家账号</h2>
+            <button id="account-close" class="chat-icon" type="button" aria-label="关闭管家账号">×</button>
+        </header>
+        <strong id="account-current" hidden></strong>
+        <p id="account-hint"></p>
+        <p id="remote-computer-status" hidden></p>
+        <section id="phone-panel" hidden>
+            <p id="phone-status" role="status"></p>
+            <button id="phone-open" type="button" class="button button-secondary" aria-haspopup="dialog" aria-controls="phone-dialog" hidden>信任这台手机</button>
+            <button id="phone-exit" type="button" class="button button-secondary" hidden>退出并取消信任</button>
+        </section>
+        <form id="account-form" method="dialog" hidden>
+            <label id="account-name-field">账号名
+                <input id="account-name" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+            </label>
+            <label id="account-old-field">当前密码
+                <input id="account-old" name="current-password" type="password" autocomplete="current-password" required>
+            </label>
+            <label><span id="account-password-label">密码</span>
+                <input id="account-password" name="password" type="password" autocomplete="current-password" required>
+            </label>
+            <label id="account-confirm-field">确认密码
+                <input id="account-confirm" name="confirmation" type="password" autocomplete="new-password" required>
+            </label>
+        </form>
+        <p id="account-error" role="alert" hidden></p>
+        <div id="account-actions">
+            <button id="account-submit" class="button button-primary" type="submit" form="account-form" hidden>登录</button>
+            <button id="account-lock" class="button button-primary" type="button" hidden>锁定并切换账号</button>
+            <button id="account-password-change" class="button button-secondary" type="button" hidden>修改密码</button>
+            <button id="account-back" class="button button-secondary" type="button" hidden>返回我的账号</button>
+            <button id="account-retry" class="button button-secondary" type="button" hidden>重新加载</button>
+            <button id="account-exit" class="button button-secondary" type="button" hidden>退出设备连接</button>
+        </div>
+    </dialog>
+    <dialog id="phone-dialog" aria-labelledby="phone-title" aria-describedby="phone-account phone-hint">
+        <h2 id="phone-title">信任这台手机？</h2>
+        <strong id="phone-account"></strong>
+        <p id="phone-hint">以后打开 App 即可自动登录此账号。请只在本人手机上开启，能解锁这台手机的人也能访问你获准查看的家庭设备。</p>
+        <p>退出或锁定账号会取消此入口的信任。手机丢失时，可在电脑的「账号中心 → 可信手机」撤销。</p>
+        <p id="phone-error" role="alert" hidden></p>
+        <div>
+            <button id="phone-accept" type="button" class="button button-primary">信任并保持登录</button>
+            <button id="phone-skip" type="button" class="button button-secondary" autofocus>仅本次登录</button>
+        </div>
     </dialog>
     <dialog id="resume-check" aria-labelledby="resume-status">
         <p id="resume-status" role="status">正在核对登录…</p>
@@ -596,6 +849,28 @@
         </form>
     </dialog>
 
+    <dialog id="call-dialog" aria-labelledby="call-title">
+        <header>
+            <h2 id="call-title">实时通话</h2>
+            <button type="button" class="chat-icon" id="call-close" aria-label="关闭通话窗口" autofocus>×</button>
+        </header>
+        <div id="omni-bar">
+            <div id="call-guidance">
+                <p id="call-privacy"></p>
+                <p>共享通话仅使用家庭共享记忆，不读取或保存个人聊天记录。</p>
+            </div>
+            <div id="call-captions" role="log" aria-label="本次通话字幕"></div>
+            <p id="omni-status" role="status"></p>
+            <div class="call-actions">
+                <div id="omni-memory">
+                    <button id="omni-personal" class="button button-primary" type="button" aria-describedby="call-privacy">个人通话</button>
+                </div>
+                <button id="omni-mute" class="button button-secondary" type="button" hidden>静音</button>
+                <button id="omni-toggle" class="button button-secondary" type="button"><span id="omni-label">共享通话</span></button>
+            </div>
+        </div>
+    </dialog>
+
     <dialog class="omni-dialog" id="omni-dialog" aria-labelledby="omni-dialog-title">
         <header>
             <h2 id="omni-dialog-title">选择回复音色</h2>
@@ -634,7 +909,7 @@
                 </div>
                 <div class="camera-actions">
                     <label class="camera-profile" id="camera-profile" hidden>
-                        <span class="visually-hidden">视频源</span>
+                        <span class="visually-hidden">视频源与播放模式</span>
                         <select id="camera-profiles"></select>
                     </label>
                     <button class="button button-primary" id="camera-toggle" type="button">播放</button>

@@ -88,3 +88,87 @@ test('rejects non-LAN targets before launching any process', async () => {
     assert.ok(['10.0.0.1', '172.16.0.1', '172.31.1.1', '192.168.0.1'].every(localAddress))
     assert.equal(calls.length, 0)
 })
+
+function ptzFixture() {
+    const ready = Promise.withResolvers()
+    const writes = []
+    const launch = (exe, args, options) => {
+        const worker = Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(), stdout: new PassThrough(),
+            finish(reply, exit = 0) {
+                this.stdout.end(JSON.stringify(reply))
+                this.emit('close', exit)
+            },
+            kill() { this.finish({}, 1) },
+        })
+        worker.stdin.on('data', bytes => writes.push(bytes.toString()))
+        ready.resolve({ exe, args, options, worker })
+        return worker
+    }
+    const vault = { async load() { return { ...config, extra: 'private' } } }
+    const provider = createTplinkProvider({ vault, launch, storage: fileURLToPath(import.meta.url) })
+    return { provider, writes, ready: ready.promise, version: provider.version() }
+}
+
+test('PTZ status uses a private pipe, fixed operation, timeout and sanitized response', async () => {
+    const { provider, version, writes, ready } = ptzFixture()
+    const status = provider.ptz('status', version)
+    const { worker, ...processOptions } = await ready
+    assert.match(processOptions.args.at(-1), /tplink_ptz\.py$/)
+    assert.deepEqual(JSON.parse(writes[0]), { ...config, action: 'status' })
+    assert.equal(processOptions.options.timeout, 12000)
+    assert.equal(processOptions.options.stdio[2], 'ignore')
+    assert.ok(!JSON.stringify(processOptions).includes(config.password))
+    const result = { supported: true, method: 'relative', axes: ['pan', 'tilt'] }
+    worker.finish({ ...result, token: 'private' })
+    assert.deepEqual(await status, result)
+    assert.equal(writes.length, 1)
+})
+
+test('movement and stop only proceed after a fresh authorization check', async () => {
+    for (const action of ['up', 'down', 'left', 'right', 'stop']) {
+        const { provider, version, writes, ready } = ptzFixture()
+        const operation = provider.ptz(action, version)
+        const { worker } = await ready
+        assert.deepEqual(JSON.parse(writes[0]), { ...config, action })
+        worker.stdout.write('REA')
+        assert.equal(writes.length, 1)
+        worker.stdout.write('DY\n')
+        assert.deepEqual(writes.slice(1), ['GO\n'])
+        worker.finish({ ok: true, extra: 'private' })
+        assert.deepEqual(await operation, { ok: true })
+    }
+})
+
+test('a cancelled or stale PTZ request cannot authorize a step', async () => {
+    const { provider, version, writes, ready } = ptzFixture()
+    await assert.rejects(provider.ptz('zoom', version), { code: 'invalid' })
+    await assert.rejects(provider.ptz('up', 'old'), { code: 'changed' })
+    await assert.rejects(provider.ptz('up', version, AbortSignal.abort()), { code: 'cancelled' })
+    assert.equal(writes.length, 0)
+    const abort = new AbortController()
+    const operation = provider.ptz('up', version, abort.signal)
+    await ready
+    abort.abort()
+    await assert.rejects(operation, { code: 'cancelled' })
+    assert.equal(writes.length, 1)
+})
+
+test('PTZ errors are sanitized, an unconfirmed step is never replayed', async () => {
+    for (const reply of [{ error: 'auth' }, { error: config.password }, { ok: true },
+        { supported: true, method: 'continuous', axes: ['pan', 'tilt'] }]) {
+        const { provider, version, ready } = ptzFixture()
+        const status = provider.ptz('status', version)
+        const { worker } = await ready
+        worker.finish(reply)
+        await assert.rejects(status, error =>
+            !error.message.includes(config.password) && error.code === (reply.error === 'auth' ? 'auth' : 'unavailable'))
+    }
+    const { provider, version, writes, ready } = ptzFixture()
+    const result = provider.ptz('left', version)
+    const { worker } = await ready
+    worker.stdout.write('READY\n')
+    worker.finish({}, 1)
+    await assert.rejects(result, { code: 'unconfirmed' })
+    assert.equal(writes.length, 2)
+})

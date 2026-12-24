@@ -40,6 +40,11 @@ body.remote :is(.nav-link[href="#capabilities"], .nav-link[href="#memory"], #too
     line-height: 1.65;
 }
 #remote-entry #remote-help { margin: 20px 0 0; font-size: .82rem; }
+#remote-trust { margin: 0 0 18px; padding: 10px 14px 14px; border-radius: 14px; background: var(--canvas); }
+#remote-trust label { display: flex; align-items: center; gap: 9px; min-height: 42px; font-size: .9rem; font-weight: 600; cursor: pointer; }
+#remote-remember { flex: none; margin: 0; width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+#remote-entry #remote-trust-help { margin: 0 0 0 27px; font-size: .8rem; }
+#account-dialog #remote-computer-status { color: var(--accent); }
 #remote-entry #remote-error, #remote-dialog #remote-setup-error, #remote-dialog .remote-unlink { color: var(--danger, #ac343f); }
 #remote-open, #remote-back, #remote-cancel, #remote-refresh, .remote-unlink {
     flex: none;
@@ -75,6 +80,8 @@ body.remote :is(.nav-link[href="#capabilities"], .nav-link[href="#memory"], #too
     font-size: 1rem;
 }
 #remote-entry .button, #remote-dialog .button, #remote-chat-open { width: 100%; min-height: 44px; }
+#remote-entry a.button { text-decoration: none; }
+#remote-browser, #remote-alternate { margin-top: 12px; }
 .remote-actions { flex-wrap: wrap; }
 .remote-actions .button { flex: 1 0 115px; }
 .remote-code {

@@ -46,17 +46,6 @@
 .memory-settings-grid .thinking-switch { font-size: .92rem; color: var(--ink); }
 .memory-settings-grid p { margin: 0; color: var(--muted); font-size: .86rem; line-height: 1.65; }
 .memory-settings-grid p + p { margin-top: 6px; }
-#omni-memory {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 40px;
-    line-height: 1.5;
-    color: var(--ink);
-    cursor: pointer;
-}
-#omni-personal { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); flex: none; }
 .memory-filters { grid-template-columns: minmax(150px, 1fr) repeat(2, minmax(120px, 165px)) auto auto; margin-top: 16px; }
 .memory-info, .memory-meta, .memory-badges {
     display: flex;

@@ -1,6 +1,6 @@
-import { classifyControlTargets, createHouseholdTools, sanitizeControlParams } from './agent.mjs'
+import { classifyControlTargets, createHouseholdTools, presetFailureMessage, sanitizeControlParams } from './agent.mjs'
 
-export const controlTools = new Set(['control_home_device', 'set_home_target_humidity', 'set_water_dispenser_preset'])
+export const controlTools = new Set(['control_home_device', 'set_home_target_humidity', 'set_water_dispenser_preset', 'wake_ps5'])
 
 // The speech transcript comes from a separate recognizer. Use it to corroborate
 // the model's request, never to construct an arbitrary HA service call.
@@ -51,7 +51,7 @@ function spokenNumber(word) {
     return String(result + digit)
 }
 
-function commandText(transcript) {
+export function commandText(transcript) {
     const text = normalize(transcript)
         .replace(/^(?:你好[,。]?|管家[,。]?|小管家[,。]?)*/u, '')
         .replace(/^(?:能不能|可不可以|能否|可以)(?=帮我|把|将)/u, '')
@@ -139,7 +139,7 @@ export async function executeVoiceControl({ call, args, transcript, getDevices, 
     if (!text) return { status: 'not_requested' }
     let snapshot
     try {
-        snapshot = await getDevices({ signal })
+        snapshot = await getDevices({ signal, philipsOnly: call.name === 'set_water_dispenser_preset' })
     } catch {
         return { status: 'unavailable' }
     }
@@ -200,7 +200,7 @@ export async function executeVoiceControl({ call, args, transcript, getDevices, 
 export function controlMessage(result) {
     const target = [result.room, result.device || result.name].filter(Boolean).join(' · ')
     const messages = {
-        updated: 'Home Assistant 已确认设置生效。',
+        updated: result.philipsDirect ? '已从净水器回读预设，出水仍需在机器上按键。' : 'Home Assistant 已确认设置生效。',
         already_set: '已经是这个状态，无需重复操作。',
         submitted: '指令已提交，设备状态尚未确认。',
         pending_confirmation: '请在「待确认操作」中核对并批准，尚未执行。',
@@ -216,7 +216,10 @@ export function controlMessage(result) {
         unavailable: '设备暂不可用，请检查连接。',
         permission_denied: '当前账号无权执行此操作。',
         busy: '该设备正在处理其他指令。',
+        rejected: '设备未接受本次操作。',
+        unsupported: '设备不支持这项操作或档位。',
     }
-    const message = messages[result.status] ?? '未执行，请再说一次房间、设备和具体操作。'
+    const detail = result.philipsDirect ? result.waterStatus || presetFailureMessage(result.status) : undefined
+    const message = detail ?? messages[result.status] ?? '未执行，请再说一次房间、设备和具体操作。'
     return target ? target + ' · ' + message : message
 }

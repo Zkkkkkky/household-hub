@@ -1,5 +1,6 @@
 const capabilities = [
     ['read', '读取'], ['control', '控制'], ['video', '视频'], ['diagnostics', '诊断'], ['automation', '自动化'],
+    ['game_center', '游戏中心'], ['wake', '待机唤醒'], ['standby', '确认后待机'],
 ]
 const sources = { ha: 'HA', direct: '直连', mixed: 'HA 与直连', partial: '部分冻结', frozen: '已冻结', none: '未映射' }
 const comparisons = { matched: '一致', unstable: 'HA 读数变化', value: '水量不同',
@@ -126,10 +127,11 @@ function deviceReport(device, change, opened) {
     row.open = opened
     const suffix = pilot ? ' · 预设水量 ' + (routes[pilot.mode] ?? '待核实') : ''
     row.append(node('summary', title(device) + suffix), node('p', '管家编号 ' + device.id),
-        node('p', 'HA 编号 ' + device.haDeviceId))
+        node('p', device.native ? '管家直连 · 在 Windows 管家配置中管理授权' : 'HA 编号 ' + device.haDeviceId))
     const list = node('dl')
     for (const [kind, label] of capabilities) {
         const item = device.capabilities.find(c => c.kind === kind)
+        if (!item && ['wake', 'standby', 'game_center'].includes(kind)) continue
         const pair = node('div')
         const value = item ? (sources[item.source] ?? '待核实') + ' · ' + item.entityCount + ' 个实体' : '未接入'
         pair.append(node('dt', label), node('dd', value))
@@ -306,6 +308,7 @@ export function createCatalog({ byId, jsonRequest, session }) {
     }
     async function load() {
         clearDirect()
+        if (session()?.philipsDirect) return
         const job = board = start()
         if (!job) return
         try {

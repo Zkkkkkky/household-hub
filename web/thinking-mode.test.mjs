@@ -1,3 +1,4 @@
+import { testAccountPanel } from './account-test-helpers.mjs'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
@@ -7,6 +8,7 @@ import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import test from 'node:test'
 import { agentStatus } from './agent.mjs'
+import { profileEdits } from './model-profiles.mjs'
 import { memberKey } from './habit-events.mjs'
 
 const dashboard = 'http://127.0.0.1:18765'
@@ -55,12 +57,14 @@ async function dashboardRequests(t, module = './server.mjs') {
         }
     }
 
-    return (url, { cookie, body, accept } = {}) => {
+    return (url, { cookie, body, accept, stamp } = {}) => {
         const request = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : [])
         request.url = url
+        request.socket = { remoteAddress: '127.0.0.1' }
         request.method = body ? 'POST' : 'GET'
         request.headers = { host: new URL(dashboard).host, origin: dashboard }
         if (cookie) request.headers.cookie = cookie
+        if (stamp) request.headers['x-dashboard-session'] = stamp
         if (body) request.headers['content-type'] = 'application/json'
         if (accept) request.headers.accept = accept
 
@@ -237,6 +241,9 @@ test('chat switches reasoning per message and streams it ahead of the device ans
     assert.doesNotMatch(initialText, /"type":"result"/)
     const concurrent = await chat({ message: '另一条请求', thinking: false }).complete
     assert.equal(concurrent.status, 409)
+    const { sessionStamp } = JSON.parse((await send('/api/session', { cookie }).complete).text)
+    const switching = await send('/api/chat/model', { cookie, body: { sessionStamp, provider: 'deepseek', model: 'another' } }).complete
+    assert.equal(switching.status, 409)
     releaseToolCall.resolve()
     const streamed = await thinking.complete
     assert.equal(streamed.status, 200)
@@ -270,7 +277,7 @@ test('chat switches reasoning per message and streams it ahead of the device ans
     assert.equal(typeof JSON.parse(failed.text).error, 'string')
 })
 
-async function memoryDashboard(t, module) {
+async function memoryDashboard(t, module, settings = {}) {
     const root = mkdtempSync(join(tmpdir(), 'household-members-'))
     t.after(() => rmSync(root, { recursive: true, force: true }))
     const env = {
@@ -278,6 +285,7 @@ async function memoryDashboard(t, module) {
         HOUSEHOLD_AGENT_BASE_URL: new URL(provider).origin, HOUSEHOLD_AGENT_API_KEY: 'sk-offline-members',
         HOUSEHOLD_PERSONA_DIR: join(root, 'persona'),
         HOUSEHOLD_PLUGINS_DIR: join(root, 'plugins'), HOUSEHOLD_SKILLS_DIR: join(root, 'skills'),
+        ...settings,
     }
     for (const [key, value] of Object.entries(env)) {
         const previous = process.env[key]
@@ -330,17 +338,229 @@ async function memoryDashboard(t, module) {
         const callback = await send('/auth/callback?state=' + state + '&code=' + account,
             { cookie: start.headers.getSetCookie()[0].split(';')[0] }).complete
         assert.equal(callback.headers.get('location'), '/#memory')
-        const cookie = callback.headers.getSetCookie().find(item => item.startsWith('household_session=')).split(';')[0]
-        const { sessionStamp } = JSON.parse((await send('/api/session', { cookie }).complete).text)
+        let cookie = callback.headers.getSetCookie().find(item => item.startsWith('household_session=')).split(';')[0]
+        let { sessionStamp } = JSON.parse((await send('/api/session', { cookie }).complete).text)
         return async (path = '/api/memories', body, status = 200) => {
             if (body && path !== '/api/devices/control') body = { sessionStamp, ...body }
-            const result = await send(path, { cookie, body }).complete
+            const result = await send(path, { cookie, body, stamp: path === '/api/session' ? undefined : sessionStamp }).complete
             assert.equal(result.status, status, path + ' ' + result.text)
-            return JSON.parse(result.text)
+            const data = JSON.parse(result.text)
+            if (status === 200 && path === '/api/session') sessionStamp = data.sessionStamp
+            if (status === 200 && path === '/api/account' && body && body.action !== 'preferences') {
+                const old = cookie
+                cookie = result.headers.getSetCookie().find(item => item.startsWith('household_session=')).split(';')[0]
+                assert.notEqual(cookie, old)
+                assert.notEqual(data.sessionStamp, sessionStamp)
+                assert.equal((await send('/api/chat/history', { cookie: old }).complete).status, 401)
+                sessionStamp = data.sessionStamp
+            }
+            return data
         }
     }
     return { send, login, completions, ha }
 }
+
+test('model selection stays on the current login and the next Pi turn uses its own credential and tool result', async t => {
+    const model = 'gpt-6.3-astra'
+    const baseUrl = 'https://offline-model.invalid/v1'
+    const profile = { provider: 'openai', model }
+    const { send, login, completions } = await memoryDashboard(t, './server.mjs?model-selection', {
+        HOUSEHOLD_AGENT_PROVIDER: 'deepseek', HOUSEHOLD_AGENT_MODEL: 'deepseek-flash',
+        ...profileEdits('openai', { api: 'openai-completions', model: 'gpt-5.4-mini', baseUrl, apiKey: 'mock-provider-secret' }),
+    })
+    const previousFetch = globalThis.fetch
+    const requests = []
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (url !== baseUrl + '/chat/completions') return previousFetch(url, options)
+        assert.equal(new Headers(options.headers).get('Authorization'), 'Bearer mock-provider-secret')
+        const payload = JSON.parse(options.body)
+        requests.push(payload)
+        if (payload.model === 'missing') return Response.json({ error: { message: 'bad model' } }, { status: 404 })
+        const result = payload.messages.findLast(message => message.role === 'tool')
+        if (result) {
+            const { result: total } = JSON.parse(result.content)
+            return providerStream([], [{ content: '算出来是' + total }, 'stop'])
+        }
+        return providerStream([], [{ tool_calls: [{ index: 0, id: 'call_calc', type: 'function',
+            function: { name: 'calculate', arguments: JSON.stringify({ expression: '48+19' }) } }] }, 'tool_calls'])
+    })
+    const route = '/api/chat/model'
+    assert.equal((await send(route, { body: profile }).complete).status, 401)
+    const first = await login('alpha')
+    const another = await login('alpha')
+    const account = await first('/api/account')
+    const openAI = account.agentChoices.find(row => row.id === 'openai')
+    assert.equal(openAI.configured, true)
+    assert.equal(openAI.model, 'gpt-5.4-mini')
+    assert.ok(openAI.models.includes(model))
+    assert.doesNotMatch(JSON.stringify(account), /mock-provider-secret|offline-model|sk-offline|apiKey|baseUrl/)
+    await first(route, { ...profile, sessionStamp: 'stale' }, 409)
+    await first(route, { ...profile, baseUrl: 'https://another.invalid' }, 400)
+    await first(route, { ...profile, model: 'bad model' }, 400)
+    await first(route, { ...profile, provider: 'anthropic' }, 403)
+    await first('/api/chat', { message: '我有48张纸。' })
+    const selected = await first(route, profile)
+    assert.equal(selected.agentOverride, true)
+    assert.equal(selected.callModel, model)
+    assert.equal((await first('/api/session')).agentProvider, 'openai')
+    assert.equal((await another('/api/session')).agentProvider, 'deepseek')
+    const result = await first('/api/chat', { message: '又买了19张，总共有多少？' })
+    assert.equal(result.answer, '算出来是67')
+    assert.deepEqual(result.tools, ['calculate'])
+    assert.equal(requests.length, 2)
+    assert.equal(requests[0].model, model)
+    assert.equal(requests[0].reasoning_effort, 'low')
+    assert.match(JSON.stringify(requests[0].messages), /我有48张纸.*历史对话结束.*又买了19张/)
+    await first(route, { ...profile, model: 'missing' })
+    await first('/api/chat', { message: '现在呢？' }, 502)
+    assert.equal(completions.length, 1, 'never forward a failed request to another provider')
+    const reset = await first(route, { provider: '', model: '' })
+    assert.equal(reset.agentOverride, false)
+    assert.equal(reset.agentModel, 'deepseek-flash')
+    await first('/api/chat', { message: '之前算完了吗？' })
+    assert.match(JSON.stringify(completions.at(-1).messages), /算出来是67.*之前算完了吗/)
+})
+
+test('personal task routes enforce ownership, isolate results and require the LAN TLS listener for enrollment', async t => {
+    const { login } = await memoryDashboard(t, './server.mjs?personal-tasks')
+    const first = await login('alpha')
+    const second = await login('beta')
+    const list = '/api/schedules'
+    const push = '/api/task-push'
+    const action = '/api/schedules/action'
+    const opts = { scheduleKind: 'once', delayMinutes: 30, title: '个人待办', message: '领取包裹' }
+    const { schedule, tasks } = await first(list, { ...opts, owner: 'beta', taskType: 'reminder' })
+    assert.equal(tasks.phoneSite, false)
+    assert.ok(tasks.agentEnabled)
+    await first(push, { action: 'subscribe' }, 403)
+    await first('/api/task-feed', { wait: false, after: 0 }, 403)
+    await first(list, { ...opts, taskType: 'agent', sessionStamp: 'stale' }, 400)
+    await first(list, { ...opts, taskType: 'agent', webSearch: true }, 400)
+    const agent = await first(list, { ...opts, taskType: 'agent', message: '计算二加三' })
+    assert.equal(agent.schedule.taskType, 'agent')
+    assert.equal(agent.schedules.length, 2)
+    await second(list)
+    for (const id of [schedule.id, agent.schedule.id]) {
+        for (const op of ['run_now', 'delete', 'disable', 'enable']) {
+            await second(action, { id, action: op }, 403)
+        }
+    }
+    const run = await first(action, { id: schedule.id, action: 'run_now' })
+    assert.equal(run.tasks.results[0].summary, opts.message)
+    assert.equal(run.tasks.results[0].seen, false)
+    const read = await first(push, { action: 'read', through: run.tasks.results[0].id })
+    assert.equal(read.tasks.results[0].seen, true)
+    const other = await second(list)
+    assert.deepEqual(other.schedules, [])
+    assert.deepEqual(other.tasks.results, [])
+    assert.deepEqual((await first('/api/patrol')).events, [])
+    const report = await first(action, { id: agent.schedule.id, action: 'run_now' })
+    assert.equal(report.tasks.results[0].status, 'error', 'the mock model returned no evidence')
+    assert.doesNotMatch(JSON.stringify(report), /member:|task_grant|session_hash|mock-access/)
+    await first(action, { id: agent.schedule.id, action: 'delete' })
+    assert.equal((await first(list)).schedules.length, 1)
+})
+
+test('two assistant logins on a shared HA identity isolate archives, preferences, learning and live sessions', async t => {
+    const panel = testAccountPanel(t)
+    const { login, send, completions, ha } = await memoryDashboard(t, './server.mjs?assistant-logins')
+    const api = '/api/account'
+    const history = '/api/chat/history'
+    const one = { name: '小禾', password: 'demo-key-one' }
+    const two = { name: '小满', password: 'demo-key-two' }
+    assert.equal((await send(api).complete).status, 401)
+    const home = await login('alpha')
+    const tablet = await login('alpha')
+    assert.equal((await tablet(api)).protected, false)
+    assert.equal((await home(api)).canCreate, undefined)
+    await home('/api/chat', { message: '我喜欢喝45度的水' })
+    await home('/api/memories', { action: 'settings', voiceMemory: true, habitLearning: false })
+    await home('/api/proactive', { action: 'settings', frequency: 'off' })
+    const prefs = { voice: 'Sunny', autoSpeak: true, thinking: true }
+    await home(api, { action: 'preferences', preferences: prefs })
+    await home('/api/chat/model', { provider: 'deepseek', model: 'previous-model' })
+    await home(api, { action: 'create', ...one }, 403)
+    await panel({ op: 'create', ...one })
+    const locked = await home('/api/session')
+    assert.equal(locked.agentChoices, undefined)
+    assert.equal(locked.agentOverride, false)
+    await home('/api/chat/model', { provider: 'deepseek', model: 'other-model' }, 403)
+    const profile = await home(api, { action: 'login', ...one })
+    assert.equal(profile.name, one.name)
+    assert.deepEqual(profile.preferences, prefs)
+    assert.doesNotMatch(JSON.stringify(profile), /password|demo-key|member:|verifier|salt/)
+    assert.equal((await home(history)).turns.length, 2)
+    await tablet(history, undefined, 401) // stale tab, even on the same HA login
+    await tablet('/api/session')
+    assert.equal((await tablet(api)).locked, true)
+    await tablet(history, undefined, 423)
+    await tablet('/api/memories', undefined, 423)
+    await tablet('/api/proactive', undefined, 423)
+    await tablet('/api/chat', { message: '上一句是什么' }, 423)
+    await tablet(api, { action: 'login', name: one.name, password: two.password }, 403)
+    await panel({ op: 'create', ...two })
+    const second = await tablet(api, { action: 'login', ...two })
+    assert.deepEqual(second.preferences, { voice: '', autoSpeak: false, thinking: false })
+    assert.deepEqual((await tablet(history + '?owner=' + memberKey('alpha'))).turns, [])
+    assert.equal((await tablet()).voiceMemory, false)
+    assert.equal((await tablet()).habitLearning, true)
+    assert.equal((await tablet('/api/proactive')).frequency, 'normal')
+    await tablet('/api/chat', { message: '我平时喜欢喝55度的水。' })
+    assert.doesNotMatch(JSON.stringify(completions.at(-1)), /45度/)
+    assert.doesNotMatch(JSON.stringify(await tablet()), /45度/)
+    assert.doesNotMatch(JSON.stringify(await home()), /55度/)
+    assert.equal((await home(history)).voiceMemory, true)
+    await home('/api/chat', { message: '我喜欢喝几度的水？' })
+    assert.match(JSON.stringify(completions.at(-1)), /45度/)
+    assert.doesNotMatch(JSON.stringify(completions.at(-1)), /55度/)
+    const phone = await login('alpha')
+    assert.equal((await phone(api)).locked, true)
+    await phone(api, { action: 'login', ...one })
+    assert.deepEqual((await phone(api)).preferences, prefs)
+    assert.deepEqual((await phone(history)).turns, (await home(history)).turns)
+    assert.equal((await phone('/api/proactive')).frequency, 'off')
+    await phone(api, { action: 'preferences', preferences: { voice: '' }, owner: 'member:other' }, 400)
+    await phone(api, { action: 'changePassword', oldPassword: one.password, password: 'new-demo-key' })
+    await home('/api/session')
+    assert.equal((await home(api)).locked, true)
+    assert.equal((await tablet(api)).name, two.name)
+    await home(api, { action: 'login', ...one }, 403)
+    await phone(api, { action: 'lock' })
+    await phone(history, undefined, 423)
+    await phone(api, { action: 'login', ...two })
+    assert.match(JSON.stringify((await phone(history)).turns), /55度/)
+    assert.doesNotMatch(JSON.stringify((await phone(history)).turns), /45度/)
+    const otherFamily = await login('beta')
+    await otherFamily(api, { action: 'login', ...two }, 403)
+    assert.equal((await otherFamily(api)).protected, false)
+    ha.unavailable = true
+    const offline = await phone(api)
+    assert.equal(offline.available, false)
+    assert.equal(offline.canCreate, undefined)
+    assert.equal(offline.protected, true)
+    assert.equal(offline.name, '')
+    await phone(api, { action: 'login', ...one }, 503)
+    assert.equal((await phone(history)).memberAvailable, false)
+    assert.equal((await phone(api, { action: 'lock' })).locked, true)
+    ha.unavailable = false
+    await phone(history, undefined, 423)
+    assert.equal((await tablet(api)).name, two.name)
+    const { owner, version } = (await panel()).accounts.find(row => row.name === two.name)
+    const password = 'new-account-password'
+    await panel({ op: 'reset', owner, version, password })
+    await tablet(history, undefined, 401)
+    await tablet('/api/session')
+    assert.equal((await tablet(api)).locked, true)
+    await tablet(api, { action: 'login', ...two }, 403)
+    await tablet(api, { action: 'login', ...two, password })
+    assert.match(JSON.stringify(await tablet(history)), /55度/)
+    await panel({ op: 'delete', owner, version: version + 1 })
+    await tablet('/api/session')
+    await tablet(history, undefined, 423)
+    await tablet(api, { action: 'login', ...two, password }, 403)
+    await home(api, { action: 'login', ...one, password: 'new-demo-key' })
+    assert.match(JSON.stringify(await home(history)), /45度/)
+})
 
 test('V3 accepts one operation per member and ID, and exposes only bounded admin metrics', async t => {
     const { login, ha, send } = await memoryDashboard(t, './server.mjs?device-receipts')

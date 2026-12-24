@@ -13,11 +13,19 @@ test('Windows status probes distinguish a working login from a stopped or unresp
 }, async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'household status-'))
   t.after(() => rm(cwd, { recursive: true, force: true }))
-  const health = ['{"service":"household-dashboard","status":"ok"}', '{"service":"other","status":"ok"}']
-  const login = ['<html><ha-authorize></ha-authorize></html>', '<html>Foreign service</html>']
+  const switches = ['1', '0', null, 'yes', '1']
+  const browserLogin = ['0', '1', '1,0', null, '1']
+  const health = [...Array(4).fill('{"service":"household-dashboard","status":"ok"}'), '{"service":"other","status":"ok"}']
+  const login = [...Array(4).fill('<html><ha-authorize></ha-authorize></html>'), '<html>Foreign service</html>']
   const server = createServer((request, response) => {
     const replies = { '/api/health': health, '/auth/authorize': login }[request.url]
     if (!replies?.length) return response.destroy()
+    if (replies === health) {
+      const flag = switches.shift()
+      if (flag) response.setHeader('X-Household-Transfers', flag)
+      const enabled = browserLogin.shift()
+      if (enabled) response.setHeader('X-Household-Android-Browser-Login', enabled)
+    }
     response.end(replies.shift())
   })
   server.listen(0, '127.0.0.1')
@@ -29,8 +37,8 @@ test('Windows status probes distinguish a working login from a stopped or unresp
   assert.notEqual(local, source)
   await writeFile(join(cwd, 'windows-status.ps1'), local)
   await copyFile(new URL('windows-lifecycle.ps1', import.meta.url), join(cwd, 'windows-lifecycle.ps1'))
-  // Neither CIM nor Docker should touch the real machine. Only the first two
-  // requests get HTTP responses; later connections close without a status.
+  // Neither CIM nor Docker should touch the real machine. Once the queued
+  // responses are exhausted, later connections close without a status.
   const checks = `
 $ErrorActionPreference = 'Stop'
 . ./windows-status.ps1
@@ -56,12 +64,16 @@ function Read-HouseholdDockerStatus {
     return $container
 }
 function Assert-ServiceStatus {
-    param($Dashboard, $Assistant)
+    param($Dashboard, $Assistant, $Transfers, $AndroidBrowserLogin)
     $items = @(Get-HouseholdStatus -Root $project -Port ${port})
-    if ($items.Count -ne 1 -or $items[0].Dashboard -cne $Dashboard -or $items[0].Assistant -cne $Assistant) {
+    if ($items.Count -ne 1 -or $items[0].Dashboard -cne $Dashboard -or $items[0].Assistant -cne $Assistant -or
+        $items[0].Transfers -cne $Transfers -or $items[0].AndroidBrowserLogin -cne $AndroidBrowserLogin) {
         throw "Expected $Dashboard and $Assistant, got $($items | ConvertTo-Json -Compress)"
     }
 }
+Assert-ServiceStatus ready ready '1' '0'
+Assert-ServiceStatus ready ready '0' '1'
+Assert-ServiceStatus ready ready
 Assert-ServiceStatus ready ready
 Assert-ServiceStatus unknown unknown
 if ($lookups) { throw 'Unexpected Docker or process lookup on responding ports' }

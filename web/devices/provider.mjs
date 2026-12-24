@@ -5,6 +5,7 @@ import { confirmationText, reviewControl } from '../proactive-butler.mjs'
 import { HomeAssistantError, callHomeAssistantService, setTargetHumidity, setWaterDispenserPreset } from '../home-assistant.mjs'
 import { accessToken, requireSession } from '../auth/sessions.mjs'
 import { verifyMember } from '../auth/remote.mjs'
+import { isWaterId, waterAccess } from './philips-water.mjs'
 
 function denied() {
     throw new HomeAssistantError('设备、能力或授权已变化，请刷新后重新核对。', 403)
@@ -13,7 +14,7 @@ function denied() {
 function checkPreset(snapshot, device, data) {
     const keys = Object.keys(data)
     if (!device.philipsWater || !keys.length || (keys.includes('temperatureC') && keys.includes('temperatureMode'))) denied()
-    // Temperature and volume have separate HA sensors but must be submitted together.
+    // Temperature and volume have separate sensors but must be submitted together.
     for (const key of keys) {
         if (!['temperatureC', 'temperatureMode', 'volumeMl'].includes(key)) denied()
         const field = key === 'volumeMl' ? key : 'temperature'
@@ -52,7 +53,7 @@ function checkLocal(snapshot, request, approval) {
         const choices = domain === 'script' ? snapshot.scripts : snapshot.scenes
         if (approval || service !== 'turn_on' || Object.keys(data).length ||
             !choices?.some(item => item.id === entityId && item.state !== 'unavailable')) denied()
-        return
+        return {}
     }
     const devices = snapshot.devices.filter(item => deviceId ? item.id === deviceId :
         item.entities.some(entity => entity.id === entityId))
@@ -60,7 +61,8 @@ function checkLocal(snapshot, request, approval) {
     if (devices.length !== 1 || device.controlBlocked) denied()
     if (domain === 'household_philips_water') {
         if (approval || !deviceId || service !== 'set_preset') denied()
-        return checkPreset(snapshot, device, data)
+        checkPreset(snapshot, device, data)
+        return { device }
     }
     const entity = device.entities.find(item => item.id === entityId)
     if (!entity || entity.domain !== domain || entity.state === 'unavailable') denied()
@@ -95,22 +97,39 @@ function checkLocal(snapshot, request, approval) {
     if ((request.deviceName !== undefined && request.deviceName !== device.name) ||
         (request.room !== undefined && request.room !== current.request.room)) denied()
     if (approval) checkApproval(snapshot, approval, request, device, entity, target ?? current.request, current.control)
-    return entity
+    return { device, entity }
 }
 
-export function createProvider({ commands, catalog, readFresh, remotePolicy, noteCommand, isApproved, invalidate }) {
+export function createProvider({ commands, catalog, water, readFresh, remotePolicy, noteCommand, isApproved, invalidate, accessFor }) {
     return function forSession(session, approval) {
+        const stamp = session.sessionStamp
+        function checkLogin() {
+            requireSession(session)
+            if (accessFor && session.sessionStamp !== stamp) denied()
+        }
         async function write(key, request, options, execute) {
+            if (water && (request.domain === 'household_philips_water' || isWaterId(request.deviceId))) denied()
             const route = catalog?.routeTag(request)
             return commands.serial(key, async () => {
-                requireSession(session)
+                checkLogin()
                 await verifyMember(session)
                 const snapshot = await readFresh(session, { signal: options?.signal })
                 const approved = Boolean(approval)
-                const entity = checkLocal(snapshot, request, approval)
+                const { device, entity } = checkLocal(snapshot, request, approval)
                 if (session.site.remote) remotePolicy().checkWrite(snapshot, request, approved)
+                // A queued action must not inherit a new login. Use the device
+                // resolved from HA even for tools that pass only an entity ID.
+                function checkAccess() {
+                    checkLogin()
+                    if (!accessFor) return
+                    const access = accessFor(session)
+                    if (!access) denied()
+                    if (!device) {
+                        if (access.restricted) denied()
+                    } else if (!access.allows('ha', device.id, 'visible') || !access.allows('ha', device.id, 'control')) denied()
+                }
                 const token = await accessToken(session)
-                requireSession(session)
+                checkAccess()
                 if (approved && !isApproved(session, approval)) denied()
                 if (options?.signal?.aborted) throw new HomeAssistantError('设备操作已取消。', 408)
                 if (entity && matchesReadback(request, entity)) {
@@ -120,11 +139,15 @@ export function createProvider({ commands, catalog, readFresh, remotePolicy, not
                 // Only reads may be retried by withHomeAssistant. A rejected
                 // write can already have taken effect before a transport error.
                 return commands.dispatch(session.owner, request, approval?.id, async () => {
-                    requireSession(session)
+                    checkLogin()
                     catalog?.assertHA(request, route)
-                    noteCommand(key)
+                    const run = () => {
+                        checkAccess()
+                        noteCommand(key)
+                        return execute(token)
+                    }
                     try {
-                        return await (catalog ? catalog.executeHA(request, session.owner, () => execute(token)) : execute(token))
+                        return await (catalog ? catalog.executeHA(request, session.owner, run) : run())
                     }
                     catch (error) {
                         if (session.trusted && error instanceof HomeAssistantError && error.status === 401) {
@@ -137,13 +160,27 @@ export function createProvider({ commands, catalog, readFresh, remotePolicy, not
                 })
             })
         }
+        function directPreset(deviceId, data, options) {
+            if (approval || !waterAccess(session) || !isWaterId(deviceId)) denied()
+            const request = { domain: 'household_philips_water', service: 'set_preset', deviceId, data }
+            return commands.serial('water:' + deviceId, async () => {
+                checkLogin()
+                const device = await water.read(session)
+                if (!device || !device.philipsDirect || device.id !== deviceId) denied()
+                checkLocal({ devices: [device] }, request)
+                return commands.dispatch(session.owner ?? session.sessionStamp, request, undefined, () => {
+                    checkLogin()
+                    return water.write(session, deviceId, data, options)
+                })
+            }, true)
+        }
         return {
             callService: (request, options) => write(request.entityId, request, options,
                 token => callHomeAssistantService(token, request, options)),
             setHumidity: (entityId, humidity, options) => write(entityId,
                 { domain: 'humidifier', service: 'set_humidity', entityId, data: { humidity } }, options,
                 token => setTargetHumidity(token, entityId, humidity, options)),
-            setWaterPreset: (deviceId, data, options) => write('water:' + deviceId,
+            setWaterPreset: (deviceId, data, options) => water ? directPreset(deviceId, data, options) : write('water:' + deviceId,
                 { domain: 'household_philips_water', service: 'set_preset', deviceId, data }, options,
                 token => setWaterDispenserPreset(token, deviceId, data, options)),
         }

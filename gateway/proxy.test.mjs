@@ -35,6 +35,8 @@ async function checkProxy(t, authority) {
     const calls = new WebSocketServer({ noServer: true })
     const seen = []
     const aborted = []
+    const previews = ['/api/direct/tplink/1/live.mjpeg', '/api/direct/tplink/2/live.mjpeg', '/api/direct/kudouding/live.mjpeg']
+    const previewHeaders = { Cookie: '__Host-remote-test=fake', 'X-Dashboard-Session': 'test-session', 'Sec-Fetch-Site': 'same-origin' }
     let forwarded = 0
     let session = { authenticated: false, remote: true }
     const upstream = listenDashboard(remoteSite(dashboard, { sites: new Map() }), (req, res, site) => {
@@ -42,9 +44,11 @@ async function checkProxy(t, authority) {
         if (!site?.remote) return res.writeHead(421).end()
         seen.push({ headers: req.headers, path: req.url })
         if (req.url === '/api/session') return res.end(JSON.stringify(session))
+        if (previews.includes(req.url) && req.headers.cookie !== previewHeaders.Cookie) return res.writeHead(401).end()
         const streamType = new Map([
             ['/api/events', 'text/event-stream'], ['/api/chat', 'application/x-ndjson'],
             ['/api/robot-video/vacuum.demo', 'multipart/x-mixed-replace; boundary=frame'],
+            ...previews.map(path => [path, 'multipart/x-mixed-replace; boundary=frame']),
         ]).get(req.url)
         if (!streamType) return res.end('remote')
         res.on('close', () => aborted.push(req.url))
@@ -117,6 +121,31 @@ async function checkProxy(t, authority) {
     }
     assert.equal(await send('/api/remote/login/verify', 'POST'), 404)
     assert.equal(await send('/api/remote/revoke', 'POST', { Origin: origin }), 404)
+    for (const path of ['/api/phone/options', '/api/phone/verify']) {
+        assert.equal(await send(path), 404)
+        assert.equal(await send(path, 'POST'), 404)
+        assert.equal(await send(path, 'POST', { Origin: otherOrigin }), 404)
+        assert.equal(await send(path + '?key=test', 'POST', { Origin: origin }), 404)
+    }
+    assert.equal(await send('/api/phone/revoke', 'POST', { Origin: origin }), 404)
+    for (const path of previews) {
+        assert.equal(await send(path), 404)
+        for (const method of ['POST', 'HEAD', 'PUT']) {
+            assert.equal(await send(path, method, { ...previewHeaders, Origin: origin }), 404)
+        }
+        for (const suffix of ['?channel=2', '?', '/']) {
+            assert.equal(await send(path + suffix, 'GET', previewHeaders), 404, path + suffix)
+        }
+    }
+    for (const path of ['/api/direct/tplink/3/live.mjpeg',
+        '/api/direct/tplink/%31/live.mjpeg', '/api/direct/tplink/ptz', '/api/direct/tplink/activity',
+        '/api/direct/kudouding/ptz', '/api/direct/kudouding/original.mp4', '/api/direct/kudouding/%6cive.mjpeg',
+        '/api/direct/kudouding//live.mjpeg', '/api/direct/kudouding/1/../live.mjpeg', '/api/direct/haimababi/live.mjpeg']) {
+        assert.equal(await send(path, 'GET', previewHeaders), 404, path)
+    }
+    for (const path of ['/api/direct/tplink/ptz', '/api/direct/kudouding/ptz']) {
+        assert.equal(await send(path, 'POST', { ...previewHeaders, Origin: origin }), 404)
+    }
     assert.equal(await send('/api/session', 'GET', { Host: 'other.example.com' }), 421)
     assert.equal(await send('/api/session', 'GET', { Host: otherAuthority }), 421)
     assert.equal(await send('/api/session', 'GET', { Host: host + ':19443' }), 421)
@@ -143,11 +172,22 @@ async function checkProxy(t, authority) {
     for (const key of ['x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'forwarded']) {
         assert.equal(last.headers[key], undefined)
     }
-    for (const path of ['/api/actions/decision', '/api/voice/access', '/api/voice/memory-access', '/api/remote/login/verify', '/api/remote/register/options']) {
+    assert.equal(await send('/phone.js'), 200)
+    for (const path of ['/api/actions/decision', '/api/voice/access', '/api/voice/memory-access', '/api/remote/login/verify',
+        '/api/remote/register/options', '/api/phone/options', '/api/phone/verify']) {
         assert.equal(await send(path, 'POST', { Origin: origin }), 200)
     }
-    for (const path of ['/api/events', '/api/chat', '/api/robot-video/vacuum.demo']) {
-        assert.equal(await send(path, path === '/api/events' ? 'GET' : 'POST', { Origin: origin }, true), 'first\n')
+    for (const path of previews) {
+        assert.equal(await send(path, 'GET', { 'X-Dashboard-Session': 'probe' }), 401)
+    }
+    for (const path of ['/api/events', '/api/chat', '/api/robot-video/vacuum.demo', ...previews]) {
+        const method = path === '/api/events' || previews.includes(path) ? 'GET' : 'POST'
+        const headers = previews.includes(path) ? previewHeaders : { Origin: origin }
+        assert.equal(await send(path, method, headers, true), 'first\n')
+        if (previews.includes(path)) {
+            assert.equal(seen.at(-1).path, path)
+            for (const [key, value] of Object.entries(headers)) assert.equal(seen.at(-1).headers[key.toLowerCase()], value)
+        }
         for (let i = 0; i < 20 && !aborted.includes(path); i++) await sleep(25)
         assert.ok(aborted.includes(path), 'Upstream must stop after disconnect ' + path)
     }

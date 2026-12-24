@@ -49,6 +49,7 @@ export function detectBuiltInAnomaly(eventData) {
 
 export function createHomeAssistantDaemon({
     project = value => value,
+    ignorePhilips = false,
     token = process.env.HOUSEHOLD_HA_DAEMON_TOKEN?.trim() || '',
     memoryStore,
     butler,
@@ -231,7 +232,8 @@ export function createHomeAssistantDaemon({
                 synchronize(active).catch(() => {})
             }, 200).unref()
         }
-        if (event.event_type === 'state_changed' && result !== 'ignore') {
+        if (event.event_type === 'state_changed' && result !== 'ignore' &&
+            !(ignorePhilips && active.waterIds.has(event.data?.entity_id))) {
             void handleStateChanged(event.data).catch(() => {})
         }
     }
@@ -241,6 +243,7 @@ export function createHomeAssistantDaemon({
         active.syncing = active.channel.read(deviceQueries).then(raw => {
             if (source !== active) throw new Error('后台订阅已关闭')
             active.raw = raw
+            if (ignorePhilips) active.waterIds = new Set(raw[2].filter(e => e.platform === 'household_philips_water').map(e => e.entity_id))
             active.states = new Map(raw[0].map(entry => [entry.entity_id, entry]))
             cachedSnapshot = project(normalizeDevices(raw, true), raw)
             lastSyncedAt = cachedSnapshot.updatedAt

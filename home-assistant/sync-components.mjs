@@ -15,6 +15,7 @@ const previousHashes = {
     ],
     household_camera: [
         'b991a69fd3288bb00343ac03b392bf0dc41cf6ae984b298f14634cacabce4669', // 0.1.0
+        '4f7976b5a50d6f684ec119b82d628be26e686d56f5ee25656edc60e179cb8f52', // 0.2.0
     ],
 }
 
@@ -50,7 +51,7 @@ function component(path) {
     return { files, hash: hash.digest('hex') }
 }
 
-export function syncComponents(root, known = previousHashes) {
+export function syncComponents(root, known = previousHashes, { nativeWater = false } = {}) {
     const ha = directory(join(directory(root), 'home-assistant'))
     const sources = directory(join(ha, 'custom_components'))
     const runtime = directory(join(root, 'runtime'), true)
@@ -59,6 +60,7 @@ export function syncComponents(root, known = previousHashes) {
     let backupRoot
     const results = []
     for (const name of Object.keys(previousHashes)) {
+        if (nativeWater && name === 'household_philips_water') continue
         const source = component(join(sources, name))
         if (JSON.parse(source.files.get('manifest.json'))?.domain !== name) {
             throw new Error(`集成清单不匹配 ${name}`)
@@ -102,7 +104,7 @@ export function syncComponents(root, known = previousHashes) {
 
 if (import.meta.main) {
     try {
-        const results = syncComponents(resolve(import.meta.dirname, '..'))
+        const results = syncComponents(resolve(import.meta.dirname, '..'), previousHashes, { nativeWater: process.platform === 'win32' })
         for (const { name, status, backup } of results) {
             if (status === 'modified') console.warn(`${name} 有本地改动，已保留原目录，未覆盖。`)
             if (status === 'installed') console.log(`已安装 ${name}`)

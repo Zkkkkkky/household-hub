@@ -12,7 +12,7 @@ class Button extends EventTarget {
     click() { this.dispatchEvent(new Event('click')) }
 }
 
-function fixture(t, { configured = true, start = async () => true, picker, voiceMemory = false, jsonRequest, legacy = false } = {}) {
+function fixture(t, { configured = true, start = async () => true, picker, voiceMemory = false, jsonRequest, dialog = false } = {}) {
     const sockets = []
     const devices = []
     const timings = []
@@ -39,14 +39,18 @@ function fixture(t, { configured = true, start = async () => true, picker, voice
         if (!nodes.has(id)) nodes.set(id, new Button())
         return nodes.get(id)
     }
-    const options = { enabled: true, configured, voiceMemory, sessionStamp: 'demo-session', callModel: 'demo-model' }
+    const options = { enabled: true, configured, voiceMemory, memberAvailable: true, sessionStamp: 'demo-session', callModel: 'demo-model' }
     const beforeStart = t.mock.fn()
     const onTranscript = t.mock.fn()
     const onControlResult = t.mock.fn()
     const onExpired = t.mock.fn()
     const onChange = t.mock.fn(() => omni.render(options))
     const omni = createOmni({
-        byId, beforeStart, onTranscript, onControlResult, onExpired, onChange, picker, jsonRequest, legacy,
+        byId, beforeStart, onTranscript, onControlResult, onExpired, onChange, picker, jsonRequest,
+        ...(dialog && { onEnableMemory(enabled) {
+            options.voiceMemory = enabled
+            omni.render(options)
+        } }),
         recordTiming: (...args) => timings.push(args),
         createAudio(callbacks) {
             const device = { ...callbacks, start: t.mock.fn(start), play: t.mock.fn(), interrupt: t.mock.fn(), stop: t.mock.fn() }
@@ -76,14 +80,11 @@ test('unconfigured and insecure calls never request microphone access', t => {
     assert.equal(ui.beforeStart.mock.callCount(), 0)
 })
 
-test('legacy household calls recheck the same account, never downgrade a remote or personal grant', async t => {
-    const session = { authenticated: true, sessionStamp: 'demo-session' }
-    const jsonRequest = t.mock.fn(async path => path === '/api/session' ? session : { ok: false })
-    const ui = fixture(t, { jsonRequest, legacy: true, voiceMemory: true })
+test('household, personal and remote calls all require a matching one-use voice grant', async t => {
+    const jsonRequest = t.mock.fn(async () => ({ ok: true, authenticated: true, sessionStamp: 'demo-session' }))
+    const ui = fixture(t, { jsonRequest, voiceMemory: true })
     ui.toggle.click()
     await setImmediate()
-    assert.equal(ui.sockets[0].protocol, undefined)
-    ui.omni.stop()
     ui.personal.checked = true
     ui.toggle.click()
     await setImmediate()
@@ -91,15 +92,52 @@ test('legacy household calls recheck the same account, never downgrade a remote 
     ui.omni.render(ui.options)
     ui.toggle.click()
     await setImmediate()
-    ui.options.remote = false
-    ui.omni.render(ui.options)
-    session.sessionStamp = 'other'
-    ui.toggle.click()
-    await setImmediate()
-    assert.equal(ui.sockets.length, 1)
+    assert.equal(ui.sockets.length, 0)
     assert.deepEqual(jsonRequest.mock.calls.map(item => item.arguments[0]), [
-        '/api/session', '/api/voice/memory-access', '/api/voice/access', '/api/session',
+        '/api/voice/access', '/api/voice/memory-access', '/api/voice/access',
     ])
+})
+
+test('the dialog only enables personal calls after microphone permission, never falls back to a shared grant', async t => {
+    let permission = false
+    const jsonRequest = t.mock.fn(async () => ({ ok: false }))
+    const ui = fixture(t, { dialog: true, start: async () => permission, jsonRequest })
+    assert.equal(ui.personal.textContent, '开启并拨打个人通话')
+    ui.personal.click()
+    await setImmediate()
+    assert.equal(jsonRequest.mock.callCount(), 0)
+    permission = true
+    ui.personal.click()
+    await setImmediate()
+    assert.deepEqual(jsonRequest.mock.calls.map(call => call.arguments[0]), ['/api/memories'])
+    assert.equal(ui.devices[1].stop.mock.callCount(), 1)
+    assert.equal(ui.sockets.length, 0)
+    assert.equal(ui.options.voiceMemory, false)
+    assert.match(ui.status.textContent, /无法开启个人通话/)
+})
+
+test('a remote or unidentified member cannot opt in from the call dialog, and an active call stops on revocation', async t => {
+    const jsonRequest = t.mock.fn(async () => ({ ok: true, protocol: 'household-memory.' + 'r'.repeat(43) }))
+    const ui = fixture(t, { dialog: true, jsonRequest })
+    for (const mode of [{ memberAvailable: false }, { remote: true }]) {
+        ui.omni.render({ ...ui.options, ...mode })
+        assert.equal(ui.memory.hidden, true)
+        ui.personal.click()
+        assert.equal(ui.devices.length, 0)
+    }
+    Object.assign(ui.options, { voiceMemory: true, remote: true })
+    ui.omni.render(ui.options)
+    assert.equal(ui.personal.textContent, '个人通话 · 与文字共用记录')
+    ui.personal.click()
+    await setImmediate()
+    assert.deepEqual(jsonRequest.mock.calls.map(call => call.arguments[0]), ['/api/voice/memory-access'])
+    ui.sockets[0].event('ready')
+    assert.equal(ui.omni.personal, true)
+    ui.options.voiceMemory = false
+    ui.omni.render(ui.options)
+    assert.equal(ui.omni.active, false)
+    assert.equal(ui.devices[0].stop.mock.callCount(), 1)
+    assert.equal(ui.sockets[0].close.mock.callCount(), 1)
 })
 
 test('personal memory needs account opt-in, per-call consent, microphone access and a fresh one-time grant', async t => {
@@ -119,7 +157,7 @@ test('personal memory needs account opt-in, per-call consent, microphone access 
     assert.match(ui.status.textContent, /阿里云百炼接收语音和回复文本.*转写.*共享记忆.*文字模型 demo-model/)
     ui.personal.checked = true
     ui.personal.dispatchEvent(new Event('change'))
-    assert.match(ui.status.textContent, /近期话题.*文字模型 demo-model/)
+    assert.match(ui.status.textContent, /近期原文和摘要.*文字模型 demo-model/)
     ui.toggle.click()
     assert.equal(ui.memory.hidden, true)
     assert.equal(ui.personal.checked, false)
@@ -286,6 +324,22 @@ test('stopping or disabling idle calls stops the voice preview', t => {
     assert.equal(picker.stop.mock.callCount(), 2)
     assert.equal(ui.devices.length, 0)
     assert.equal(ui.sockets.length, 0)
+})
+
+test('microphone timeout cancels a personal call before any grant or memory update', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const permission = Promise.withResolvers()
+    const ui = fixture(t, { dialog: true, start: () => permission.promise })
+    ui.personal.click()
+    t.mock.timers.tick(15_000)
+    assert.match(ui.status.textContent, /麦克风准备超时/)
+    assert.equal(ui.omni.active, false)
+    assert.equal(ui.devices[0].stop.mock.callCount(), 1)
+    permission.resolve(true)
+    await setImmediate()
+    assert.equal(ui.jsonRequest.mock.callCount(), 0)
+    assert.equal(ui.sockets.length, 0)
+    assert.equal(ui.options.voiceMemory, false)
 })
 
 test('hangup during permission prompt ignores a late grant and old microphone callbacks', async t => {

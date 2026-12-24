@@ -2,7 +2,7 @@ import { createCameraSettings } from './camera-settings.js'
 
 const titles = {
     first_devices: '首屏设备', session: '登录检查', device_read: '设备清单', ha_fresh: 'HA 实时核验', control: '设备操作',
-    camera_mjpeg_first: '兼容视频首帧', camera_mjpeg_warm: '短时返回首帧',
+    camera_mjpeg_first: '流畅播放首帧', camera_mjpeg_warm: '短时返回首帧',
     camera_hls_first: '原画首帧', camera_hls_playlist: '播放列表', camera_hls_segment: '首段视频', camera_hls_decode: '原画解码',
 }
 const modes = { enabled: '已开启', disabled: '未开启', invalidDays: '请检查天数', domainRequired: '需要家庭 HTTPS 域名',

@@ -3,24 +3,8 @@ import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { Readable } from 'node:stream'
 import { createChildActivity } from './child-activity.mjs'
-import { isChildQuestion, parseObservation } from './child-observation.mjs'
+import { parseObservation } from './child-observation.mjs'
 import { activitySettings } from './activity-settings.mjs'
-
-test('current activity questions in Chinese including spoken variants, excluding quotes, commands and examples', () => {
-    for (const text of ['小朋友在干嘛', '小朋友现在在干嘛？', '告诉我小朋友在干什么呢', '帮我看看小朋友在做什么',
-        '宝宝干嘛呢', '小朋友在干吗？', '我想知道我家孩子现在在做啥', '孩子在玩什么', '帮我看看现在孩子在干嘛',
-        '小孩儿在吃饭吗', '看看宝宝', '从两个镜头看看小朋友正在干什么', '娃睡着了吗', '孩子有没有在看书？',
-        '宝贝在哪儿', '我家女儿在做作业吗', '帮我看看双摄里的小朋友在干嘛', '我儿子在做什么',
-        '我想看看我家小朋友在干嘛', '宝宝这会儿在干啥了']) {
-        assert.equal(isChildQuestion(text), true, text)
-    }
-    for (const text of ['小朋友', '小朋友在家', '宝宝在吃饭', '不要看看孩子在干嘛', '他问小朋友在干什么',
-        '小朋友昨天在干什么？', '看看客厅摄像头', '宝宝监控在线吗', '“小朋友在干嘛”', '如果小朋友在干嘛',
-        '每隔五分钟看看孩子在干嘛', '孩子在干嘛用英语怎么说', '教我看小朋友在干嘛', '帮我看看猫在做什么',
-        '开自动提醒', '关掉自动提醒', '孩子正在做作业，记住', '看看卧室摄像头里的宝宝', '看看孩子，再开灯']) {
-        assert.equal(isChildQuestion(text), false, text)
-    }
-})
 
 test('observations are bounded, specific to availability and do not treat malformed text as absence', () => {
     const text = '{"activity":"搭积木","text":"小朋友坐在地上搭积木。"}'
@@ -34,12 +18,11 @@ test('observations are bounded, specific to availability and do not treat malfor
     }
 })
 
-function fixture(t, mode = 'ask-auto') {
+function fixture(t, mode = 'ask-auto', accessFor) {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_700_000_000_000 })
     const session = { site: { setup: true }, sessionStamp: 'actor', mustEndAt: Date.now() + 3_600_000 }
     const camera = {
         version: 'a',
-        describe() { return this.version ? { tplinkCamera: true } : {} },
         authorization() { return this.version },
         capture: t.mock.fn(async () => ({ jpeg: Buffer.from('fake'), channels: [1, 2] })),
     }
@@ -52,7 +35,7 @@ function fixture(t, mode = 'ask-auto') {
         }),
     }
     const emit = t.mock.fn()
-    const service = createChildActivity({ camera, vision, emit, settings: { mode, minutes: 1 } })
+    const service = createChildActivity({ camera, vision, emit, accessFor, settings: { mode, minutes: 1 } })
     t.after(() => service.close())
     const on = { enabled: true, confirmed: true, sessionStamp: session.sessionStamp }
     const off = { enabled: false, sessionStamp: session.sessionStamp }
@@ -70,18 +53,13 @@ function fixture(t, mode = 'ask-auto') {
     return { camera, vision, session, service, request, on, off, emit, tick }
 }
 
-test('manual questions use the two lenses once and do not activate reminders', async t => {
+test('manual-only mode rejects automatic reminders and never captures a frame', async t => {
     const { session, service, camera, vision, tick, emit, request, on } = fixture(t, 'manual')
-    const ctx = { pendingCamera: {} }
-    assert.equal(service.question(session, ctx, '小朋友在干嘛').intent, 'direct')
-    assert.equal(ctx.pendingCamera, undefined)
-    assert.equal(service.question(session, ctx, '监控在线吗'), null)
-    const signal = new AbortController().signal
-    assert.equal((await service.inspect(session, '孩子在干嘛', signal)).answer, '小朋友在翻书。')
+    assert.equal((await request()).json.mode, 'manual')
     assert.equal((await request(on)).status, 403)
     await tick()
-    assert.equal(camera.capture.mock.callCount(), 1)
-    assert.equal(vision.observe.mock.callCount(), 1)
+    assert.equal(camera.capture.mock.callCount(), 0)
+    assert.equal(vision.observe.mock.callCount(), 0)
     assert.equal(service.describe(session).last, null)
     assert.equal(emit.mock.callCount(), 0)
 })
@@ -93,7 +71,6 @@ test('settings default to available but never activated, support manual only, an
     const { session, service, request, on, camera } = fixture(t, 'off')
     assert.equal(service.describe(session), undefined)
     assert.equal((await request(on)).status, 403)
-    assert.match((await service.inspect(session, '孩子在干嘛', new AbortController().signal)).answer, /未开启/)
     assert.equal(camera.capture.mock.callCount(), 0)
 })
 
@@ -123,6 +100,7 @@ test('immediate and periodic results are private and deduplicated, visibility ch
     assert.equal(camera.capture.mock.callCount(), 0)
     assert.equal((await request(on)).json.enabled, true)
     await tick(0)
+    assert.equal(vision.observe.mock.calls[0].arguments[0], '小朋友现在在做什么？')
     assert.equal(service.describe(session).last.text, '小朋友在翻书。')
     await request(on)
     await tick(0)
@@ -180,7 +158,7 @@ test('three consecutive failures stop paid checks and cannot leak backend errors
     assert.equal(vision.observe.mock.callCount(), 3)
 })
 
-test('changing cameras stops the previous watch but leaves manual use available', async t => {
+test('changing cameras stops the previous watch until the user confirms again', async t => {
     const { camera, service, session, request, on, vision, tick, emit } = fixture(t)
     const pending = Promise.withResolvers()
     camera.capture.mock.mockImplementationOnce(() => pending.promise)
@@ -192,7 +170,37 @@ test('changing cameras stops the previous watch but leaves manual use available'
     assert.equal(vision.observe.mock.callCount(), 0)
     assert.equal(service.describe(session).enabled, false)
     assert.deepEqual(emit.mock.calls.at(-1).arguments[1], service.describe(session))
-    assert.equal((await service.inspect(session, '孩子在干嘛', new AbortController().signal)).answer, '小朋友在翻书。')
+    await tick()
+    assert.equal(camera.capture.mock.callCount(), 1)
+    assert.equal((await request(on)).json.enabled, true)
+    await tick(0)
+    assert.equal(service.describe(session).last.text, '小朋友在翻书。')
+})
+
+test('revoking only vision clears a watch and discards pending observations while preserving preview', async t => {
+    const modules = new Set(['visible', 'preview', 'vision'])
+    const { service, session, request, on, camera, vision, tick, emit } = fixture(t, 'ask-auto', () => ({
+        allows: (source, version, name) => source === 'tplink' && version === 'a' && modules.has(name),
+    }))
+    assert.equal((await request(on)).status, 200)
+    await tick(0)
+    assert.ok(service.describe(session).last)
+    const pending = Promise.withResolvers()
+    camera.capture.mock.mockImplementationOnce(() => pending.promise)
+    await tick()
+    modules.delete('vision')
+    pending.resolve({ jpeg: Buffer.from('late'), channels: [1, 2] })
+    await tick(3000)
+    assert.equal(vision.observe.mock.callCount(), 1)
+    assert.equal(service.describe(session), undefined)
+    assert.deepEqual(emit.mock.calls.at(-1).arguments[1], {
+        sessionStamp: session.sessionStamp, enabled: false, last: null, tplinkVision: false,
+    })
+    assert.equal((await request()).status, 403)
+    assert.equal((await request(on)).status, 403)
+    modules.add('vision')
+    assert.equal(service.describe(session).enabled, false)
+    assert.equal(service.describe(session).last, null)
 })
 
 test('removing a camera clears the last observation for that login', async t => {

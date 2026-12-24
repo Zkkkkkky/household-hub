@@ -1,28 +1,3 @@
-// Only a current, explicit question can request these lenses. No previous
-// message, device name, model tool argument or scheduled text can select them.
-const child = /^(?:(?:我|咱|我们|咱们)家的?|我的?)?(?:小朋友|小孩[子儿]?|孩子|宝宝|宝贝|小宝|娃[娃儿]?|儿子|女儿|闺女)们?/
-const lead = /^(?:小?管家)?(?:你好)?(?:请问|麻烦你?|请)?你?(?:能不能|能否|可以|能|我想知道)?(?:帮我|给我|帮忙|替我|告诉我|我想)?/
-const lenses = /^(?:用|从|通过)?(?:这台|这两个|两个|双路)?(?:tplink|普联)?(?:双摄|摄像头|镜头|监控)(?:画面)?(?:里|中)?的?/
-const look = /^(?:看一?看|看一?下|看一?眼|瞅一?眼|瞧瞧|查看|观察一下|看)/
-const now = /^(?:现在|目前|此刻|这会儿?)/
-const activity = /^(?:正在|在|正)?(?:干(?:些什么|什么|啥|嘛|吗)|[做玩看吃忙](?:些什么|什么|啥|嘛)|哪里|哪儿|哪|在不在|怎么样|什么情况|有没有在画面里)$/
-const specific = /^(?:是不是|有没有|是否)?(?:还|正在|还在|在)?(?:睡觉|睡着|睡|吃饭|喝水|看书|读书|学习|画画|写作业|做作业|看电视|玩玩具|玩积木|搭积木|玩耍|玩|哭|跑步|坐着|躺着|站着|醒|出现在画面里)(?:着|了)?(?:没|没有)?$/
-
-export function isChildQuestion(message) {
-    if (typeof message !== 'string' || message.length > 100 || /[“”「」『』"‘’\x60《》]/u.test(message)) return false
-    let text = message.normalize('NFKC').toLowerCase().replace(/[\s，,、。？?！!·-]/gu, '').replace(lead, '')
-    text = text.replace(now, '').replace(lenses, '')
-    const requestedLook = look.test(text)
-    text = text.replace(look, '').replace(now, '').replace(lenses, '').replace(/^(?:家里|家中|屋里)的?/, '')
-    if (!child.test(text)) return false
-    text = text.replace(child, '').replace(/[呢呀啊吧啦]+$/, '')
-    if (!text) return requestedLook
-    text = text.replace(now, '')
-    const question = text.replace(/吗$/, '')
-    if (activity.test(text) || activity.test(question.replace(/了$/, ''))) return true
-    return (requestedLook || /[?？]|吗|没|是否|是不是/.test(message)) && specific.test(question)
-}
-
 const activities = [
     '未见', '不清楚', '坐着', '站立', '躺着', '走动', '跑跳', '攀爬', '吃饭', '喝水', '阅读',
     '写字', '画画', '搭积木', '玩玩具', '看屏幕', '互动', '收拾', '其他',

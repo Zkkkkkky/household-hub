@@ -4,7 +4,7 @@
 Add-Type -AssemblyName System.Net.Http
 
 function Get-HouseholdEndpointState {
-    param($Request, [switch]$Dashboard)
+    param($Request, [switch]$Dashboard, [ref]$Transfers, [ref]$AndroidBrowserLogin)
     $response = $null
     try {
         $response = $Request.GetAwaiter().GetResult()
@@ -12,7 +12,17 @@ function Get-HouseholdEndpointState {
         $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         if ($Dashboard) {
             $health = $body | ConvertFrom-Json -ErrorAction Stop
-            if ($health.service -ceq 'household-dashboard' -and $health.status -ceq 'ok') { return 'ready' }
+            if ($health.service -ceq 'household-dashboard' -and $health.status -ceq 'ok') {
+                if ($Transfers -and $response.Headers.Contains('X-Household-Transfers')) {
+                    $flag = $response.Headers.GetValues('X-Household-Transfers') -join ','
+                    if ($flag -in '0','1') { $Transfers.Value = $flag }
+                }
+                if ($AndroidBrowserLogin -and $response.Headers.Contains('X-Household-Android-Browser-Login')) {
+                    $flag = $response.Headers.GetValues('X-Household-Android-Browser-Login') -join ','
+                    if ($flag -in '0','1') { $AndroidBrowserLogin.Value = $flag }
+                }
+                return 'ready'
+            }
         } elseif ($body -match '<ha-authorize\b') {
             return 'ready'
         }
@@ -83,7 +93,8 @@ function Get-HouseholdStatus {
         $client.MaxResponseContentBufferSize = 65536
         $page = $client.GetAsync("http://127.0.0.1:$Port/api/health")
         $login = $client.GetAsync('http://127.0.0.1:8123/auth/authorize')
-        $dashboard = Get-HouseholdEndpointState $page -Dashboard
+        $transfers = $androidBrowserLogin = $null
+        $dashboard = Get-HouseholdEndpointState $page -Dashboard -Transfers ([ref]$transfers) -AndroidBrowserLogin ([ref]$androidBrowserLogin)
         $assistant = Get-HouseholdEndpointState $login
     } finally {
         $client.Dispose()
@@ -98,5 +109,5 @@ function Get-HouseholdStatus {
         try { $assistant = Get-HouseholdOfflineAssistantState $Root }
         catch { $assistant = 'unknown' }
     }
-    [pscustomobject]@{ Dashboard = $dashboard; Assistant = $assistant }
+    [pscustomobject]@{ Dashboard = $dashboard; Assistant = $assistant; Transfers = $transfers; AndroidBrowserLogin = $androidBrowserLogin }
 }

@@ -1,3 +1,53 @@
+// Only getUserMedia failures describe microphone access. Web Audio can fail
+// independently, even after the user has already granted permission.
+class MicrophoneError extends Error {}
+
+function inAndroidApp() {
+    return navigator.userAgent?.includes('HouseholdAndroid/1')
+}
+
+export async function requestMicrophone(job, isCurrent, { autoGainControl, onDisconnect } = {}) {
+    const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true }
+    if (autoGainControl !== undefined) audio.autoGainControl = autoGainControl
+    let stream
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio })
+    } catch (error) {
+        switch (error?.name) {
+            case 'NotAllowedError':
+            case 'SecurityError':
+                throw new MicrophoneError(inAndroidApp()
+                    ? '麦克风权限被拒绝。请在手机设置 → 应用 → 家庭管家 → 权限中允许使用麦克风。'
+                    : '麦克风权限被拒绝。请在浏览器的网站设置中允许使用麦克风。')
+            case 'NotFoundError':
+            case 'OverconstrainedError':
+                throw new MicrophoneError('未找到可用的麦克风，请检查录音设备或断开外接耳机后重试。')
+            case 'NotReadableError':
+            case 'AbortError':
+                throw new MicrophoneError(inAndroidApp()
+                    ? '麦克风启动失败。请结束其他通话或录音，确认手机已开启麦克风访问，并更新家庭管家。'
+                    : '麦克风启动失败。请结束其他通话或录音，检查系统麦克风设置后重试。')
+            default:
+                throw new MicrophoneError('麦克风无法启动，请检查系统录音设置后重试。')
+        }
+    }
+    // Never attach a late permission result after release, cancellation or logout.
+    if (!isCurrent()) return stream.getTracks().forEach(track => track.stop())
+    job.stream = stream
+    if (onDisconnect) {
+        for (const track of stream.getAudioTracks()) track.onended = onDisconnect
+    }
+    // Android can suspend audio while its permission prompt is visible.
+    if (job.context.state === 'suspended') return job.context.resume()
+}
+
+export function recordingFailure(error) {
+    if (error instanceof MicrophoneError) return error.message
+    return inAndroidApp()
+        ? '录音组件启动失败，请重新打开家庭管家。如仍失败，请更新 Android 系统 WebView。'
+        : '录音组件启动失败，请刷新页面或更新浏览器后重试。'
+}
+
 // Let Web Audio downsample with an anti-aliasing filter before encoding PCM.
 async function encodeSpeech(samples, rate) {
     const length = Math.floor(samples.length * 16000 / rate)
@@ -144,11 +194,7 @@ export function createVoice({ byId, jsonRequest, renderSession, onExpired, onTex
             await Promise.all([
                 context.resume(),
                 context.audioWorklet.addModule('/voice-capture.js'),
-                navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }).then(stream => {
-                    if (!current(job)) return stream.getTracks().forEach(track => track.stop())
-                    job.stream = stream
-                    if (context.state === 'suspended') return context.resume()
-                }),
+                requestMicrophone(job, () => current(job)),
             ])
             if (!current(job)) return
             clearTimeout(job.timeout)
@@ -180,8 +226,7 @@ export function createVoice({ byId, jsonRequest, renderSession, onExpired, onTex
             }, 1000)
         } catch (error) {
             if (!current(job)) return
-            finish(error.name === 'NotAllowedError' ? '麦克风权限被拒绝，请在浏览器中允许录音。'
-                : '无法使用麦克风，请检查设备和浏览器权限。')
+            finish(recordingFailure(error))
         }
     }
 

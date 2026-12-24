@@ -1,0 +1,10 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="connection" android:shortcutShortLabel="@string/change_connection">
+        <intent android:action="cn.household.hub.CONNECTIONS"
+            android:targetPackage="cn.household.hub" android:targetClass="cn.household.hub.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="account" android:shortcutShortLabel="@string/assistant_account">
+        <intent android:action="cn.household.hub.ACCOUNT"
+            android:targetPackage="cn.household.hub" android:targetClass="cn.household.hub.MainActivity" />
+    </shortcut>
+</shortcuts>

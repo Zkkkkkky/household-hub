@@ -88,6 +88,86 @@ test('read_home_device reports charging only when explicitly signalled by a dock
     assert.deepEqual(await attributes(), {})
 })
 
+function mediaDevices() {
+    const player = (id, deviceClass, state) => ({
+        id: 'media_player.' + id, name: '播放器', domain: 'media_player', state,
+        attributes: { device_class: deviceClass }, controls: [{ action: 'turn_off' }],
+    })
+    return [
+        {
+            id: 'living', name: '小米电视', room: '客厅', manufacturer: '小米', model: 'xiaomi.tv.sample',
+            entities: [
+                { id: 'switch.led', name: '指示灯', domain: 'switch', state: 'on', controls: [{ action: 'turn_off' }] },
+                player('living', 'tv', 'playing'),
+            ],
+        },
+        {
+            id: 'bedroom', name: '大屏', room: '主卧', manufacturer: '小米', model: 'xiaomi.tv.sample',
+            entities: [player('bedroom', 'tv', 'paused')],
+        },
+        {
+            id: 'sound', name: '小米音箱', room: '主卧', manufacturer: '小米', model: 'xiaomi.speaker.sample',
+            entities: [player('sound', 'speaker', 'playing')],
+        },
+    ]
+}
+
+test('read_home_device disambiguates Xiaomi TVs and keeps only authorized devices even when offline', async () => {
+    const [living, bedroom, speaker] = mediaDevices()
+    let devices = [living, bedroom, speaker]
+    const overview = buildHomeOverview({ devices })
+    const players = overview.rooms.flatMap(room => room.devices.map(device => device.primaryEntity))
+    assert.deepEqual(players.map(player => player.deviceClass), ['tv', 'tv', 'speaker'])
+    const tool = createHouseholdTools({
+        recordTool: () => {},
+        getDevices: async () => ({ devices }),
+    }).find(item => item.name === 'read_home_device')
+    const read = async args => JSON.parse((await tool.execute('read', args)).content[0].text)
+    for (const device of ['小米电视', '米家电视', '电视']) {
+        const choices = await read({ device })
+        assert.equal(choices.status, 'ambiguous')
+        assert.deepEqual(choices.candidates.map(item => item.room).sort(), ['主卧', '客厅'])
+        const room = choices.candidates.find(item => item.name === bedroom.name).room
+        const detail = await read({ device, room })
+        assert.equal(detail.status, 'ok')
+        assert.deepEqual(detail.devices.map(item => item.name), [bedroom.name])
+        assert.equal(detail.devices[0].entities[0].state, 'paused')
+    }
+
+    devices = [bedroom, speaker]
+    bedroom.entities[0].state = 'unavailable'
+    delete bedroom.entities[0].controls
+    const offline = await read({ device: '小米电视' })
+    assert.equal(offline.status, 'ok')
+    assert.deepEqual(offline.devices.map(item => item.name), [bedroom.name])
+    assert.equal(offline.devices[0].entities[0].available, false)
+    assert.equal(offline.devices[0].entities[0].state, 'unavailable')
+    assert.equal((await read({ device: '电视', room: living.room })).status, 'not_found')
+})
+
+test('TV power requests distinguish two players from their auxiliary switches and speakers', () => {
+    const devices = mediaDevices()
+    const speaker = devices.find(item => item.id === 'sound')
+    for (const device of ['小米电视', '电视']) {
+        const query = { device, action: 'turn_off' }
+        const result = classifyControlTargets({ devices }, query)
+        assert.equal(result.status, 'ambiguous')
+        assert.deepEqual(result.candidates.map(item => item.entityId).sort(), ['media_player.bedroom', 'media_player.living'])
+        for (const [room, id] of [['主卧', 'media_player.bedroom'], ['客厅', 'media_player.living']]) {
+            const narrowed = classifyControlTargets({ devices }, { ...query, room })
+            assert.equal(narrowed.status, 'ready')
+            assert.deepEqual(narrowed.targets.map(item => item.entityId), [id])
+        }
+        assert.equal(classifyControlTargets({ devices: [speaker] }, query).status, 'not_found')
+    }
+    devices[0].name = '大屏一号'
+    speaker.entities[0].id = 'media_player.tv_speaker'
+    const power = device => classifyControlTargets({ devices }, { device, action: 'turn_off' })
+    assert.deepEqual(power('大屏一号').targets.map(item => item.entityId), ['media_player.living'])
+    assert.deepEqual(power('tv').candidates.map(item => item.entityId), ['media_player.living', 'media_player.bedroom'])
+    assert.deepEqual(power('音箱').targets.map(item => item.entityId), ['media_player.tv_speaker'])
+})
+
 test('classifyControlTargets enforces Tier 1/2/3 boundaries and blocks toggle and negations', () => {
     assert.equal(
         classifyControlTargets(sampleSnapshot, { room: '客厅', device: '主灯', action: 'turn_on' }, '打开客厅主灯').tier,

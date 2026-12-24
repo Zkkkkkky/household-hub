@@ -308,7 +308,12 @@ export async function createTrustedAccess({
   }
 
   return {
-    route, describe, stats,
+    route, describe, stats, allowed,
+    taskBindingActive(owner, ref) {
+      const record = members?.get(owner, ref)
+      return Boolean(accepts(home) && record?.status === 'active' && record.expires_at > now() &&
+        keys.bindings().some(entry => entry.owner === owner && bindingRef(entry.credentialId) === ref))
+    },
     async cancel(id, session) {
       if (keys && session.site === home && session.owner) await keys.cancel({ owner: session.owner, sessionId: id })
     },

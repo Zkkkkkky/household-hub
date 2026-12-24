@@ -1,6 +1,7 @@
 """Authenticated MJPEG for existing Home Assistant ONVIF entities."""
 
 import asyncio
+from collections import Counter
 from time import monotonic_ns
 from urllib.parse import urlsplit
 
@@ -17,7 +18,7 @@ from homeassistant.helpers.storage import Store
 
 from .encoder import jpeg_stream
 from .feeds import DecoderPool
-from .profiles import load_policies, validate_profiles, yaml_policy
+from .profiles import load_policies, valid_camera_id, validate_profiles, yaml_policy
 
 DOMAIN = "household_camera"
 INITIAL_SMART_PROFILES = "initial_smart_profiles"
@@ -33,6 +34,7 @@ async def async_setup(hass, config):
     video = CompatibleVideo(hass)
     profiles = (config.get(DOMAIN) or {}).get(INITIAL_SMART_PROFILES, {})
     policy = CameraPolicies(hass, video, profiles)
+    hass.http.register_view(CameraSourceGroups(hass))
     hass.http.register_view(video)
     hass.http.register_view(policy)
 
@@ -76,6 +78,68 @@ def _available(hass, entity_id):
 def _allowed(user, entity_id):
     return (user and getattr(user, "is_active", True) and
             user.permissions.check_entity(entity_id, POLICY_READ))
+
+
+class CameraSourceGroups(HomeAssistantView):
+    """Compare ONVIF profiles without starting video or exporting stream URLs."""
+
+    url = "/api/household_camera/source_groups"
+    name = "api:household_camera:source_groups"
+    requires_auth = True
+
+    def __init__(self, hass):
+        self.hass = hass
+
+    def _identity(self, user, entity_id):
+        if _allowed(user, entity_id) and _available(self.hass, entity_id):
+            entry = _entry(self.hass, entity_id)
+            if entry and entry.device_id and entry.id:
+                return entry.device_id, entry.id
+        return None
+
+    async def _uri(self, user, entity_id, identity):
+        if self._identity(user, entity_id) != identity:
+            return None
+        try:
+            async with asyncio.timeout(2):
+                uri = await async_get_stream_source(self.hass, entity_id)
+            if isinstance(uri, str):
+                parsed = urlsplit(uri)
+                if parsed.scheme == "rtsp" and parsed.hostname:
+                    return uri
+        except Exception:
+            # Errors can contain credentials. Unresolved entities stay separate.
+            pass
+        return None
+
+    async def post(self, request):
+        user = request.get(KEY_HASS_USER)
+        if not user or not user.is_active:
+            raise web.HTTPForbidden()
+        if request.content_type != "application/json":
+            raise web.HTTPBadRequest()
+        try:
+            data = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        if not isinstance(data, dict) or set(data) != {"entityIds"}:
+            raise web.HTTPBadRequest()
+        ids = data["entityIds"]
+        if (not isinstance(ids, list) or not 2 <= len(ids) <= 16
+                or not all(map(valid_camera_id, ids)) or len(set(ids)) != len(ids)):
+            raise web.HTTPBadRequest()
+
+        sources = {eid: key for eid in ids if (key := self._identity(user, eid))}
+        counts = Counter(device for device, _ in sources.values())
+        candidates = [(eid, key) for eid, key in sources.items() if counts[key[0]] > 1]
+        uris = await asyncio.gather(*(self._uri(user, eid, key) for eid, key in candidates))
+        # Recheck every row after the last lookup, including rows that finished first.
+        groups = {}
+        for (eid, key), uri in zip(candidates, uris):
+            if uri and self._identity(user, eid) == key:
+                groups.setdefault((key[0], uri), []).append(eid)
+        return web.json_response({"groups": [g for g in groups.values() if len(g) >= 2]},
+                                 headers={"Cache-Control": "no-store"})
 
 
 class CompatibleVideo(HomeAssistantView):

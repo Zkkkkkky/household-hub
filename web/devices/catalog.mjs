@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { HomeAssistantError } from '../network/ha-client.mjs'
 import { normalizeDevices } from '../home-assistant.mjs'
+import { createDeviceNames } from './names.mjs'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
 const key = (...parts) => hash(JSON.stringify(parts))
@@ -36,6 +37,7 @@ function identity(entry) {
 }
 
 export function createCatalog(db) {
+    const names = createDeviceNames(db)
     db.exec(`
         CREATE TABLE IF NOT EXISTS catalog_rooms (
             id TEXT PRIMARY KEY, area TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
@@ -190,7 +192,8 @@ export function createCatalog(db) {
                     pilot = entityId
                     pilots.set(entityId, { value: control.value, haEntityId: entity.id, reportedAt: entity.reportedAt })
                 }
-                report.push({ id, name: device.name, room: device.room, haDeviceId: device.id, pilot,
+                const name = names.lookup('ha', device.id) ?? device.name
+                report.push({ id, name, room: device.room, haDeviceId: device.id, pilot,
                     capabilities: kinds.map(kind => ({ kind, entityCount: totals.get(kind) })) })
             }
             // No transfer of a grant to a replacement, duplicate or missing target.
@@ -234,6 +237,9 @@ export function createCatalog(db) {
     function routeTag(command) {
         if (!command) return 'ha-v1'
         const target = command.request ?? command
+        if (typeof target.deviceId === 'string' && target.deviceId.startsWith('philips_water_')) {
+            return 'philips-direct:' + target.deviceId
+        }
         const water = target.data?.volumeMl !== undefined || target.params?.volumeMl !== undefined
         if (!water || typeof target.deviceId !== 'string') return 'ha-v1'
         const rows = byDevice.all(target.deviceId)
@@ -270,7 +276,7 @@ export function createCatalog(db) {
     }
 
     return {
-        sync, project, routeTag, assertHA, executeHA, current, audit, transaction, change, occupied,
+        names, sync, project, routeTag, assertHA, executeHA, current, audit, transaction, change, occupied,
         links: () => db.prepare(`SELECT device_id AS deviceId,entity_id AS entityId,
             ha_device AS haDeviceId,ha_entity AS haEntityId FROM catalog_links`).all(),
         route: id => routeById.get(id),
@@ -311,6 +317,7 @@ export function createCatalog(db) {
                 JOIN catalog_rooms rooms ON e.room_id=rooms.id
                 WHERE r.mode='direct' AND g.member=? AND g.binding=? AND g.origin=? AND g.expires>?`)
                 .all(member, binding, origin, Date.now())
+                .map(row => ({ ...row, name: names.lookup('ha', row.ha_device) ?? row.name }))
         },
     }
 }

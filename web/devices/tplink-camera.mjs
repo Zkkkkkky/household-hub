@@ -1,157 +1,103 @@
-import { Readable } from 'node:stream'
+import { createCameraFeeds } from './camera-feeds.mjs'
+import { cameraAllowed } from './camera-access.mjs'
 import { isCurrent, requireSession } from '../auth/sessions.mjs'
 import { HomeAssistantError } from '../network/ha-client.mjs'
 import { send } from '../network/http.mjs'
-import { jpegFrames } from '../public/robot-video.js'
 import { createTplinkProvider } from './providers/tplink.mjs'
 import { captureTplinkFrames } from './tplink-frames.mjs'
+import { createCameraPtz } from './camera-ptz.mjs'
 
 const preview = /^\/api\/direct\/tplink\/([12])\/live\.mjpeg$/
-const deny = response => send(response, 403, { error: '请通过已登录的本机或家庭 HTTPS 看板查看双摄。' })
+const localOnly = '请用已授权的账号在本机或家庭 HTTPS 看板控制双摄。'
+const ptzDisabled = '请在管家配置中开启双摄云台控制。'
+const deny = response => send(response, 403, { error: '当前入口或账号未获授权，请核对双摄权限。' })
 
-// The dashboard login covers local playback. The configuration version
-// binds each stream and observation to the camera that it started with.
-export function createTplinkCamera({ provider = createTplinkProvider(), timeout = 15_000 } = {}) {
-    const cancelled = new WeakSet()
-    const feeds = new Map()
+// Remote access is limited to a member-authorized preview. Local tools and
+// controls never inherit a grant from a remote viewer of the same decoder.
+export function createTplinkCamera({ provider = createTplinkProvider(), timeout = 15_000, ptz = true, accessFor } = {}) {
+    const cancelled = new WeakMap()
+    const feeds = createCameraFeeds(provider, allowed, timeout, '双摄暂时无法出图，请检查设备连接。')
+    const motion = ptz ? createCameraPtz(provider, session => authorization(session, 'control')) : null
     let closed = false
 
-    function allowed(session) {
-        return !closed && session?.site && !session.site.remote && (session.site.secure || session.site.setup) &&
-            !cancelled.has(session) && isCurrent(session)
+    function active(session) {
+        return !closed && session?.site && session.sessionStamp && (session.site.secure || session.site.setup) &&
+            cancelled.get(session) !== session.sessionStamp && isCurrent(session)
     }
 
-    function authorization(session) {
-        return allowed(session) ? provider.version() : null
+    function allowed(session, version, capability) {
+        return active(session) && cameraAllowed(accessFor, session, 'tplink', version, capability)
+    }
+
+    function authorization(session, capability = 'preview') {
+        if (!active(session) || session.site.remote) return null
+        const version = provider.version()
+        return cameraAllowed(accessFor, session, 'tplink', version, capability) ? version : null
+    }
+
+    function previewAuthorization(session) {
+        if (!active(session)) return null
+        const version = provider.version()
+        return cameraAllowed(accessFor, session, 'tplink', version, 'preview') ? version : null
     }
 
     function describe(session) {
-        return authorization(session) ? { tplinkCamera: true } : {}
-    }
-
-    function stop(feed) {
-        if (feeds.get(feed.channel) !== feed) return
-        feeds.delete(feed.channel)
-        clearTimeout(feed.timer)
-        feed.child?.kill()
-        for (const viewer of feed.viewers) viewer.finish()
-    }
-
-    function watch(feed) {
-        clearTimeout(feed.timer)
-        feed.timer = setTimeout(() => stop(feed), timeout)
-    }
-
-    // One decoder per lens. Join only at complete JPEG boundaries. A slow
-    // viewer skips frames instead of blocking the other viewers or buffering.
-    async function pump(feed) {
-        try {
-            const child = await provider.stream(feed.channel, feed.version)
-            child.on('error', () => stop(feed))
-            if (feeds.get(feed.channel) !== feed) return child.kill()
-            feed.child = child
-            for await (const frame of jpegFrames(Readable.toWeb(child.stdout))) {
-                const pixels = Buffer.from(await frame.arrayBuffer())
-                if (provider.version() !== feed.version || !feed.viewers.size) break
-                watch(feed)
-                const header = '--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + pixels.length + '\r\n\r\n'
-                for (const viewer of feed.viewers) {
-                    const { session } = viewer
-                    if (!allowed(session)) {
-                        viewer.finish()
-                        continue
-                    }
-                    viewer.receive(pixels, header)
-                }
-            }
-        } catch {
-            // Never forward decoder output, credentials or network details.
-        } finally {
-            stop(feed)
-        }
-    }
-
-    function subscribe(session, channel, version, receive, end) {
-        let feed = feeds.get(channel)
-        if (feed && feed.version !== version) {
-            stop(feed)
-            feed = null
-        }
-        const fresh = !feed
-        if (fresh) {
-            feed = { channel, version, viewers: new Set() }
-            feeds.set(channel, feed)
-        }
-        const viewer = { session, receive, finish() {
-            if (!feed.viewers.delete(viewer)) return
-            clearTimeout(viewer.timer)
-            end(viewer.finish)
-            if (!feed.viewers.size) stop(feed)
-        } }
-        feed.viewers.add(viewer)
-        viewer.timer = setTimeout(viewer.finish, Math.max(0, session.mustEndAt - Date.now()))
-        if (fresh) {
-            watch(feed)
-            void pump(feed)
-        }
-        return viewer.finish
-    }
-
-    function play(response, session, channel, version) {
-        function receive(pixels, header) {
-            if (response.destroyed || response.writableNeedDrain) return
-            if (!response.headersSent) response.writeHead(200, {
-                'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
-                'Cache-Control': 'no-store',
-                'Cross-Origin-Resource-Policy': 'same-origin',
-            })
-            response.write(header)
-            response.write(pixels)
-            response.write('\r\n')
-        }
-        const finish = subscribe(session, channel, version, receive, release => {
-            response.off('close', release)
-            if (response.destroyed) return
-            if (response.headersSent) response.end()
-            else send(response, 503, { error: '双摄暂时无法出图，请检查设备连接。' })
-        })
-        if (!response.writableEnded && !response.destroyed) response.once('close', finish)
+        return previewAuthorization(session) ? { tplinkCamera: true } : {}
     }
 
     async function capture(session, signal) {
-        const version = authorization(session)
+        const stamp = session?.sessionStamp
+        const version = authorization(session, 'vision')
         function check() {
             signal.throwIfAborted()
             requireSession(session)
-            if (!version || version !== authorization(session)) {
+            if (!version || stamp !== session.sessionStamp || version !== authorization(session, 'vision')) {
                 throw new HomeAssistantError('双摄配置或访问权限已变化，请刷新看板。', 403)
             }
         }
         check()
-        return captureTplinkFrames((channel, receive, end) => subscribe(session, channel, version, receive, end), signal, check)
+        return captureTplinkFrames((channel, receive, end) => feeds.subscribe(session, channel, version, receive, end), signal, check)
+    }
+
+    async function controlPtz(session, action, options) {
+        if (session && (!session.site || session.site.remote)) throw new HomeAssistantError(localOnly, 403)
+        requireSession(session)
+        if (!active(session) || (accessFor && !authorization(session, 'control'))) throw new HomeAssistantError(localOnly, 403)
+        if (!motion) throw new HomeAssistantError(ptzDisabled, 403)
+        return motion.execute(session, action, options)
     }
 
     async function route(request, response, session, url) {
         requireSession(session)
         const site = request.headers['sec-fetch-site']
-        const match = preview.exec(url.pathname)
-        if (!allowed(session) || !match || request.method !== 'GET' || url.search ||
-            (site && site !== 'same-origin') || !session.sessionStamp ||
+        const origin = request.headers.origin
+        if (!active(session) || url.search || (site && site !== 'same-origin') || (origin && origin !== session.site.origin) ||
             request.headers['x-dashboard-session'] !== session.sessionStamp) return deny(response)
+        if (url.pathname === '/api/direct/tplink/ptz') {
+            if (session.site.remote || (!origin && site !== 'same-origin')) return deny(response)
+            if (!motion) return send(response, 403, { error: ptzDisabled })
+            if (accessFor && !authorization(session, 'control')) return deny(response)
+            return motion.route(request, response, session)
+        }
+        const match = preview.exec(url.pathname)
+        if (!match || request.method !== 'GET') return deny(response)
+        if (session.site.remote && ((!origin && site !== 'same-origin') || url.href !== url.origin + url.pathname ||
+            (request.url != null && request.url !== url.pathname))) return deny(response)
         const version = provider.version()
-        if (!version) return send(response, 404, { error: '双摄尚未配置。' })
-        if (!response.destroyed) play(response, session, Number(match[1]), version)
+        if (!version && !session.site.remote) return send(response, 404, { error: '双摄尚未配置。' })
+        if (!cameraAllowed(accessFor, session, 'tplink', version, 'preview')) return deny(response)
+        if (!response.destroyed) feeds.play(response, session, Number(match[1]), version)
     }
 
     function cancel(session) {
-        cancelled.add(session)
-        for (const feed of feeds.values()) {
-            for (const viewer of feed.viewers) if (viewer.session === session) viewer.finish()
-        }
+        cancelled.set(session, session.sessionStamp)
+        motion?.cancel(session)
+        feeds.cancel(session)
     }
 
-    return { describe, authorization, capture, route, cancel, close() {
+    return { describe, authorization, previewAuthorization, capture, ptz: controlPtz, ptzGeneration: motion?.generation, route, cancel, close() {
         closed = true
-        for (const feed of feeds.values()) stop(feed)
+        motion?.cancel()
+        feeds.close()
     } }
 }

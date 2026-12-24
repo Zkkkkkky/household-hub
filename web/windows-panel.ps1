@@ -26,15 +26,21 @@ $window.Width = [Math]::Min($window.Width, $workArea.Width)
 $ui = @{}
 foreach ($name in 'Logo','LastCheck','Pill','Summary','Refresh','PageAddress','Dashboard','DashboardDot',
                   'Assistant','AssistantDot','Notice','Progress','OpenPage','StartServices','StopServices',
-                  'Viewport','Services','Settings','Configure','Saved','ModelName','Headline','StatusTools',
+                  'Viewport','Services','Settings','Saved','ModelName','Headline','StatusTools',
                   'HeaderRow','Banner','Actions','DashboardRow','AssistantRow','ModelCard',
-                  'Rail','NavOverview','NavModel','NavVoice','NavGeneral','PageTitle','Draft') {
+                  'Rail','RailFooter','Brand','NavOverview','NavAccounts','NavDevices','NavModel','NavVoice','NavGeneral','PageTitle','Draft') {
     $ui[$name] = $window.FindName($name)
 }
 # Keep the two status rows and model visible on short displays. Notices can still scroll.
 $window.Content.Add_SizeChanged({
     if (!$_.HeightChanged) { return }
     $compact = $_.NewSize.Height -lt 540
+    $ui.Rail.Margin = if ($compact) { '13,14,13,12' } else { '13,22,13,20' }
+    $ui.Brand.Margin = if ($compact) { '8,0,0,14' } else { '8,0,0,29' }
+    foreach ($name in 'NavOverview','NavAccounts','NavDevices','NavModel','NavVoice','NavGeneral') {
+        $ui[$name].Height = if ($compact) { 38 } else { 44 }
+    }
+    $ui.RailFooter.Visibility = if ($_.NewSize.Height -lt 460) { 'Collapsed' } else { 'Visible' }
     $ui.HeaderRow.Height = if ($compact) { '62' } else { '78' }
     $ui.Banner.Height = if ($compact) { 112 } else { 150 }
     $ui.Actions.Margin = if ($compact) { '0,10,0,0' } else { '0,18,0,0' }
@@ -46,7 +52,7 @@ $bitmap = [Windows.Media.Imaging.BitmapImage]::new([Uri](Join-Path $PSScriptRoot
 $window.Icon = $bitmap
 $ui.Logo.ImageSource = $bitmap
 $state = @{
-    Dashboard = 'unknown'; Assistant = 'unknown'; Seen = $false
+    Dashboard = 'unknown'; Assistant = 'unknown'; Transfers = $null; AndroidBrowserLogin = $null; Seen = $false
     Probe = $null; Next = [DateTime]::MinValue; Revision = 0
     Action = ''; Child = $null; Error = ''; Expected = ''
 }
@@ -90,8 +96,10 @@ function Update-HouseholdPanel {
     $ui.OpenPage.Visibility = if ($state.Dashboard -eq 'ready') { 'Visible' } else { 'Collapsed' }
     $ui.StartServices.Visibility = if ($bothReady) { 'Collapsed' } else { 'Visible' }
     $ui.StopServices.Visibility = if ($bothStopped) { 'Collapsed' } else { 'Visible' }
-    foreach ($name in 'Configure','NavModel','NavVoice','NavGeneral') { $ui[$name].IsEnabled = !$busy }
+    foreach ($name in 'NavAccounts','NavDevices','NavModel','NavVoice','NavGeneral') { $ui[$name].IsEnabled = !$busy }
     $editor.Apply.IsEnabled = !$busy -and $state.Dashboard -eq 'ready'
+    Update-PanelTransferStatus
+    Update-PanelAndroidBrowserStatus
     $ui.StartServices.IsEnabled = !$busy -and !$bothReady
     $ui.StopServices.IsEnabled = !$busy -and !$bothStopped
     $ui.Progress.IsIndeterminate = $busy
@@ -159,6 +167,8 @@ function Update-HouseholdStatus {
                 $value = $result.$service
                 $state[$service] = if ($value -in 'ready','stopped','unresponsive') { $value } else { 'unknown' }
             }
+            $state.Transfers = $result.Transfers
+            $state.AndroidBrowserLogin = $result.AndroidBrowserLogin
             $state.Seen = $true
             if ($state.Action -eq 'restart' -and !$state.Child) {
                 if ($state.ExitCode -eq 0 -and $state.Dashboard -eq 'ready') {

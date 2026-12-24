@@ -1,19 +1,20 @@
-import { extractMemories, isSensitiveMemory, summarizeTurns } from './memory-extractor.mjs'
+import { declinesMemory, extractMemories, forgetRequest, isSensitiveMemory, summarizeTurns } from './memory-extractor.mjs'
 
 function publicFact({ key, value, scope, category, expiresAt }) {
     return { key, value, scope, category, expiresAt }
 }
 
 // A call is shared-only unless the authenticated member opted in twice.
-// Never send chat transcripts, internal IDs, candidate facts or device state.
-export function createVoiceMemory({ manager, member, history = [], active = () => true }) {
+// Only the verified member object can access the unified transcript. No
+// browser-provided owner, partial ASR result or raw audio enters this bridge.
+export function createVoiceMemory({ manager, member, active = () => true, onHistoryChanged = () => {} }) {
     const personal = Boolean(member?.preferences().voiceMemory)
     const revision = () => personal ? member.contextState().revision : manager.sharedRevision()
     let initialRevision = revision()
     let finished = false
     let checkedVersion
     let checkAt = 0
-    function valid() {
+    function valid(force = false) {
         if (finished || !active()) {
             finished = true
             return false
@@ -21,7 +22,7 @@ export function createVoiceMemory({ manager, member, history = [], active = () =
         // Audio frames should not query SQLite. Recheck on invalidation or expiry
         // and periodically to notice changes from outside this process.
         const now = Date.now()
-        if (checkedVersion !== manager.voiceVersion() || now >= checkAt) {
+        if (force || checkedVersion !== manager.voiceVersion() || now >= checkAt) {
             try {
                 if ((personal && !member.preferences().voiceMemory) || revision() !== initialRevision) finished = true
                 checkedVersion = manager.voiceVersion()
@@ -31,6 +32,8 @@ export function createVoiceMemory({ manager, member, history = [], active = () =
         return !finished
     }
     const referenced = new Set()
+    const recalledIds = new Set()
+    const toolIds = new Set()
     let context = ''
     const bridge = {
         valid,
@@ -39,7 +42,10 @@ export function createVoiceMemory({ manager, member, history = [], active = () =
             if (!valid() || (!personal && filters.scope === 'personal')) return { status: 'unavailable', memories: [] }
             const rows = personal ? member.recall(filters) : manager.recallShared(filters)
             const result = rows.slice(0, 10)
-            for (const row of result) referenced.add(row.id)
+            for (const row of result) {
+                referenced.add(row.id)
+                if (row.scope === 'personal') recalledIds.add(row.id)
+            }
             return { status: 'ok', memories: result.map(publicFact) }
         },
     }
@@ -49,18 +55,26 @@ export function createVoiceMemory({ manager, member, history = [], active = () =
         return bridge
     }
 
-    const floor = member.contextState().floor
-    const topics = summarizeTurns(history.filter(turn => turn.id > floor).slice(-6))
-    const buildContext = () => [
-        topics && '近期文字对话的话题（仅作参考）' + topics,
-        member.voiceContext(topics),
-    ].filter(Boolean).join('\n')
-    context = buildContext()
+    context = member.voiceContext('')
+
+    function notifyHistory() {
+        try { onHistoryChanged() }
+        catch { /* The transaction is durable even if a dashboard disconnects. */ }
+    }
 
     const automatic = member.preferences().autoRemember
     const facts = new Map()
     const subjects = new Set()
     const explicit = new Set()
+
+    bridge.history = text => {
+        if (!valid(true)) return { turns: [], summary: '' }
+        toolIds.clear()
+        recalledIds.clear()
+        const prior = member.voiceHistory(text.length)
+        context = member.context(text, recalledIds)
+        return prior
+    }
 
     bridge.remember = (transcript, input) => {
         if (!valid() || isSensitiveMemory(transcript)) return { status: 'rejected' }
@@ -76,11 +90,12 @@ export function createVoiceMemory({ manager, member, history = [], active = () =
         explicit.add(row.key)
         facts.delete(row.key)
         referenced.add(row.id)
-        context = buildContext()
+        toolIds.add(row.id)
+        context = member.voiceContext(row.key)
         return { status: 'saved', memory: publicFact(row) }
     }
 
-    bridge.capture = ({ role, text }) => {
+    bridge.capture = ({ role, text }, originIds = []) => {
         if (role !== 'user' || !automatic || !valid() || !member.preferences().autoRemember ||
             typeof text !== 'string' || !text.trim() || text.length > 500 || isSensitiveMemory(text)) return
         // Keep only a bounded set of proposed facts and closed-vocabulary topics in RAM.
@@ -91,21 +106,53 @@ export function createVoiceMemory({ manager, member, history = [], active = () =
         }
         for (const fact of extractMemories(text)) {
             if (explicit.has(fact.key)) continue
-            facts.set(fact.key, fact)
+            const previous = facts.get(fact.key)
+            facts.set(fact.key, { ...fact, originIds: [...(previous?.originIds || []), ...originIds] })
             if (facts.size > 12) facts.delete(facts.keys().next().value)
         }
     }
+    bridge.appendExchange = (text, answer) => {
+        if (!valid(true) || !text?.trim() || !answer?.trim() || isSensitiveMemory(text) ||
+            isSensitiveMemory(answer) || declinesMemory(text) || forgetRequest(text)) return false
+        const ids = member.appendVoice(text, answer, toolIds, recalledIds)
+        toolIds.clear()
+        recalledIds.clear()
+        notifyHistory()
+        try { bridge.capture({ role: 'user', text }, ids) }
+        catch { console.warn('通话文字已保存，本轮未完成自动记忆。') }
+        return true
+    }
+
+    function clearPending() {
+        facts.clear()
+        subjects.clear()
+        referenced.clear()
+        recalledIds.clear()
+        toolIds.clear()
+        explicit.clear()
+    }
+
+    bridge.forget = text => {
+        if (!forgetRequest(text) || !valid(true)) return null
+        // Include facts spoken earlier in this call in the same deletion,
+        // and never re-save them when the caller hangs up.
+        if (facts.size) member.finishVoice([...facts.values()], '', referenced)
+        clearPending()
+        const result = member.forget(text)
+        initialRevision = revision()
+        context = member.voiceContext('')
+        if (result?.historyChanged) notifyHistory()
+        return result
+    }
+
     bridge.finish = () => {
         try {
-            if (automatic && valid() && member.preferences().autoRemember) {
+            if (automatic && valid(true) && member.preferences().autoRemember) {
                 member.finishVoice([...facts.values()], [...subjects].join('').slice(0, 350), referenced)
             }
         } finally {
             finished = true
-            facts.clear()
-            subjects.clear()
-            referenced.clear()
-            explicit.clear()
+            clearPending()
         }
     }
     return bridge

@@ -1,5 +1,5 @@
 const preference = 'household.omni.voice'
-const hint = '点音色名称即可选用。勾选「语音回复」后生效。'
+const hint = '点音色名称即可选用。新音色用于语音回复和下次实时通话。'
 
 function element(tag, className, text) {
     const node = document.createElement(tag)
@@ -8,7 +8,7 @@ function element(tag, className, text) {
     return node
 }
 
-export function createOmniPicker({ byId, voices, defaultVoice, beforePreview, onChange }) {
+export function createOmniPicker({ byId, voices, defaultVoice, beforePreview, onChange, accountVoice, onSelect }) {
     const dialog = byId('omni-dialog')
     const choose = byId('omni-choose')
     const name = byId('omni-voice-name')
@@ -21,7 +21,9 @@ export function createOmniPicker({ byId, voices, defaultVoice, beforePreview, on
     let notice = ''
     let playing = null
     try {
-        const saved = localStorage.getItem(preference)
+        // Old dashboards have no account API. Never import an unowned
+        // browser-wide preference into a managed account.
+        const saved = onSelect ? accountVoice : localStorage.getItem(preference)
         selected = voices.find(v => v.id === saved) ?? preset
     } catch { /* Storage may be disabled. Keep the selection for this page. */ }
 
@@ -87,7 +89,8 @@ export function createOmniPicker({ byId, voices, defaultVoice, beforePreview, on
         stopSample()
         selected = voice
         try {
-            if (voice === preset) localStorage.removeItem(preference)
+            if (onSelect) onSelect(voice === preset ? '' : voice.id)
+            else if (voice === preset) localStorage.removeItem(preference)
             else localStorage.setItem(preference, voice.id)
         } catch { /* The current page still uses the selected voice. */ }
         displaySelection()
@@ -157,6 +160,13 @@ export function createOmniPicker({ byId, voices, defaultVoice, beforePreview, on
     byId('omni-choice').hidden = false
     return {
         stop,
+        reset() {
+            stop()
+            selected = preset
+            search.value = ''
+            list.replaceChildren()
+            displaySelection()
+        },
         get notice() { return notice },
         get voice() { return selected.id },
     }

@@ -1,12 +1,20 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createCommands } from './devices/commands.mjs'
+import { gameSamples } from './devices/game-monitor.mjs'
 import { createCatalog } from './devices/catalog.mjs'
 import { indexHistory } from './devices/history.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { createMemoryManager, transaction } from './memory-manager.mjs'
 import { createChatContext } from './chat-context.mjs'
+import { createAssistantAccounts } from './auth/assistant-accounts.mjs'
+import { createDeviceAccess } from './auth/device-access.mjs'
+import { createRemoteComputers } from './auth/remote-computers.mjs'
+import { createTrustedPhones } from './auth/trusted-phones.mjs'
+import { createAppGrant } from './auth/app-grant.mjs'
+import { createTaskStore } from './tasks/store.mjs'
+import { createTransferStore } from './transfers/store.mjs'
 import { createHouseholdReports } from './household-reports.mjs'
 import { createProactiveButler } from './proactive-butler.mjs'
 import { isSensitiveMemory } from './memory-extractor.mjs'
@@ -14,7 +22,7 @@ import { isSensitiveMemory } from './memory-extractor.mjs'
 const defaultDbPath = fileURLToPath(new URL('../runtime/butler.sqlite', import.meta.url))
 const allowedSeverities = new Set(['info', 'warning', 'error'])
 const allowedEventKinds = new Set(['patrol', 'reminder', 'action'])
-const allowedTaskTypes = new Set(['reminder', 'patrol', 'action_confirm'])
+const allowedTaskTypes = new Set(['reminder', 'patrol', 'action_confirm', 'agent'])
 const allowedScheduleKinds = new Set(['once', 'cron'])
 const allowedActionStatuses = new Set(['pending', 'executed', 'rejected', 'expired', 'failed'])
 
@@ -38,7 +46,8 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             role TEXT NOT NULL,
             content TEXT NOT NULL,
             tools_json TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'text'
         );
         CREATE INDEX IF NOT EXISTS idx_turns_session ON conversation_turns (session_key, id);
 
@@ -111,21 +120,31 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         db.exec("ALTER TABLE patrol_events ADD COLUMN kind TEXT NOT NULL DEFAULT 'patrol';")
     }
 
+    if (!db.prepare('PRAGMA table_info(conversation_turns)').all().some(col => col.name === 'source')) {
+        db.exec("ALTER TABLE conversation_turns ADD COLUMN source TEXT NOT NULL DEFAULT 'text'")
+    }
+    const tasks = createTaskStore(db)
     const insertTurn = db.prepare(`
-        INSERT INTO conversation_turns (session_key, role, content, tools_json, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO conversation_turns (session_key, role, content, tools_json, created_at, source)
+        VALUES (?, ?, ?, ?, ?, ?)
     `)
-    function appendTurn(sessionKey, { role, content, tools = [] }) {
+    function appendTurn(sessionKey, { role, content, tools = [], source = 'text' }) {
         if (role !== 'user' && role !== 'assistant') return
         if (isSensitiveMemory(content)) return
         const text = sanitizeText(content)
         if (!text) return
         const now = new Date().toISOString()
         const serializedTools = Array.isArray(tools) && tools.length ? JSON.stringify(tools.slice(0, 12)) : null
-        return insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now).lastInsertRowid
+        return insertTurn.run(String(sessionKey || 'household'), role, text, serializedTools, now, source).lastInsertRowid
+    }
+    function insertExchange(sessionKey, messages, answer, tools, source = 'text') {
+        const ids = messages.map(content => appendTurn(sessionKey, { role: 'user', content, source }))
+        ids.push(appendTurn(sessionKey, { role: 'assistant', content: answer, tools, source }))
+        if (!ids.every(Number.isSafeInteger)) throw new Error('未能完整保存本轮对话。')
+        return ids
     }
     const selectRecentTurns = db.prepare(`
-        SELECT id, role, content, tools_json, created_at
+        SELECT id, role, content, tools_json, created_at, source
         FROM conversation_turns
         WHERE session_key = ? AND id < ?
         ORDER BY id DESC
@@ -133,7 +152,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
     `)
     function presentTurn(row) {
         return {
-            id: row.id, role: row.role, content: row.content,
+            id: row.id, role: row.role, content: row.content, source: row.source,
             tools: parseJson(row.tools_json, []), createdAt: row.created_at,
         }
     }
@@ -143,7 +162,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             .reverse().map(presentTurn)
     }
     const conversationContext = createChatContext(db)
-    const manager = createMemoryManager(db, { habitClock, recentTurns })
+    const manager = createMemoryManager(db, { habitClock, recentTurns, insertExchange, conversationContext })
     const reports = createHouseholdReports(db)
     const proactive = createProactiveButler(db)
     const insertPatrol = db.prepare(`
@@ -172,11 +191,13 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
     const insertSchedule = db.prepare(`
         INSERT INTO scheduled_tasks (
             title, task_type, schedule_kind, schedule_expr, timezone, payload_json,
-            enabled, next_run_at, max_runs, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            enabled, next_run_at, max_runs, created_at, updated_at, owner, task_grant
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     const selectScheduleById = db.prepare('SELECT * FROM scheduled_tasks WHERE id = ?')
     const selectSchedules = db.prepare('SELECT * FROM scheduled_tasks ORDER BY enabled DESC, id DESC LIMIT ?')
+    const memberSchedules = db.prepare(`SELECT * FROM scheduled_tasks WHERE owner IS NULL OR owner=?
+        ORDER BY enabled DESC, id DESC LIMIT ?`)
     const selectDueSchedules = db.prepare(`
         SELECT * FROM scheduled_tasks
         WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
@@ -285,6 +306,14 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
     const catalog = createCatalog(db)
     return {
         dbPath,
+        tasks,
+        transfers: createTransferStore(db),
+        gameSamples: gameSamples(db),
+        accounts: createAssistantAccounts(db),
+        deviceAccess: createDeviceAccess(db),
+        remoteComputers: createRemoteComputers(db),
+        appGrant: createAppGrant(db),
+        trustedPhones: createTrustedPhones(db),
         catalog,
         indexDeviceHistory: () => indexHistory(db, catalog.links()),
         commands: createCommands(db, catalog.routeTag),
@@ -293,12 +322,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         proactive,
         appendTurn,
         appendExchange(sessionKey, messages, answer, tools) {
-            return transaction(db, () => {
-                const ids = messages.map(content => appendTurn(sessionKey, { role: 'user', content }))
-                ids.push(appendTurn(sessionKey, { role: 'assistant', content: answer, tools }))
-                if (!ids.every(Number.isSafeInteger)) throw new Error('未能完整保存本轮对话。')
-                return ids
-            })
+            return transaction(db, () => insertExchange(sessionKey, messages, answer, tools))
         },
         recentTurns,
         conversationContext,
@@ -364,6 +388,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
         createSchedule({
             title,
             taskType = 'reminder',
+            grant,
             scheduleKind,
             scheduleExpr,
             timezone = 'Asia/Shanghai',
@@ -375,6 +400,8 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             const cleanTitle = sanitizeText(title, 120)
             if (!cleanTitle) throw new Error('定时任务标题不能为空。')
             if (!allowedTaskTypes.has(taskType)) throw new Error('不支持的定时任务类型。')
+            if (taskType === 'agent' && !grant?.owner) throw new Error('自主任务需要已确认的管家账号。')
+            if (JSON.stringify(payload ?? {}).length > 4000) throw new Error('任务内容过长，请缩短后重试。')
             if (!allowedScheduleKinds.has(scheduleKind)) throw new Error('不支持的定时调度类型。')
             const cleanExpr = sanitizeText(scheduleExpr, 120)
             if (!cleanExpr) throw new Error('定时表达式不能为空。')
@@ -395,6 +422,8 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
                 safeMaxRuns,
                 now,
                 now,
+                grant?.owner ?? null,
+                grant ? JSON.stringify(grant) : null,
             )
             return mapScheduleRow(selectScheduleById.get(Number(info.lastInsertRowid)))
         },
@@ -403,9 +432,9 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             if (!Number.isInteger(numericId) || numericId <= 0) return null
             return mapScheduleRow(selectScheduleById.get(numericId))
         },
-        listSchedules(limit = 50) {
+        listSchedules(limit = 50, owner = undefined) {
             const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50))
-            return selectSchedules.all(safeLimit).map(mapScheduleRow)
+            return (owner === undefined ? selectSchedules.all(safeLimit) : memberSchedules.all(owner, safeLimit)).map(mapScheduleRow)
         },
         listDueSchedules(nowIso = new Date().toISOString()) {
             return selectDueSchedules.all(nowIso).map(mapScheduleRow)
@@ -419,6 +448,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             const scheduleExpr = patch.scheduleExpr !== undefined ? sanitizeText(patch.scheduleExpr, 120) : existing.scheduleExpr
             const timezone = patch.timezone !== undefined ? (sanitizeText(patch.timezone, 64) || existing.timezone) : existing.timezone
             const payload = patch.payload !== undefined ? patch.payload : existing.payload
+            if (JSON.stringify(payload ?? {}).length > 4000) throw new Error('任务内容过长，请缩短后重试。')
             const enabled = patch.enabled !== undefined ? Boolean(patch.enabled) : existing.enabled
             const nextRunAt = patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt
             const lastRunAt = patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt
@@ -551,7 +581,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
             return {
                 ...db.prepare(`SELECT COUNT(*) AS schedules,
                     COUNT(CASE WHEN task_type = 'action_confirm' THEN 1 END) AS confirmations,
-                    COUNT(CASE WHEN task_type = 'action_confirm' AND owner IS NULL THEN 1 END) AS unbound
+                    COUNT(CASE WHEN task_type = 'action_confirm' AND schedule_owners.owner IS NULL THEN 1 END) AS unbound
                     FROM scheduled_tasks LEFT JOIN schedule_owners ON schedule = id WHERE enabled = 1`).get(),
                 ...db.prepare(`SELECT COUNT(*) AS audits, COUNT(DISTINCT entity_id) AS used
                     FROM action_audit_log`).get(),
@@ -567,7 +597,7 @@ export function createMemoryStore(dbPath = process.env.HOUSEHOLD_STATE_DB?.trim(
                     WHERE (owner=? OR (owner='household' AND status='confirmed')) AND (expires_at IS NULL OR expires_at>?)`,
                     owner, new Date().toISOString()) : count('SELECT COUNT(*) AS n FROM household_memory'),
                 unackedEventsCount: count('SELECT COUNT(*) AS n FROM patrol_events WHERE acknowledged = 0'),
-                activeSchedulesCount: count('SELECT COUNT(*) AS n FROM scheduled_tasks WHERE enabled = 1'),
+                activeSchedulesCount: count('SELECT COUNT(*) AS n FROM scheduled_tasks WHERE enabled = 1 AND (owner IS NULL OR owner=?)', owner ?? null),
                 pendingActionsCount: count("SELECT COUNT(*) AS n FROM pending_actions WHERE status = 'pending'"),
                 auditCount: count('SELECT COUNT(*) AS n FROM action_audit_log'),
             }

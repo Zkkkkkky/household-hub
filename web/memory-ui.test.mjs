@@ -84,10 +84,11 @@ test('an empty memory center explains natural learning and shows manual guidance
     assert.match(status.textContent, /自动记住.*文字.*按住说话/)
     assert.doesNotMatch(status.textContent, /通话/)
 
-    const sharedHint = status.textContent
+    assert.match(ui.get('settings-summary').textContent, /个人通话已关闭/)
     owner.manage({ action: 'settings', voiceMemory: true })
     await ui.load()
-    assert.equal(status.textContent, sharedHint)
+    assert.match(status.textContent, /个人通话/)
+    assert.match(ui.get('settings-summary').textContent, /个人通话共用聊天记录/)
     owner.manage({ action: 'settings', autoRemember: false })
     await ui.load()
     assert.match(detail.textContent, /添加记忆/)

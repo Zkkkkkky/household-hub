@@ -3,6 +3,7 @@ import { maxImageBytes, omniConnection, openOmniSocket } from './aliyun-omni.mjs
 import { HomeAssistantError } from './home-assistant.mjs'
 import { defaultPersona, personaPrompt } from './persona.mjs'
 import { observationInstructions, parseObservation } from './child-observation.mjs'
+import { parseScene, sceneInstructions } from './scene-observation.mjs'
 
 // Realtime requires audio before an image, even in manual mode. Supply 320 ms
 // of zero PCM locally. No microphone, conversation history or tools are used.
@@ -103,8 +104,10 @@ export function createOmniVision({
             } catch { failed() }
         })
     }
-    async function ask(question, jpeg, signal) {
-        return request(snapshotInstructions(question, personaPrompt(getPersona(), 'vision')), jpeg, signal)
+    async function ask(question, jpeg, signal, beforeUpload) {
+        const answer = await request(snapshotInstructions(question, personaPrompt(getPersona(), 'vision')), jpeg, signal, beforeUpload)
+        signal.throwIfAborted()
+        return answer
     }
 
     async function observe(question, { jpeg, channels }, signal, beforeUpload) {
@@ -113,5 +116,16 @@ export function createOmniVision({
         return parseObservation(raw, channels)
     }
 
-    return { configured: connection.configured, model: connection.model, ask, observe }
+    async function scene({ jpeg, channels }, question, signal, beforeUpload) {
+        signal.throwIfAborted()
+        const instructions = [
+            '后续回答者只能读到文字。请在 description 中给出能核对答案的可见细节，不要把提问中的假设当作事实。即使没看到人，也要描述可见的物品、动物或环境。',
+            sceneInstructions(question, channels),
+        ].join('\n')
+        const raw = await request(instructions, jpeg, signal, beforeUpload)
+        signal.throwIfAborted()
+        return parseScene(raw)
+    }
+
+    return { configured: connection.configured, model: connection.model, ask, observe, scene }
 }

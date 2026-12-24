@@ -28,10 +28,10 @@ function fixture(t, { persistent = false, start = base } = {}) {
         store.close()
         if (folder) rmSync(folder, { recursive: true, force: true })
     })
-    function client(owner) {
+    function client(owner, assistantOwner) {
         const session = { owner, sessionStamp: owner + '-stamp', mustEndAt: Date.now() + 40 * day }
-        const memory = store.manager.forMember(owner)
-        const context = { session, store, memory, snapshot: home(), getSnapshot: async () => home(), apply: t.mock.fn() }
+        const memory = store.manager.forMember(assistantOwner ?? owner)
+        const context = { session, store, memory, owner: assistantOwner, snapshot: home(), getSnapshot: async () => home(), apply: t.mock.fn() }
         const list = () => store.proactive.list(context)
         const send = (action, id) => store.proactive.respond(context, action === 'settings' ? { action, frequency: id } : { action, id })
         return { list, send, memory, context }
@@ -42,6 +42,76 @@ function fixture(t, { persistent = false, start = base } = {}) {
         reopen() { store.close(); store = createMemoryStore(path) },
     }
 }
+
+test('accounts sharing one HA login have separate suggestion IDs, notifications, feedback and saved settings', async t => {
+    const { client, reopen } = fixture(t, { persistent: true })
+    const alice = client('member:ha', 'member:alice')
+    const bob = client('member:ha', 'member:bob')
+    const a = alice.list().suggestions[0]
+    const b = bob.list().suggestions[0]
+    assert.equal(a.notify, true)
+    assert.equal(b.notify, true)
+    assert.notEqual(a.id, b.id)
+    await assert.rejects(bob.send('apply', a.id), { status: 409 })
+    assert.equal(bob.context.apply.mock.callCount(), 0)
+    await alice.send('less', a.id)
+    assert.equal(bob.list().suggestions[0].id, b.id)
+    await bob.send('settings', 'off')
+    reopen()
+    const again = client('member:ha', 'member:alice').list()
+    assert.equal(again.frequency, 'normal')
+    assert.deepEqual(again.suggestions, [])
+    assert.equal(client('member:ha', 'member:bob').list().frequency, 'off')
+    assert.equal(client('member:ha').list().suggestions[0].notify, true)
+})
+
+test('a scheduled action suppresses only the matching assistant account’s automation proposal', async t => {
+    const { client } = fixture(t)
+    const alice = client('member:ha', 'member:alice')
+    const bob = client('member:ha', 'member:bob')
+    const { store } = alice.context
+    store.deleteMemory('主卧湿度')
+    for (const { memory, context } of [alice, bob]) {
+        context.commandScope = ['member:ha', 'home', context.owner]
+        for (const prior of [2, 1, 0]) memory.observe({
+            source: 'dashboard', outcomeStatus: 'updated', entityId: 'humidifier.test', room: '主卧',
+            deviceName: '除湿机', domain: 'humidifier', service: 'set_humidity', params: { humidity: 55 },
+            createdAt: new Date(base - prior * day).toISOString(),
+        })
+        const [habit] = memory.list().memories
+        memory.manage({ action: 'confirm', id: habit.id })
+    }
+    alice.context.scheduler = { createSchedule(input) {
+        store.commands.saveSchedule(alice.context.commandScope, store.createSchedule(input))
+    } }
+    const automation = user => user.list().suggestions.find(card => card.kind === 'automation')
+    const card = automation(alice)
+    await store.proactive.respond(alice.context, { id: card.id, action: 'schedule', ...card.schedule })
+    assert.equal(automation(alice), undefined)
+    assert.ok(automation(bob))
+})
+
+test('an account switch during a device check invalidates all pending suggestion decisions', async t => {
+    const { client } = fixture(t)
+    const { list, send, context } = client('member:ha', 'member:alice')
+    const { store, session } = context
+    const [{ id }] = list().suggestions
+    const before = session.sessionStamp
+    const snapshot = Promise.withResolvers()
+    context.getSnapshot = () => snapshot.promise
+    const apply = send('apply', id)
+    const dismiss = send('less', id)
+    session.sessionStamp = 'new-login'
+    snapshot.resolve(home())
+    await assert.rejects(apply, { status: 409 })
+    await assert.rejects(dismiss, { status: 409 })
+    await assert.rejects(store.proactive.respond(context, {
+        action: 'settings', frequency: 'off', sessionStamp: before,
+    }), { status: 409 })
+    assert.equal(context.apply.mock.callCount(), 0)
+    assert.equal(list().suggestions.length, 1)
+    assert.equal(client('member:ha', 'member:bob').list().suggestions.length, 1)
+})
 
 test('quiet hours and feedback apply to the member across restarts, not to other household members', async t => {
     const { client, reopen, advance } = fixture(t, { persistent: true, start: base - 3 * hour })

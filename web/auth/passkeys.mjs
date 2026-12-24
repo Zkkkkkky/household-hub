@@ -1,4 +1,4 @@
-import { randomBytes, randomInt } from 'node:crypto'
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { isIP } from 'node:net'
 import {
   generateRegistrationOptions, verifyRegistrationResponse,
@@ -6,9 +6,11 @@ import {
 } from '@simplewebauthn/server'
 import { decodeAttestationObject, decodeClientDataJSON } from '@simplewebauthn/server/helpers'
 import { createVault } from './vault.mjs'
+import { trustDigest } from './device-trust.mjs'
 
 const pairingLifetime = 5 * 60_000
 const loginLifetime = 2 * 60_000
+const browserCodeLifetime = 60_000
 const nonce = () => randomBytes(32).toString('base64url')
 const valid = value => typeof value === 'string' && value.length > 0
 const supportedAlgorithmIDs = [-7, -257, -8]
@@ -28,6 +30,21 @@ function grantValid(grant) {
   return valid(grant?.owner) && valid(grant.refreshToken) && valid(grant.clientId)
 }
 
+function loginGrant({ owner, credentialId, refreshToken, clientId }) {
+  return { owner, credentialId, refreshToken, clientId }
+}
+
+// Require the canonical unpadded base64url encoding of exactly 32 bytes.
+// Buffer.from alone also accepts padding, whitespace and non-URL alphabets.
+function validBrowserFields(input, names) {
+  return input && typeof input === 'object' && !Array.isArray(input) &&
+    Object.keys(input).length === names.length && names.every(name => {
+      const value = input[name]
+      return Object.hasOwn(input, name) && typeof value === 'string' && value.length === 43 &&
+        Buffer.from(value, 'base64url').toString('base64url') === value
+    })
+}
+
 function validateSnapshot(data, origin) {
   if (data?.version !== 1 || data.origin !== origin ||
     !Array.isArray(data.revocations) || !data.revocations.every(grantValid) ||
@@ -44,16 +61,23 @@ function validateSnapshot(data, origin) {
 
 // The public WebAuthn responses must never be used to select an HA account.
 // Every binding starts with a separate grant from an authenticated LAN session.
-export async function createPasskeys({ origin, revoke, disconnect, vault = createVault(), now = Date.now }) {
+export async function createPasskeys({
+  origin, android, browserLogin = false, revoke, disconnect, vault = createVault(), now = Date.now,
+}) {
   const url = new URL(origin)
   const rpID = url.hostname
   if (url.protocol !== 'https:' || url.origin !== origin || isIP(rpID) || rpID.startsWith('[') ||
       typeof revoke !== 'function' || typeof disconnect !== 'function') {
     throw new Error('需要 HTTPS 域名、委托撤销与会话清理回调。')
   }
-  const expected = { expectedOrigin: origin, expectedRPID: rpID, requireUserVerification: true }
+  // Only the remote listener supplies an Android association. The HTTPS RP,
+  // vault binding and HTTP Origin checks stay tied to the original web site.
+  const expectedOrigin = android ? [origin, android.origin] : origin
+  const expected = { expectedOrigin, expectedRPID: rpID, requireUserVerification: true }
+  const allowBrowserLogin = browserLogin === true && valid(android?.origin)
   const pairs = new Map()
   const logins = new Map()
+  const browserCodes = new Map()
   const retiring = new Map()
   const unwritten = new Set()
   const disabling = new Set()
@@ -125,6 +149,7 @@ export async function createPasskeys({ origin, revoke, disconnect, vault = creat
 
   function expire() {
     for (const [id, login] of logins) if (login.expiresAt <= now()) logins.delete(id)
+    for (const [code, ticket] of browserCodes) if (ticket.expiresAt <= now()) browserCodes.delete(code)
     for (const [id, pair] of pairs) if (pair.expiresAt <= now()) pairs.delete(id)
   }
 
@@ -283,31 +308,45 @@ export async function createPasskeys({ origin, revoke, disconnect, vault = creat
     if (pair) await retire(pair.grant)
   }
 
-  function authenticationOptions() {
+  function loginOptions(browser, input) {
     return serial(async () => {
       available()
       expire()
-      if (logins.size >= 128) throw new PasskeyError(429, '请稍后再试。')
+      if (browser) {
+        verify(allowBrowserLogin && validBrowserFields(input, ['state', 'challenge']))
+        // A second gesture after cancelling the browser prompt replaces the
+        // old challenge. Never leave two redeemable codes for the same state.
+        for (const ticket of browserCodes.values()) verify(ticket.state !== input.state)
+        for (const [id, login] of logins) {
+          if (login.handoff?.state === input.state) {
+            verify(login.handoff.pkce === input.challenge)
+            logins.delete(id)
+          }
+        }
+      }
+      if (logins.size + browserCodes.size >= 128) throw new PasskeyError(429, '请稍后再试。')
+      // The server's WebAuthn challenge is independent of the app's PKCE challenge.
+      const handoff = browser ? { state: input.state, pkce: input.challenge } : null
       const options = await generateAuthenticationOptions({ rpID, userVerification: 'required', timeout: loginLifetime })
       const challengeId = nonce()
-      logins.set(challengeId, { challenge: options.challenge, expiresAt: now() + loginLifetime })
+      logins.set(challengeId, { challenge: options.challenge, expiresAt: now() + loginLifetime, handoff })
       return { challengeId, options }
     }, true)
   }
 
-  function authenticate(challengeId, response) {
+  function verifyLogin(challengeId, response, browser, webOnly = false) {
     return serial(async () => {
       available()
       const login = logins.get(challengeId)
       logins.delete(challengeId)
-      verify(login && login.expiresAt > now())
+      verify(login && login.expiresAt > now() && Boolean(login.handoff) === browser)
       const key = data.credentials.find(item => item.credentialId === response?.id)
       verify(key && key.userHandle === response.response?.userHandle)
       let counter
       try {
         verify(!decodeClientDataJSON(response.response.clientDataJSON).crossOrigin)
         const result = await verifyAuthenticationResponse({
-          ...expected, response, expectedChallenge: login.challenge,
+          ...expected, expectedOrigin: browser || webOnly ? origin : expectedOrigin, response, expectedChallenge: login.challenge,
           credential: { id: key.credentialId, publicKey: Buffer.from(key.publicKey, 'base64url'), counter: key.counter },
         })
         verify(result.verified && result.authenticationInfo.credentialDeviceType === key.deviceType)
@@ -319,8 +358,40 @@ export async function createPasskeys({ origin, revoke, disconnect, vault = creat
         await save({ ...data, credentials: data.credentials.map(item => item === key ? { ...key, counter } : item) })
       }
       verify(login.expiresAt > now() && active(key.owner, key.credentialId))
-      const { owner, credentialId, refreshToken, clientId } = key
-      return { owner, credentialId, refreshToken, clientId }
+      if (!browser) return loginGrant(key)
+
+      // No browser session or copy of a refresh token. Resolve the current
+      // grant only when the initiating app proves possession of its verifier.
+      const code = nonce()
+      browserCodes.set(code, {
+        ...login.handoff, owner: key.owner, credentialId: key.credentialId, expiresAt: now() + browserCodeLifetime,
+      })
+      return { code, state: login.handoff.state }
+    }, true)
+  }
+
+  function redeemBrowser(input) {
+    return serial(() => {
+      available()
+      const ticket = browserCodes.get(input?.code)
+      browserCodes.delete(input?.code)
+      verify(allowBrowserLogin && ticket && ticket.expiresAt > now() &&
+        validBrowserFields(input, ['state', 'code', 'verifier']) && ticket.state === input.state)
+      const digest = createHash('sha256').update(input.verifier, 'ascii').digest()
+      verify(timingSafeEqual(digest, Buffer.from(ticket.pkce, 'base64url')))
+      verify(active(ticket.owner, ticket.credentialId))
+      return loginGrant(data.credentials.find(key => key.credentialId === ticket.credentialId))
+    }, true)
+  }
+
+  // Only a verified server-side device record supplies this reference.
+  // Resolve the live grant on each restore, never copy it to a device table.
+  function resumeDevice({ owner, binding }) {
+    return serial(() => {
+      available()
+      const key = data.credentials.find(item => item.owner === owner && trustDigest(item.credentialId) === binding)
+      verify(key && active(owner, key.credentialId))
+      return loginGrant(key)
     }, true)
   }
 
@@ -333,6 +404,7 @@ export async function createPasskeys({ origin, revoke, disconnect, vault = creat
       grant.refreshToken = key.refreshToken
       grant.clientId = key.clientId
       disabling.add(credentialId)
+      for (const [code, ticket] of browserCodes) if (ticket.credentialId === credentialId) browserCodes.delete(code)
       try {
         await save({
           ...data, credentials: data.credentials.filter(item => item !== key),
@@ -385,11 +457,17 @@ export async function createPasskeys({ origin, revoke, disconnect, vault = creat
   async function close() {
     closed = true
     clearInterval(timer)
-    await serial(() => { logins.clear(); pairs.clear() })
+    await serial(() => { logins.clear(); browserCodes.clear(); pairs.clear() })
     await sweep()
   }
   return {
-    begin, status, registrationOptions, register, confirm, cancel, discard, authenticationOptions, authenticate,
+    begin, status, registrationOptions, register, confirm, cancel, discard,
+    authenticationOptions: () => loginOptions(false),
+    authenticate: (challengeId, response, webOnly) => verifyLogin(challengeId, response, false, webOnly),
+    resumeDevice,
+    browserOptions: input => loginOptions(true, input),
+    authorizeBrowser: (challengeId, response) => verifyLogin(challengeId, response, true),
+    redeemBrowser,
     active, remove, removeOwner, bindings, replaceGrant, sweep, close,
   }
 }

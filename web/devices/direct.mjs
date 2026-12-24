@@ -37,7 +37,7 @@ async function inventory(session, signal) {
     return raw
 }
 
-export function createDirectService({ catalog, commands, history, recordAudit, onChange = () => {},
+export function createDirectService({ catalog, commands, history, recordAudit, water, lanStatus, onChange = () => {},
     provider = createPhilipsProvider(), readInventory = inventory }) {
     const active = new Set()
     let closed = false
@@ -72,6 +72,9 @@ export function createDirectService({ catalog, commands, history, recordAudit, o
         const raw = await readInventory(session, signal)
         check(session)
         if (signal.aborted) fail('核对已取消。', 408)
+        // Windows uses one native provider for the entire appliance. The old
+        // volume pilot must never reserve or grant a second write path.
+        if (water) raw[2] = raw[2].filter(entry => entry.platform !== 'household_philips_water')
         const view = catalog.sync(raw)
         for (const id of view.changed) cancel(null, id)
         if (view.changed.length) onChange()
@@ -97,7 +100,7 @@ export function createDirectService({ catalog, commands, history, recordAudit, o
     function report(session) {
         return run(session, null, async signal => {
             const { report, pilots } = await refresh(session, signal)
-            const devices = report.map(device => {
+            const devices = report.filter(device => !water || !device.pilot).map(device => {
                 const row = device.pilot && catalog.route(device.pilot)
                 const pilot = row && present(session, row, pilots.get(row.id))
                 const capabilities = device.capabilities.map(({ kind, entityCount }) => {
@@ -110,6 +113,32 @@ export function createDirectService({ catalog, commands, history, recordAudit, o
                 })
                 return { ...device, capabilities, pilot }
             })
+            const appliance = water?.cached()
+            if (appliance) {
+                const count = appliance.entities.filter(e => e.controls?.length).length
+                devices.push({ id: appliance.id, name: appliance.name, room: appliance.room, native: true,
+                    capabilities: [
+                        { kind: 'read', entityCount: appliance.entities.length, source: 'direct' },
+                        { kind: 'control', entityCount: count, source: count ? 'direct' : 'none' },
+                        { kind: 'diagnostics', entityCount: 1, source: 'direct' },
+                    ] })
+            }
+            const readLan = lanStatus?.reader(session)
+            if (readLan) {
+                for (const device of await readLan({ signal })) {
+                    devices.push({ id: device.id, name: device.name, room: device.room, native: true,
+                        capabilities: [
+                            { kind: 'read', entityCount: device.entities.length, source: 'direct' },
+                            { kind: 'diagnostics', entityCount: 1, source: 'direct' },
+                            ...(device.lanStatus.kind === 'ps5' && readLan.wake ?
+                                [{ kind: 'wake', entityCount: 1, source: 'direct' }] : []),
+                            ...(device.lanStatus.gameCenter ?
+                                [{ kind: 'game_center', entityCount: 1, source: 'direct' }] : []),
+                            ...(device.lanStatus.standbyEnabled ?
+                                [{ kind: 'standby', entityCount: 1, source: 'direct' }] : []),
+                        ] })
+                }
+            }
             return { devices, history: history() }
         })
     }
@@ -262,6 +291,8 @@ export function createDirectService({ catalog, commands, history, recordAudit, o
         check(session)
         if (request.headers['x-dashboard-session'] !== session.sessionStamp) denied()
         const admin = url.pathname === '/api/catalog'
+        if (water && (request.method === 'POST' || (!admin && url.searchParams.has('id')))) denied()
+        if (water && !admin && request.method === 'GET') return send(response, 200, { devices: [] })
         let result
         if (request.method === 'POST') {
             const input = await body(request, 2048)
